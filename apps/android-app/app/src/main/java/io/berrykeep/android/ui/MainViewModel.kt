@@ -44,6 +44,7 @@ import io.berrykeep.android.data.parseAllowedWifiSsidsInput
 import io.berrykeep.android.ui.theme.normalizeBerryKeepAccentColorHex
 import io.berrykeep.android.work.FolderSyncScheduler
 import io.berrykeep.android.work.FolderSyncEligibilityGate
+import io.berrykeep.android.work.FolderSyncProfileEligibility
 import io.berrykeep.android.work.FolderSyncExecutionCoordinator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1275,6 +1276,13 @@ class MainViewModel(
         persistFolderSyncProfiles(updated)
     }
 
+    fun validateFolderSyncProfileAccessSelection(profileId: String, path: String, treeUri: String): String? {
+        val profile = uiState.value.syncProfiles.firstOrNull { it.id == profileId }
+            ?: return "Sync profile no longer exists"
+        return runCatching { profile.withRestoredFolderAccess(path, treeUri) }
+            .fold({ null }, { it.message ?: "Unable to restore folder access" })
+    }
+
     fun removeFolderSyncProfile(profileId: String) {
         val updated = uiState.value.syncProfiles.filterNot { it.id == profileId }
         val updatedHistory = uiState.value.folderSyncHistory.toMutableMap().apply {
@@ -1781,15 +1789,19 @@ class MainViewModel(
                 val result = withContext(Dispatchers.IO) {
                     val status = runCatching { repository.getContinuousFolderSyncStatus() }
                         .getOrDefault(FolderSyncServiceStatus())
+                    val eligibility = runCatching {
+                        FolderSyncEligibilityGate.evaluateProfiles(getApplication(), stateSnapshot.syncProfiles)
+                    }.getOrDefault(emptyList())
                     FolderSyncPollResult(
                         folderSyncStatus = status,
-                        folderAccessRequiredProfileIds = stateSnapshot.syncProfiles
-                            .filterNot { FolderSyncEligibilityGate.hasFolderAccess(getApplication(), it) }
-                            .mapTo(linkedSetOf()) { it.id },
+                        folderAccessRequiredProfileIds = eligibility
+                            .filter { it.folderAccessRequired }
+                            .mapTo(linkedSetOf()) { it.profile.id },
                         globalFolderSyncStatus = buildGlobalFolderSyncStatus(
                             state = stateSnapshot,
                             runtimeStatus = status,
                             previousStatus = stateSnapshot.globalFolderSyncStatus,
+                            eligibility = eligibility,
                         ),
                     )
                 }
@@ -1885,15 +1897,16 @@ class MainViewModel(
         state: MainUiState,
         runtimeStatus: FolderSyncServiceStatus,
         previousStatus: GlobalFolderSyncStatus? = state.globalFolderSyncStatus,
+        eligibility: List<FolderSyncProfileEligibility>? = null,
     ): GlobalFolderSyncStatus {
         val enabledProfiles = state.syncProfiles.filter { profile -> profile.enabled }
         val enrollmentReady = state.deviceIdentity.isEnrolled
         val blockedProfiles = if (enrollmentReady) {
-            runCatching {
+            (eligibility ?: runCatching {
                 FolderSyncEligibilityGate
                     .evaluateProfiles(getApplication(), enabledProfiles)
-                    .filterNot { evaluation -> evaluation.allowed }
-            }.getOrDefault(emptyList())
+            }.getOrDefault(emptyList()))
+                .filterNot { evaluation -> evaluation.allowed }
         } else {
             emptyList()
         }

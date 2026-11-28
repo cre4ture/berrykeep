@@ -39,7 +39,7 @@ object FolderSyncEligibilityGate {
         profiles: List<FolderSyncConfig>,
         network: FolderSyncNetworkSnapshot,
         hasFolderAccess: (FolderSyncConfig) -> Boolean,
-    ): List<FolderSyncProfileEligibility> = profiles.map { profile ->
+    ): List<FolderSyncProfileEligibility> = profiles.filter { it.enabled }.map { profile ->
         if (!hasFolderAccess(profile)) {
             FolderSyncProfileEligibility(
                 profile, allowed = false, folderAccessRequired = true,

@@ -454,7 +454,6 @@ class FolderSyncForegroundService : Service() {
         statusJob = scope.launch {
             while (isActive) {
                 val snapshot = reconcileMutex.withLock {
-                    enforceEligibilityLocked()
                     val status = withContext(Dispatchers.IO) {
                         runCatching { repository.getContinuousFolderSyncStatus() }.getOrNull()
                     }

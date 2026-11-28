@@ -9,6 +9,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.activity.result.ActivityResult
 import io.berrykeep.android.handleFolderPickerResult
+import io.berrykeep.android.folderPickerIntent
 import io.berrykeep.android.data.FolderSyncConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -23,6 +24,35 @@ class FolderSyncAccessInstrumentationTest {
         id = "camera", label = "Fotos", prefix = "photos", localFolder = "/storage/emulated/0/DCIM/Camera",
         localFolderTreeUri = "content://com.android.externalstorage.documents/tree/primary%3ADCIM%2FCamera",
     )
+
+    @Test
+    fun rejectedFolderIsValidatedBeforeAnyPersistableGrantIsTaken() {
+        var error: String? = null
+        var selected = false
+        handleFolderPickerResult(
+            context,
+            ActivityResult(android.app.Activity.RESULT_OK, Intent().apply {
+                // No persistable grant exists. Trying to persist first would report a different error.
+                data = Uri.parse("content://io.berrykeep.missing.documents/tree/primary%3APictures")
+            }),
+            onResolvedSelection = { _, _ -> selected = true },
+            onError = { error = it },
+            validateSelection = { _, _ -> "Select the original folder" },
+        )
+        assertFalse(selected)
+        assertEquals("Select the original folder", error)
+    }
+
+    @Test
+    @Suppress("DEPRECATION")
+    fun pickerUsesADocumentUriForItsInitialLocationAndIgnoresMalformedUris() {
+        val initial = folderPickerIntent(Uri.parse(profile.localFolderTreeUri))
+            .getParcelableExtra<Uri>(android.provider.DocumentsContract.EXTRA_INITIAL_URI)!!
+        assertEquals("primary:DCIM/Camera", android.provider.DocumentsContract.getDocumentId(initial))
+        assertTrue(initial.path!!.contains("/document/"))
+        assertFalse(folderPickerIntent(Uri.parse("broken"))
+            .hasExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI))
+    }
 
     @Test
     fun failedPersistenceAndCancelledSelectionNeverReplaceTheConfiguredFolder() {

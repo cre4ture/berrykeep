@@ -41,6 +41,14 @@ class FolderSyncEligibilityGateTest {
     }
 
     @Test
+    fun disabledProfilesNeverCheckOrRequestFolderAccess() {
+        val decisions = FolderSyncEligibilityGate.evaluateProfiles(listOf(camera.copy(enabled = false)), wifi) {
+            throw AssertionError("Disabled profiles must not check grants")
+        }
+        assertTrue(decisions.isEmpty())
+    }
+
+    @Test
     fun folderAccessMessageTakesPriorityOverOfflineNetwork() {
         val decision = FolderSyncEligibilityGate.evaluateProfiles(
             listOf(camera), FolderSyncNetworkSnapshot(connected = false),

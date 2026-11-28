@@ -229,6 +229,9 @@ class MainActivity : ComponentActivity() {
                                 vm.restoreFolderSyncProfileAccess(profileId, path, uri)
                             },
                             onError = vm::setStatus,
+                            validateSelection = { path, uri ->
+                                vm.validateFolderSyncProfileAccessSelection(profileId, path, uri)
+                            },
                         )
                     }
                 }

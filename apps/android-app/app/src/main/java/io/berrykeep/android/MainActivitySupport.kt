@@ -34,8 +34,20 @@ fun launchFolderPicker(
     onError: (String) -> Unit,
     initialUri: Uri? = null,
 ) {
-    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
-        initialUri?.let { putExtra(DocumentsContract.EXTRA_INITIAL_URI, it) }
+    try {
+        launcher.launch(folderPickerIntent(initialUri))
+    } catch (_: ActivityNotFoundException) {
+        onError("No compatible folder picker found on this device")
+    }
+}
+
+internal fun folderPickerIntent(initialTreeUri: Uri? = null): Intent =
+    Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+        initialTreeUri?.let { treeUri ->
+            runCatching {
+                DocumentsContract.buildDocumentUriUsingTree(treeUri, DocumentsContract.getTreeDocumentId(treeUri))
+            }.getOrNull()?.let { documentUri -> putExtra(DocumentsContract.EXTRA_INITIAL_URI, documentUri) }
+        }
         addFlags(
             Intent.FLAG_GRANT_READ_URI_PERMISSION or
                 Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
@@ -43,13 +55,6 @@ fun launchFolderPicker(
                 Intent.FLAG_GRANT_PREFIX_URI_PERMISSION,
         )
     }
-
-    try {
-        launcher.launch(intent)
-    } catch (_: ActivityNotFoundException) {
-        onError("No compatible folder picker found on this device")
-    }
-}
 
 fun missingOriginalPhotoAccessPermissions(context: Context): Array<String> {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
@@ -134,10 +139,24 @@ fun handleFolderPickerResult(
     result: ActivityResult,
     onResolvedSelection: (String, String) -> Unit,
     onError: (String) -> Unit,
+    validateSelection: (String, String) -> String? = { _, _ -> null },
 ) {
     val treeUri = result.data?.data
     if (result.resultCode != android.app.Activity.RESULT_OK || treeUri == null) {
         onError("Folder selection was cancelled")
+        return
+    }
+
+    val resolvedPath = resolveTreeUriToFilesystemPath(treeUri)
+    if (resolvedPath == null) {
+        onError(
+            "Selected folder could not be mapped to a filesystem path. Please use a folder under shared storage such as DCIM or Documents.",
+        )
+        return
+    }
+    val validationError = validateSelection(resolvedPath, treeUri.toString())
+    if (validationError != null) {
+        onError(validationError)
         return
     }
 
@@ -151,14 +170,7 @@ fun handleFolderPickerResult(
         return
     }
 
-    val resolvedPath = resolveTreeUriToFilesystemPath(treeUri)
-    if (resolvedPath != null) {
-        onResolvedSelection(resolvedPath, treeUri.toString())
-    } else {
-        onError(
-            "Selected folder could not be mapped to a filesystem path. Please use a folder under shared storage such as DCIM or Documents.",
-        )
-    }
+    onResolvedSelection(resolvedPath, treeUri.toString())
 }
 
 private fun resolveTreeUriToFilesystemPath(treeUri: Uri): String? {
