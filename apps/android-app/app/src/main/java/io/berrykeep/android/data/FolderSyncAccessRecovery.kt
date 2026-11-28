@@ -6,5 +6,9 @@ fun FolderSyncConfig.withRestoredFolderAccess(localFolder: String, treeUri: Stri
         "Select the original folder: ${this.localFolder}"
     }
     require(treeUri.isNotBlank()) { "Folder access requires a document tree URI" }
-    return copy(localFolderTreeUri = treeUri)
+    // Native startup state and modification history are keyed by this exact URI string.
+    require(treeUri == localFolderTreeUri) {
+        "Select the original folder and document provider: ${this.localFolder}"
+    }
+    return this
 }

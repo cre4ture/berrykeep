@@ -14,6 +14,8 @@ This is the BerryKeep Android app.
 - Missing Android folder grants pause only the affected SAF profiles. In **Sync**, use
   **Grant folder access** and select the original folder to resume; cancelling or selecting a
   different folder preserves the existing profile and its sync identity.
+- Regranting requires the original tree URI and document provider because native startup state
+  and modification history use that URI as their identity.
 - Optional Rust-backed title latency monitor with configurable period; compact `D` (direct) or `R` (relay) result in the app bar
 - App-bar diagnostic export that writes retained Android application events (including sanitized embedded WebView/JavaScript failures), current connection state, and Rust tracing output to a user-selected text file
 - Connection diagnostics and exports mark a route active only when its latest use has

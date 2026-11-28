@@ -134,6 +134,10 @@ fun openLocationSettings(context: Context): Boolean {
     }.getOrDefault(false)
 }
 
+internal fun folderPickerGrantFlags(resultFlags: Int): Int = resultFlags.and(
+    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+).takeIf { it != 0 } ?: (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+
 fun handleFolderPickerResult(
     context: Context,
     result: ActivityResult,
@@ -160,9 +164,7 @@ fun handleFolderPickerResult(
         return
     }
 
-    val grantFlags = result.data?.flags
-        ?.and(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-        ?: (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+    val grantFlags = folderPickerGrantFlags(result.data?.flags ?: 0)
     runCatching {
         context.contentResolver.takePersistableUriPermission(treeUri, grantFlags)
     }.onFailure {
