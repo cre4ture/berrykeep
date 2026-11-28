@@ -20,6 +20,7 @@ use crate::relay_security::{
     RelayTunnelSourceSecurityConfig, RelayTunnelTargetSecurityConfig, build_source_tls_config,
     build_target_tls_config, relay_tls_server_name,
 };
+use crate::websocket_client::RootTrustScope;
 use crate::ws_stream::WebSocketByteStream;
 use common::ClusterId;
 
@@ -135,11 +136,35 @@ impl RelayTunnelClient {
         client_identity_pem: Option<&[u8]>,
         ticket: &RelayTicket,
     ) -> Result<Self> {
+        Self::connect_source_with_root_trust(
+            base_url,
+            server_ca_pem,
+            client_identity_pem,
+            ticket,
+            RootTrustScope::ConfiguredCa,
+        )
+        .await
+    }
+
+    pub(crate) async fn connect_source_with_root_trust(
+        base_url: &str,
+        server_ca_pem: Option<&str>,
+        client_identity_pem: Option<&[u8]>,
+        ticket: &RelayTicket,
+        root_trust_scope: RootTrustScope,
+    ) -> Result<Self> {
         ticket.validate()?;
         let control = RelayTunnelControlMessage::ConnectSource {
             ticket: ticket.clone(),
         };
-        let client = Self::connect(base_url, server_ca_pem, client_identity_pem, control).await?;
+        let client = Self::connect(
+            base_url,
+            server_ca_pem,
+            client_identity_pem,
+            control,
+            root_trust_scope,
+        )
+        .await?;
         if client.session.security_mode != ticket.security_mode {
             bail!(
                 "paired relay session security mode {:?} does not match source ticket security mode {:?}",
@@ -156,9 +181,33 @@ impl RelayTunnelClient {
         client_identity_pem: Option<&[u8]>,
         request: RelayTunnelAcceptRequest,
     ) -> Result<Self> {
+        Self::accept_target_with_root_trust(
+            base_url,
+            server_ca_pem,
+            client_identity_pem,
+            request,
+            RootTrustScope::ConfiguredCa,
+        )
+        .await
+    }
+
+    pub(crate) async fn accept_target_with_root_trust(
+        base_url: &str,
+        server_ca_pem: Option<&str>,
+        client_identity_pem: Option<&[u8]>,
+        request: RelayTunnelAcceptRequest,
+        root_trust_scope: RootTrustScope,
+    ) -> Result<Self> {
         request.validate()?;
         let control = RelayTunnelControlMessage::AcceptTarget { request };
-        Self::connect(base_url, server_ca_pem, client_identity_pem, control).await
+        Self::connect(
+            base_url,
+            server_ca_pem,
+            client_identity_pem,
+            control,
+            root_trust_scope,
+        )
+        .await
     }
 
     pub fn session(&self) -> &RelayTunnelSession {
@@ -345,9 +394,16 @@ impl RelayTunnelClient {
         server_ca_pem: Option<&str>,
         client_identity_pem: Option<&[u8]>,
         control: RelayTunnelControlMessage,
+        root_trust_scope: RootTrustScope,
     ) -> Result<Self> {
         let ws_url = relay_tunnel_ws_url(base_url)?;
-        let stream = open_websocket_io(&ws_url, server_ca_pem, client_identity_pem).await?;
+        let stream = open_websocket_io(
+            &ws_url,
+            server_ca_pem,
+            client_identity_pem,
+            root_trust_scope,
+        )
+        .await?;
         let (mut websocket, _response) = timeout(
             RELAY_TUNNEL_CONNECT_TIMEOUT,
             client_async(ws_url.as_str(), stream),
@@ -480,6 +536,7 @@ async fn open_websocket_io(
     url: &Url,
     server_ca_pem: Option<&str>,
     client_identity_pem: Option<&[u8]>,
+    root_trust_scope: RootTrustScope,
 ) -> Result<Box<dyn AsyncIo>> {
     let host = url
         .host_str()
@@ -505,6 +562,7 @@ async fn open_websocket_io(
                 TlsConnector::from(std::sync::Arc::new(build_tls_client_config(
                     server_ca_pem,
                     client_identity_pem,
+                    root_trust_scope,
                 )?))
                 .connect(server_name, tcp),
             )
@@ -524,9 +582,15 @@ async fn open_websocket_io(
 fn build_tls_client_config(
     server_ca_pem: Option<&str>,
     client_identity_pem: Option<&[u8]>,
+    root_trust_scope: RootTrustScope,
 ) -> Result<rustls::ClientConfig> {
-    crate::websocket_client::build_rendezvous_tls_client_config(server_ca_pem, client_identity_pem)
-        .context("failed building relay tunnel TLS client config")
+    crate::websocket_client::build_tls_client_config_with_root_trust(
+        server_ca_pem,
+        client_identity_pem,
+        None,
+        root_trust_scope,
+    )
+    .context("failed building relay tunnel TLS client config")
 }
 
 #[cfg(test)]
@@ -562,7 +626,7 @@ mod tests {
     fn relay_tunnel_rejects_custom_ca_pem_without_certificates() {
         for pem in ["", "not a certificate"] {
             assert!(
-                build_tls_client_config(Some(pem), None).is_err(),
+                build_tls_client_config(Some(pem), None, RootTrustScope::ConfiguredCa).is_err(),
                 "relay tunnel TLS must validate explicit CAs like the wake channel"
             );
         }

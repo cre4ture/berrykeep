@@ -41,7 +41,7 @@ pub struct ExpectedNodeServerIdentity {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RootTrustScope {
+pub(crate) enum RootTrustScope {
     ConfiguredCa,
     PlatformAndConfiguredCa,
 }
@@ -209,19 +209,7 @@ pub fn build_tls_client_config(
     )
 }
 
-pub(crate) fn build_rendezvous_tls_client_config(
-    server_ca_pem: Option<&str>,
-    client_identity_pem: Option<&[u8]>,
-) -> Result<rustls::ClientConfig> {
-    build_tls_client_config_with_root_trust(
-        server_ca_pem,
-        client_identity_pem,
-        None,
-        RootTrustScope::PlatformAndConfiguredCa,
-    )
-}
-
-fn build_tls_client_config_with_root_trust(
+pub(crate) fn build_tls_client_config_with_root_trust(
     server_ca_pem: Option<&str>,
     client_identity_pem: Option<&[u8]>,
     expected_server_identity: Option<ExpectedNodeServerIdentity>,

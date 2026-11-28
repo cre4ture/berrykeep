@@ -28,6 +28,7 @@ use crate::relay::{
 };
 use crate::relay_tunnel::{RelayTunnelAcceptRequest, RelayTunnelClient, RelayTunnelSession};
 use crate::relay_wake::{RelayWakeClient, RelayWakeRegistration};
+use crate::websocket_client::{RootTrustScope, websocket_url};
 
 mod service_health;
 pub use service_health::{RendezvousServiceHealth, RendezvousServiceHealthSnapshot, ServiceHealth};
@@ -921,11 +922,12 @@ impl RendezvousControlClient {
         };
         let mut last_error = None;
         for base_url in relay_urls {
-            match RelayTunnelClient::connect_source(
+            match RelayTunnelClient::connect_source_with_root_trust(
                 base_url,
                 self.server_ca_pem.as_deref(),
                 self.client_identity_pem.as_deref(),
                 ticket,
+                relay_tunnel_root_trust_scope(base_url, &self.config.rendezvous_urls),
             )
             .await
             {
@@ -961,11 +963,12 @@ impl RendezvousControlClient {
 
         let mut last_error = None;
         for base_url in &self.config.rendezvous_urls {
-            match RelayTunnelClient::accept_target(
+            match RelayTunnelClient::accept_target_with_root_trust(
                 base_url,
                 self.server_ca_pem.as_deref(),
                 self.client_identity_pem.as_deref(),
                 request.clone(),
+                RootTrustScope::PlatformAndConfiguredCa,
             )
             .await
             {
@@ -1583,6 +1586,20 @@ impl TrackedRendezvousRuntimeState {
     }
 }
 
+fn relay_tunnel_root_trust_scope(relay_url: &str, configured_urls: &[String]) -> RootTrustScope {
+    let Ok(relay) = websocket_url(relay_url, "") else {
+        return RootTrustScope::ConfiguredCa;
+    };
+    if configured_urls.iter().any(|configured| {
+        websocket_url(configured, "").is_ok_and(|configured| configured.origin() == relay.origin())
+    }) {
+        RootTrustScope::PlatformAndConfiguredCa
+    } else {
+        // Ticket issuers can advertise other relays, but cannot grant them platform trust.
+        RootTrustScope::ConfiguredCa
+    }
+}
+
 fn default_heartbeat_interval_secs() -> u64 {
     15
 }
@@ -1780,6 +1797,42 @@ fn format_diagnostic_timestamp(unix: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_ticket_only_uses_platform_roots_for_configured_origins() {
+        let configured = vec![
+            "https://relay.example:9443/service/".to_string(),
+            "https://public.example/".to_string(),
+        ];
+        for (relay_url, expected) in [
+            (
+                "https://relay.example:9443/other",
+                RootTrustScope::PlatformAndConfiguredCa,
+            ),
+            (
+                "wss://public.EXAMPLE:443/relay/tunnel/ws",
+                RootTrustScope::PlatformAndConfiguredCa,
+            ),
+            (
+                "https://unconfigured.example/",
+                RootTrustScope::ConfiguredCa,
+            ),
+            (
+                "https://public.example.attacker/",
+                RootTrustScope::ConfiguredCa,
+            ),
+            ("https://relay.example:9444/", RootTrustScope::ConfiguredCa),
+            ("http://public.example/", RootTrustScope::ConfiguredCa),
+            ("not a URL", RootTrustScope::ConfiguredCa),
+        ] {
+            assert_eq!(
+                relay_tunnel_root_trust_scope(relay_url, &configured),
+                expected,
+                "{relay_url}"
+            );
+        }
+    }
+
     use crate::relay::{RelayTunnelSecurityMode, RelayTunnelSessionKind};
     use axum::extract::Query;
     use axum::http::StatusCode;

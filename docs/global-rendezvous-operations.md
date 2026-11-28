@@ -28,8 +28,11 @@ Outbound rendezvous HTTP and WebSocket connections trust the platform roots plus
 any configured private rendezvous CA. This allows a node to use private LAN
 services and public CA-signed global services together while still checking each
 service's hostname or IP address. Direct connections retain their configured CA
-scope, with or without a stable node identity. Only the rendezvous wake and relay
-tunnel callers opt into combining platform and private roots.
+scope, with or without a stable node identity. Relay tunnel connections combine
+platform and private roots only for locally configured rendezvous origins. Other
+relay URLs supplied by a ticket retain the configured CA scope. Origin matching
+normalizes HTTP/WebSocket scheme pairs and default ports, and does not grant
+trust to different hosts, ports, or insecure schemes.
 
 ## Phase-2 configuration contract
 
