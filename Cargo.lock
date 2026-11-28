@@ -6451,6 +6451,8 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite 0.24.0",
  "tokio-util",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
  "x509-parser 0.16.0",
  "yamux",

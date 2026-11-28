@@ -279,7 +279,17 @@ fn websocket_root_certificates(
     // Direct connections retain their configured CA scope, with or without a node identity.
     if server_ca_pem.is_none() || root_trust_scope == RootTrustScope::PlatformAndConfiguredCa {
         let native = load_native_certs();
-        let _ = roots.add_parsable_certificates(native.certs);
+        let (certificates_added, certificates_ignored) =
+            roots.add_parsable_certificates(native.certs);
+        let native_store_errors = native.errors.len();
+        if certificates_added == 0 || certificates_ignored > 0 || native_store_errors > 0 {
+            tracing::warn!(
+                certificates_added,
+                certificates_ignored,
+                native_store_errors,
+                "platform websocket trust roots are incomplete"
+            );
+        }
         if roots.is_empty() {
             bail!("failed loading native root certificates for websocket TLS");
         }
@@ -623,6 +633,29 @@ mod tests {
         .unwrap();
 
         assert_server_trust(&roots, &server, "rendezvous.example", true);
+    }
+
+    #[test]
+    fn websocket_reports_native_loading_failure_when_custom_ca_keeps_it_usable() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let (_, custom_ca_pem, server) = test_ca_and_server_certificate();
+        let captured = Arc::new(common::logging::LogBuffer::new(10));
+        let subscriber = tracing_subscriber::registry()
+            .with(common::logging::LogCaptureLayer::new(captured.clone()));
+        let roots = tracing::subscriber::with_default(subscriber, || {
+            websocket_root_certificates(
+                Some(&custom_ca_pem),
+                RootTrustScope::PlatformAndConfiguredCa,
+                native_certificate_loading_failure,
+            )
+        })
+        .unwrap();
+
+        assert_server_trust(&roots, &server, "rendezvous.example", true);
+        let logs = captured.render_text();
+        assert!(logs.contains("platform websocket trust roots are incomplete"));
+        assert!(logs.contains("native_store_errors=1"));
     }
 
     #[test]

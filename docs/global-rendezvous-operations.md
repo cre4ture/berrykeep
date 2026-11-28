@@ -32,7 +32,11 @@ scope, with or without a stable node identity. Relay tunnel connections combine
 platform and private roots only for locally configured rendezvous origins. Other
 relay URLs supplied by a ticket retain the configured CA scope. Origin matching
 normalizes HTTP/WebSocket scheme pairs and default ports, and does not grant
-trust to different hosts, ports, or insecure schemes.
+trust to different hosts, ports, or scheme downgrades.
+
+If platform roots cannot be loaded completely, TLS logs the number of loaded and
+ignored certificates and loader errors. A configured private CA remains usable,
+so LAN connectivity can continue while the platform trust store is repaired.
 
 ## Phase-2 configuration contract
 

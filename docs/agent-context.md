@@ -74,6 +74,8 @@ Purpose: fast bootstrap for coding sessions without replaying full tool/chat his
   their configured CA scope, with or without a stable node identity. Relay ticket
   URLs gain platform trust only when their origin matches a locally configured
   rendezvous endpoint; other ticket URLs retain the configured CA scope.
+- Incomplete platform trust stores emit a warning while a configured private CA
+  remains usable.
 - Quick validation: `cargo +stable test -p transport-sdk -p server-node-sdk --lib`.
 - Source of truth: `crates/server-node-sdk/src/lib.rs`,
   `crates/transport-sdk/src/websocket_client.rs`, and the node certificate renewal
