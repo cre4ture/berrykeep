@@ -28,3 +28,25 @@ pub(crate) fn with_java_exception_boundary<T>(
         Err(error) => Err(error).context(description),
     }
 }
+
+/// Keep a pending operation exception intact while running best-effort cleanup.
+/// Cleanup exceptions are consumed and returned separately, so a Drop implementation
+/// can ignore them without discarding completed work or hiding the primary error.
+pub(crate) fn with_java_cleanup(
+    env: &mut JNIEnv<'_>,
+    cleanup: impl FnOnce(&mut JNIEnv<'_>) -> Result<()>,
+) -> Result<()> {
+    let operation_exception = env.exception_occurred()?;
+    env.exception_clear()?;
+    let cleanup_result = with_java_exception_boundary(env, cleanup);
+    if !operation_exception.is_null() {
+        env.throw(operation_exception)?;
+    }
+    cleanup_result
+}
+
+pub(crate) fn clear_pending_java_exception(env: &mut JNIEnv<'_>) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}

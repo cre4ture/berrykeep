@@ -1,5 +1,6 @@
 #![allow(unsafe_code)]
 
+use crate::java_exception_boundary::{clear_pending_java_exception, with_java_cleanup};
 use anyhow::{Context, Result};
 use client_sdk::BerryKeepClient;
 use common::content_fingerprint::FingerprintingReader;
@@ -790,9 +791,11 @@ impl Read for JavaInputStreamReader<'_, '_> {
 
 impl Drop for JavaInputStreamReader<'_, '_> {
     fn drop(&mut self) {
-        let _ = self
-            .env
-            .call_method(&self.input_stream, "close", "()V", &[]);
+        let input_stream = &self.input_stream;
+        let _ = with_java_cleanup(self.env, |env| {
+            env.call_method(input_stream, "close", "()V", &[])?;
+            Ok(())
+        });
     }
 }
 
@@ -906,12 +909,6 @@ impl Drop for JavaOutputStreamWriter<'_, '_> {
     }
 }
 
-fn clear_pending_java_exception(env: &mut JNIEnv<'_>) {
-    if env.exception_check().unwrap_or(false) {
-        let _ = env.exception_clear();
-    }
-}
-
 fn jni_output_error(env: &mut JNIEnv<'_>, error: jni::errors::Error) -> std::io::Error {
     clear_pending_java_exception(env);
     std::io::Error::other(error.to_string())
@@ -948,18 +945,35 @@ fn saf_file_content_fingerprint(
 ) -> Result<String> {
     with_bridge_env(|env, class| {
         let input_stream = open_tree_input_stream(env, &class, tree_uri, relative_path)?;
-        let mut reader = JavaInputStreamReader::new(env, input_stream)?;
-        let mut fingerprinting_reader = FingerprintingReader::new(&mut reader, size_bytes);
-        let mut buffer = [0_u8; 64 * 1024];
-        loop {
-            let read = fingerprinting_reader.read(&mut buffer).with_context(|| {
-                format!("failed to read SAF file for fingerprinting {relative_path}")
-            })?;
-            if read == 0 {
-                break;
-            }
+        fingerprint_java_input_stream(env, input_stream, size_bytes)
+            .with_context(|| format!("failed to fingerprint SAF file {relative_path}"))
+    })
+}
+
+fn fingerprint_java_input_stream<'local>(
+    env: &mut JNIEnv<'local>,
+    input_stream: JObject<'local>,
+    size_bytes: u64,
+) -> Result<String> {
+    let mut reader = JavaInputStreamReader::new(env, input_stream)?;
+    let mut fingerprinting_reader = FingerprintingReader::new(&mut reader, size_bytes);
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = fingerprinting_reader
+            .read(&mut buffer)
+            .context("failed to read SAF input stream for fingerprinting")?;
+        if read == 0 {
+            break;
         }
-        fingerprinting_reader.finish()
+    }
+    fingerprinting_reader.finish()
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn test_fingerprint_input_stream(stream: GlobalRef, size_bytes: u64) -> Result<String> {
+    with_bridge_env(|env, _class| {
+        let input_stream = env.new_local_ref(stream.as_obj())?;
+        fingerprint_java_input_stream(env, input_stream, size_bytes)
     })
 }
 

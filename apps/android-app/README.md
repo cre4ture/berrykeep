@@ -82,6 +82,8 @@ In GitHub Actions, store the keystore itself as base64 in `BERRYKEEP_ANDROID_INT
   Android application context before Iroh can construct its system DNS resolver.
 - Native SAF and preferences callbacks consume pending Java exceptions before detaching a
   worker from the JVM, returning the Java error details through Rust instead of killing the app.
+  Best-effort input stream cleanup preserves primary read errors and completed fingerprints
+  even when closing the stream throws a second Java exception.
 - Native connection diagnostics feed a process-wide Kotlin `StateFlow`; the UI observes that
   in-memory source directly. Durable connection-status snapshots are conflated on an IO worker and
   flushed when the app moves to the background, rather than re-reading and rewriting JSON on every

@@ -6,6 +6,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.json.JSONArray
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -21,6 +22,39 @@ class RustSafBridgeInstrumentationTest {
     fun setUp() {
         TestTreeDocumentsProvider.resetRoot(appContext)
         RustSafBridge.initialize(appContext)
+    }
+
+    @Test
+    fun nativeInputCleanupFailurePreservesCompletedFingerprint() {
+        val bytes = byteArrayOf(1, 2, 3)
+        val expected = RustClientTestBridge.fingerprintSafInputStream(bytes.inputStream(), bytes.size.toLong())
+        val closeCount = java.util.concurrent.atomic.AtomicInteger()
+        val input = object : java.io.ByteArrayInputStream(bytes) {
+            override fun close() {
+                closeCount.incrementAndGet()
+                throw java.io.IOException("secondary close failure")
+            }
+        }
+        assertEquals(expected, RustClientTestBridge.fingerprintSafInputStream(input, bytes.size.toLong()))
+        assertEquals(1, closeCount.get())
+    }
+
+    @Test
+    fun nativeInputCleanupPreservesPrimaryReadErrorAndStillClosesStream() {
+        val closeCount = java.util.concurrent.atomic.AtomicInteger()
+        val input = object : java.io.InputStream() {
+            override fun read(): Int = throw SecurityException("primary read failure")
+            override fun close() {
+                closeCount.incrementAndGet()
+                throw java.io.IOException("secondary close failure")
+            }
+        }
+        val error = assertThrows(RuntimeException::class.java) {
+            RustClientTestBridge.fingerprintSafInputStream(input, 1)
+        }
+        assertTrue(error.message.orEmpty().contains("primary read failure"))
+        assertFalse(error.message.orEmpty().contains("secondary close failure"))
+        assertEquals(1, closeCount.get())
     }
 
     @Test

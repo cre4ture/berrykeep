@@ -9,6 +9,9 @@ object RustClientTestBridge {
     external fun scanSafTreeAfterJavaException(treeUri: String): String
 
     @JvmStatic
+    external fun fingerprintSafInputStream(input: java.io.InputStream, sizeBytes: Long): String
+
+    @JvmStatic
     external fun getAndroidSystemDnsServerCount(): Int
 
     @JvmStatic

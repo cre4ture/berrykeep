@@ -18,8 +18,8 @@ use common::ClusterId;
 use futures_util::{Sink, Stream};
 use jni::{
     JNIEnv,
-    objects::{JClass, JString},
-    sys::{jboolean, jint, jstring},
+    objects::{JClass, JObject, JString},
+    sys::{jboolean, jint, jlong, jstring},
 };
 use serde::Serialize;
 use std::{
@@ -816,6 +816,36 @@ pub unsafe extern "system" fn Java_io_berrykeep_android_data_RustClientTestBridg
         Ok(json) => json,
         Err(error) => {
             throw_java_error(&mut env, format!("SAF recovery test failed: {error:#}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// This function is intended to be called from Java via JNI during instrumentation tests.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_io_berrykeep_android_data_RustClientTestBridge_fingerprintSafInputStream(
+    mut env: JNIEnv,
+    _class: JClass,
+    input_stream: JObject,
+    size_bytes: jlong,
+) -> jstring {
+    let result = (|| -> Result<String> {
+        super::android_saf_backend::initialize_backend_bridge(&mut env)?;
+        let input_stream = env.new_global_ref(input_stream)?;
+        let size_bytes =
+            u64::try_from(size_bytes).context("input stream size must be nonnegative")?;
+        std::thread::spawn(move || {
+            super::android_saf_backend::test_fingerprint_input_stream(input_stream, size_bytes)
+        })
+        .join()
+        .map_err(|_| anyhow::anyhow!("SAF input stream test thread panicked"))?
+    })();
+    match result.and_then(|fingerprint| Ok(env.new_string(fingerprint)?.into_raw())) {
+        Ok(fingerprint) => fingerprint,
+        Err(error) => {
+            throw_java_error(&mut env, format!("SAF fingerprint test failed: {error:#}"));
             std::ptr::null_mut()
         }
     }
