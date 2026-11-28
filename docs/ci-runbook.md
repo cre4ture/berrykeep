@@ -273,6 +273,12 @@ just ci-ios
 
 - On macOS, `just ci-required-macos` reproduces the full required set including the iOS lane.
 
+Server Node HTTP and TLS listeners give in-flight requests five seconds to
+finish after a shutdown signal, then close the remaining connections. The
+`http_listeners_bound_shutdown_with_stalled_requests` SDK unit test holds
+requests open on the public, S3, and local-status HTTP listeners to verify
+that they cannot block process teardown indefinitely.
+
 ## Portable Server Node artifacts and packages
 
 The `Static Server Node (x86_64)` job runs on every normal CI invocation and
