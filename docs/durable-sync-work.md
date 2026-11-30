@@ -23,6 +23,16 @@ ownership, including when another key acquired an expired resource. Execution
 progress is separate from the desired operation payload: retries and orphan
 recovery retain it, unchanged planning cannot reset it, and superseding work
 starts with fresh progress.
+`complete_with_observations` can publish guarded namespace/fence observations
+across scopes and acknowledge successful work in one transaction. Expected
+values compare as JSON values; missing rows and stored JSON null remain distinct.
+Duplicate changes and selected malformed proof are errors. Observation mismatch
+publishes nothing and returns `ObservationChanged` with ownership/progress still
+active: the adapter must re-inspect or finish with Retry/Conflict, rather than
+retrying the same publication in a busy loop. SQL failures likewise roll back
+all observations and the acknowledgement. Its executor wrapper shares ordinary
+lease renewal and releases only its own stale claim after supersession;
+Retry/Conflict never publish observation deltas.
 Each production profile has one executor process, protected by an exclusive
 SQLite ownership-sidecar transaction retained by all of its journal clones.
 Its OS lock works on Android as well as desktop platforms and leaves the main
