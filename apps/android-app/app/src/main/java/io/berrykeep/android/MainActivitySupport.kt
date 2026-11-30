@@ -32,8 +32,22 @@ fun readAndroidSystemAccessState(context: Context): AndroidSystemAccessState {
 fun launchFolderPicker(
     launcher: ManagedActivityResultLauncher<Intent, ActivityResult>,
     onError: (String) -> Unit,
+    initialUri: Uri? = null,
 ) {
-    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+    try {
+        launcher.launch(folderPickerIntent(initialUri))
+    } catch (_: ActivityNotFoundException) {
+        onError("No compatible folder picker found on this device")
+    }
+}
+
+internal fun folderPickerIntent(initialTreeUri: Uri? = null): Intent =
+    Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+        initialTreeUri?.let { treeUri ->
+            runCatching {
+                DocumentsContract.buildDocumentUriUsingTree(treeUri, DocumentsContract.getTreeDocumentId(treeUri))
+            }.getOrNull()?.let { documentUri -> putExtra(DocumentsContract.EXTRA_INITIAL_URI, documentUri) }
+        }
         addFlags(
             Intent.FLAG_GRANT_READ_URI_PERMISSION or
                 Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
@@ -41,13 +55,6 @@ fun launchFolderPicker(
                 Intent.FLAG_GRANT_PREFIX_URI_PERMISSION,
         )
     }
-
-    try {
-        launcher.launch(intent)
-    } catch (_: ActivityNotFoundException) {
-        onError("No compatible folder picker found on this device")
-    }
-}
 
 fun missingOriginalPhotoAccessPermissions(context: Context): Array<String> {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
@@ -127,33 +134,45 @@ fun openLocationSettings(context: Context): Boolean {
     }.getOrDefault(false)
 }
 
+internal fun folderPickerGrantFlags(resultFlags: Int): Int = resultFlags.and(
+    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+).takeIf { it != 0 } ?: (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+
 fun handleFolderPickerResult(
     context: Context,
     result: ActivityResult,
     onResolvedSelection: (String, String) -> Unit,
     onError: (String) -> Unit,
+    validateSelection: (String, String) -> String? = { _, _ -> null },
 ) {
     val treeUri = result.data?.data
-    if (treeUri == null) {
+    if (result.resultCode != android.app.Activity.RESULT_OK || treeUri == null) {
         onError("Folder selection was cancelled")
         return
     }
 
-    val grantFlags = result.data?.flags
-        ?.and(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-        ?: (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-    runCatching {
-        context.contentResolver.takePersistableUriPermission(treeUri, grantFlags)
-    }
-
     val resolvedPath = resolveTreeUriToFilesystemPath(treeUri)
-    if (resolvedPath != null) {
-        onResolvedSelection(resolvedPath, treeUri.toString())
-    } else {
+    if (resolvedPath == null) {
         onError(
             "Selected folder could not be mapped to a filesystem path. Please use a folder under shared storage such as DCIM or Documents.",
         )
+        return
     }
+    val validationError = validateSelection(resolvedPath, treeUri.toString())
+    if (validationError != null) {
+        onError(validationError)
+        return
+    }
+
+    val grantFlags = folderPickerGrantFlags(result.data?.flags ?: 0)
+    runCatching {
+        context.contentResolver.takePersistableUriPermission(treeUri, grantFlags)
+    }.onFailure {
+        onError("Unable to retain folder access. Please select the folder again.")
+        return
+    }
+
+    onResolvedSelection(resolvedPath, treeUri.toString())
 }
 
 private fun resolveTreeUriToFilesystemPath(treeUri: Uri): String? {

@@ -10,7 +10,6 @@ import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import androidx.core.content.ContextCompat
-import io.berrykeep.android.data.FolderSyncConfig
 import io.berrykeep.android.data.FolderSyncNetworkPolicy
 import io.berrykeep.android.data.normalizeWifiSsid
 
@@ -31,11 +30,6 @@ data class FolderSyncNetworkSnapshot(
 data class FolderSyncNetworkDecision(
     val allowed: Boolean,
     val reason: String,
-)
-
-data class FolderSyncProfileNetworkDecision(
-    val profile: FolderSyncConfig,
-    val decision: FolderSyncNetworkDecision,
 )
 
 object FolderSyncNetworkGate {
@@ -162,19 +156,6 @@ object FolderSyncNetworkGate {
             allowed = false,
             reason = "Connected network type is not supported by this profile",
         )
-    }
-
-    fun evaluateProfiles(
-        context: Context,
-        profiles: List<FolderSyncConfig>,
-    ): List<FolderSyncProfileNetworkDecision> {
-        val snapshot = currentSnapshot(context)
-        return profiles.map { profile ->
-            FolderSyncProfileNetworkDecision(
-                profile = profile,
-                decision = evaluate(profile.networkPolicy, snapshot),
-            )
-        }
     }
 
     private fun currentWifiSsid(
