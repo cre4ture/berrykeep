@@ -27,7 +27,9 @@ encrypted inner TLS stream, not application payloads or inner TLS termination.
 The configured rendezvous client's HTTP and WebSocket connections trust platform
 roots plus any configured private rendezvous CA. This allows a node to use private LAN
 services and public CA-signed global services together while still checking each
-service's hostname or IP address. Direct connections retain their configured CA
+service's hostname or IP address. This additive policy also applies to private-only
+deployments and to nodes using the public-CA or cluster-CA fallback because no
+rendezvous-specific CA was configured. Direct connections retain their configured CA
 scope, with or without a stable node identity. Relay tunnel connections combine
 platform and private roots only for origins in the client's effective rendezvous
 configuration. This includes local seed URLs and authenticated cluster-managed

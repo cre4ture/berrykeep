@@ -289,7 +289,13 @@ fn websocket_root_certificates(
     // Only rendezvous callers opt into mixing platform roots with their private CA.
     // Direct connections retain their configured CA scope, with or without a node identity.
     if server_ca_pem.is_none() || root_trust_scope == RootTrustScope::PlatformAndConfiguredCa {
-        roots.roots.extend(load_native_roots()?.roots);
+        match load_native_roots() {
+            Ok(native_roots) => roots.roots.extend(native_roots.roots),
+            Err(_) if !roots.is_empty() => {
+                tracing::warn!("platform TLS root loading failed; retaining configured private CA")
+            }
+            Err(error) => return Err(error),
+        }
         if roots.is_empty() {
             bail!("failed loading native root certificates for websocket TLS");
         }
@@ -672,6 +678,27 @@ mod tests {
                 .to_string()
                 .contains("failed loading native root certificates")
         );
+    }
+
+    #[test]
+    fn websocket_preserves_private_ca_when_platform_loader_returns_an_error() {
+        let (_, private_ca_pem, server) = test_ca_and_server_certificate();
+        let roots = websocket_root_certificates(
+            Some(&private_ca_pem),
+            RootTrustScope::PlatformAndConfiguredCa,
+            || Err(anyhow!("test platform loader failure")),
+        )
+        .expect("a platform loader error must not disable the configured private CA");
+        assert_server_trust(&roots, &server, "rendezvous.example", true);
+    }
+
+    #[test]
+    fn websocket_propagates_platform_loader_errors_without_a_private_ca() {
+        let error = websocket_root_certificates(None, RootTrustScope::ConfiguredCa, || {
+            Err(anyhow!("test platform loader failure"))
+        })
+        .expect_err("platform roots are required without a configured private CA");
+        assert!(error.to_string().contains("test platform loader failure"));
     }
 
     #[test]

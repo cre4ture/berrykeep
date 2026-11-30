@@ -78,7 +78,8 @@ Purpose: fast bootstrap for coding sessions without replaying full tool/chat his
 - Live certificate or trust-root reloads replace relay wake tasks by client instance,
   so unchanged rendezvous URLs cannot retain expired credentials.
 - Configured rendezvous WebSocket connections combine platform and configured private roots,
-  matching HTTP trust for mixed public/private services. Direct connections retain
+  including the public-CA or cluster-CA fallback, matching HTTP trust for mixed
+  public/private services and private-only deployments. Direct connections retain
   their configured CA scope, with or without a stable node identity. Relay ticket
   URLs gain platform trust only when their origin matches the effective rendezvous
   configuration, including authenticated cluster-managed contact lists; other
