@@ -61,6 +61,7 @@ import {
 } from "recharts";
 import { formatBytes, formatUnixTs } from "../lib/format";
 import { useAdminAccess } from "../lib/admin-access";
+import { HostRetirementControl, HostRetirementHistory } from "../components/HostRetirement";
 
 type StorageHistoryRangeKey = "24h" | "7d" | "30d" | "90d" | "1y" | "all";
 
@@ -1012,6 +1013,7 @@ export function DashboardPage() {
                       <Table.Th>Metadata</Table.Th>
                       <Table.Th>Snapshot</Table.Th>
                       <Table.Th>Last heartbeat</Table.Th>
+                      <Table.Th>Actions</Table.Th>
                     </Table.Tr>
                   </Table.Thead>
                   <Table.Tbody>
@@ -1075,11 +1077,15 @@ export function DashboardPage() {
                             )}
                           </Table.Td>
                           <Table.Td>{formatUnixTs(node.last_heartbeat_unix)}</Table.Td>
+                          <Table.Td><HostRetirementControl node={node} localNodeId={clusterSummary?.local_node_id}
+                            localRetired={clusterSummary?.local_node_retired ?? false}
+                            adminToken={normalizedAdminTokenOverride || undefined}
+                            onRetired={() => Promise.all([nodesQuery.refetch(), clusterSummaryQuery.refetch(), replicationPlanQuery.refetch()])} /></Table.Td>
                         </Table.Tr>
                       )})
                     ) : (
                       <Table.Tr>
-                        <Table.Td colSpan={11}>
+                        <Table.Td colSpan={12}>
                           <Text c="dimmed">No nodes discovered yet.</Text>
                         </Table.Td>
                       </Table.Tr>
@@ -1087,6 +1093,10 @@ export function DashboardPage() {
                   </Table.Tbody>
                 </Table>
               </ScrollArea>
+              {clusterSummary?.membership_ready === false && !clusterSummary.local_node_retired ? <Alert color="blue" title="Cluster membership catch-up">
+                Cluster transfers are paused until membership is synchronized. Permanently failed hosts can still be removed here.
+              </Alert> : null}
+              <HostRetirementHistory enabled={canInspectCluster} adminToken={normalizedAdminTokenOverride || undefined} localNodeId={clusterSummary?.local_node_id} />
             </Stack>
           </Card>
         </Grid.Col>

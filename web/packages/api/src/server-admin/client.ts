@@ -64,6 +64,9 @@ import type {
   NodeCertificateStatusResponse,
   NodeConnectionPriorityView,
   NodeDescriptor,
+  NodeRetirementPreflight,
+  NodeRetirementStatus,
+  RetireNodeRequest,
   NodeEnrollmentPackage,
   OperationCatalogResponse,
   OperationRun,
@@ -755,6 +758,18 @@ export async function getClusterNodes(
   return fetchAdminJson<NodeDescriptor[]>(apiV1("/cluster/nodes"), {
     adminTokenOverride
   });
+}
+
+export async function getNodeRetirementPreflight(nodeId: string, adminTokenOverride?: string): Promise<NodeRetirementPreflight> {
+  return fetchAdminJson<NodeRetirementPreflight>(apiV1(`/auth/cluster/nodes/${encodeURIComponent(nodeId)}/retirement-preflight`), { adminTokenOverride });
+}
+
+export async function retireClusterNode(nodeId: string, request: RetireNodeRequest, adminTokenOverride?: string): Promise<NodeRetirementStatus> {
+  return fetchAdminJson<NodeRetirementStatus>(apiV1(`/auth/cluster/nodes/${encodeURIComponent(nodeId)}/retire`), { adminTokenOverride, method: "POST", body: request });
+}
+
+export async function getClusterRetirements(adminTokenOverride?: string): Promise<NodeRetirementStatus[]> {
+  return fetchAdminJson<NodeRetirementStatus[]>(apiV1("/auth/cluster/retirements"), { adminTokenOverride });
 }
 
 export async function getClusterTaskQueues(
