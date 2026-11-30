@@ -54,6 +54,7 @@ type GuardResult<T> = Result<T, NamespacePathError>;
 pub struct NamespacePathGuard {
     source: PhysicalSourceProof,
     target_alias: bool,
+    exclusive: bool,
     // Close the source before releasing its containing directories.
     _source_handle: File,
     _held: Vec<File>,
@@ -64,6 +65,19 @@ impl NamespacePathGuard {
         root: &Path,
         source: &PhysicalSourceProof,
         target: Option<&str>,
+    ) -> GuardResult<Self> {
+        Self::acquire(root, source, target, false)
+    }
+
+    pub(crate) fn open_for_delete(root: &Path, source: &PhysicalSourceProof) -> GuardResult<Self> {
+        Self::acquire(root, source, None, true)
+    }
+
+    fn acquire(
+        root: &Path,
+        source: &PhysicalSourceProof,
+        target: Option<&str>,
+        exclusive: bool,
     ) -> GuardResult<Self> {
         let source_path = checked_relative_path(&source.relative_path)
             .map_err(|error| NamespacePathError::Conflict(error.to_string()))?;
@@ -77,7 +91,7 @@ impl NamespacePathGuard {
             &held[parent],
             &leaf,
             FILE_READ_ATTRIBUTES | DELETE,
-            FILE_SHARE_READ,
+            if exclusive { 0 } else { FILE_SHARE_READ },
             false,
         )?;
         check_reparse(&source_handle, false)?;
@@ -90,6 +104,21 @@ impl NamespacePathGuard {
             return Err(NamespacePathError::Conflict(
                 "source physical or namespace identity changed".into(),
             ));
+        }
+        if exclusive {
+            let root_name = final_handle_name(&held[root_index])?;
+            let source_name = final_handle_name(&source_handle)?;
+            let expected = format!(
+                "{}\\{}",
+                root_name.trim_end_matches('\\'),
+                source_path.replace('/', "\\")
+            );
+            if source_name != expected {
+                return Err(NamespacePathError::Conflict(
+                    "actual source spelling/ancestry changed since provider intent was frozen"
+                        .into(),
+                ));
+            }
         }
         let mut target_alias = false;
         if let Some(target) = target_path {
@@ -124,6 +153,7 @@ impl NamespacePathGuard {
         Ok(Self {
             source: fresh,
             target_alias,
+            exclusive,
             _source_handle: source_handle,
             _held: held,
         })
@@ -144,6 +174,102 @@ impl NamespacePathGuard {
             check_reparse(directory, true)?;
         }
         Ok(())
+    }
+
+    /// Consumes the exclusive source handle, retaining its protected ancestry
+    /// until the delete disposition has been committed by closing that handle.
+    /// The caller must checkpoint durable origin and exclude queued FETCH_DATA first.
+    pub(crate) fn delete_file(self) -> GuardResult<()> {
+        self.delete_file_observing(|| {})
+    }
+
+    fn delete_file_observing(self, source_closed: impl FnOnce()) -> GuardResult<()> {
+        if !self.exclusive || self.source.is_dir {
+            return Err(NamespacePathError::Conflict(
+                "file deletion requires an exclusive file capability".into(),
+            ));
+        }
+        self.revalidate_ancestry()?;
+        let info = FILE_DISPOSITION_INFO_EX {
+            Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        };
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                self._source_handle.as_raw_handle().cast(),
+                FileDispositionInfoEx,
+                &info as *const _ as *const _,
+                std::mem::size_of_val(&info) as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(NamespacePathError::Retry(
+                std::io::Error::last_os_error().into(),
+            ));
+        }
+        drop(self._source_handle);
+        source_closed();
+        drop(self._held);
+        Ok(())
+    }
+
+    /// A missing pathname is not a delete receipt. A by-ID metadata probe also
+    /// finds a source moved outside this walk, or moved concurrently with it.
+    pub(crate) fn physical_identity_exists(root: &Path, identity: (u32, u64)) -> GuardResult<bool> {
+        let (held, root_index) = open_root(root)?;
+        if local_file_identity(&held[root_index])
+            .map_err(NamespacePathError::Retry)?
+            .0
+            != identity.0
+        {
+            return Err(NamespacePathError::Conflict(
+                "source volume identity changed".into(),
+            ));
+        }
+        let mut file_id = identity.1;
+        let name = UNICODE_STRING {
+            Length: 8,
+            MaximumLength: 8,
+            Buffer: (&mut file_id as *mut u64).cast(),
+        };
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: held[root_index].as_raw_handle().cast(),
+            ObjectName: &name,
+            ..Default::default()
+        };
+        let mut raw: HANDLE = std::ptr::null_mut();
+        let mut io = IO_STATUS_BLOCK::default();
+        let status = unsafe {
+            NtCreateFile(
+                &mut raw,
+                FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                &attributes,
+                &mut io,
+                std::ptr::null(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_OPEN,
+                windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_BY_FILE_ID
+                    | FILE_OPEN_REPARSE_POINT
+                    | FILE_OPEN_FOR_BACKUP_INTENT
+                    | FILE_SYNCHRONOUS_IO_NONALERT,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if status < 0 {
+            let error =
+                std::io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32);
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return Ok(false);
+            }
+            return Err(NamespacePathError::Retry(anyhow::anyhow!(
+                "physical source probe status=0x{:08x}: {error}",
+                status as u32
+            )));
+        }
+        drop(unsafe { File::from_raw_handle(raw.cast()) });
+        Ok(true)
     }
 }
 
@@ -220,6 +346,32 @@ fn open_root(root: &Path) -> GuardResult<(Vec<File>, usize)> {
     }
     let root_index = held.len() - 1;
     Ok((held, root_index))
+}
+
+fn final_handle_name(file: &File) -> GuardResult<String> {
+    let mut buffer = vec![0u16; 512];
+    loop {
+        let length = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle().cast(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                0,
+            )
+        };
+        if length == 0 {
+            return Err(NamespacePathError::Retry(
+                std::io::Error::last_os_error().into(),
+            ));
+        }
+        if length as usize >= buffer.len() {
+            buffer.resize(length as usize + 1, 0);
+            continue;
+        }
+        return String::from_utf16(&buffer[..length as usize]).map_err(|error| {
+            NamespacePathError::Conflict(format!("non-Unicode source handle name: {error}"))
+        });
+    }
 }
 
 fn open_parent(held: &mut Vec<File>, root: usize, path: &str) -> GuardResult<(usize, String)> {

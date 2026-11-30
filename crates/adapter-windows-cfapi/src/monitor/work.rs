@@ -3,6 +3,8 @@ mod controls;
 mod fences;
 mod materialization;
 mod namespace;
+mod remote_namespace;
+use remote_namespace::REMOTE_NAMESPACE_SCOPE;
 #[cfg(test)]
 mod tests;
 mod uploads;
@@ -116,13 +118,18 @@ impl CfapiWork {
     }
 
     pub(crate) fn next_execution_at(&self) -> Result<Option<i64>> {
-        Ok([RECEIPT_SCOPE, RESOLUTION_SCOPE, MATERIALIZATION_SCOPE]
-            .into_iter()
-            .map(|scope| self.store.next_ready_at(scope))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .min())
+        Ok([
+            RECEIPT_SCOPE,
+            RESOLUTION_SCOPE,
+            REMOTE_NAMESPACE_SCOPE,
+            MATERIALIZATION_SCOPE,
+        ]
+        .into_iter()
+        .map(|scope| self.store.next_ready_at(scope))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .min())
     }
 
     pub(crate) fn status(&self) -> Result<sync_agent_core::sync_work::WorkStatus> {
@@ -133,6 +140,7 @@ impl CfapiWork {
             UPLOAD_SCOPE,
             RECEIPT_SCOPE,
             RESOLUTION_SCOPE,
+            REMOTE_NAMESPACE_SCOPE,
         ] {
             let status = self.store.status(scope)?;
             result.pending += status.pending;
@@ -175,6 +183,13 @@ impl CfapiWork {
         previous: &HashMap<String, PriorPath>,
         current: &HashMap<String, PriorPath>,
     ) -> Result<()> {
+        let origin = self.remote_namespace_protection()?;
+        let reserved_paths = origin
+            .sources
+            .iter()
+            .map(|source| source.relative_path.as_str())
+            .collect::<HashSet<_>>();
+        let reserved = |path: &str| origin.unknown || reserved_paths.contains(path);
         let receipts = self
             .store
             .work(RECEIPT_SCOPE)?
@@ -187,7 +202,8 @@ impl CfapiWork {
         let changed = current
             .iter()
             .filter(|(path, value)| {
-                baseline.get(*path) == previous.get(*path)
+                !reserved(path)
+                    && baseline.get(*path) == previous.get(*path)
                     && baseline.get(*path) != Some(*value)
                     && !receipts.get(*path).is_some_and(|receipt| {
                         value.is_dir == receipt.is_dir
@@ -201,7 +217,9 @@ impl CfapiWork {
         let removed = previous
             .keys()
             .filter(|path| {
-                !current.contains_key(*path) && baseline.get(*path) == previous.get(*path)
+                !reserved(path)
+                    && !current.contains_key(*path)
+                    && baseline.get(*path) == previous.get(*path)
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -215,9 +233,10 @@ impl CfapiWork {
     }
 }
 
-fn is_protected(path: &str, protected: &BTreeSet<String>) -> bool {
+pub(super) fn is_protected(path: &str, protected: &BTreeSet<String>) -> bool {
     protected.iter().any(|ancestor| {
-        path == ancestor
+        ancestor.is_empty()
+            || path == ancestor
             || path
                 .strip_prefix(ancestor)
                 .is_some_and(|suffix| suffix.starts_with('/'))

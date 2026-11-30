@@ -289,8 +289,9 @@ cache state is never promoted to verified content by this API.
 Inventory traversal, metadata and identity decode errors fail the whole scan;
 duplicate object IDs remain ambiguous and ordinary paths remain collision
 evidence. A completed scan is not an atomic filesystem snapshot. This read-only
-foundation does not yet replace the existing provider reconciliation executor;
-durable pre-effect origin publication and recovery are the next integration step.
+foundation feeds the staged durable file executor described below. Full snapshot
+planning and replacement of the direct provider reconciliation caller remain a
+later integration step; no alternate runtime mode is introduced.
 
 The read-only namespace path guard walks both absolute root ancestry and relative
 source/target parents one component at a time from retained native directory
@@ -336,3 +337,43 @@ Executor integration must insert an immutable intent only if its operation key
 is absent, preserving the first frozen payload and progress on later plans.
 Ordinary queue upserts are unsuitable: observed cache/content-check enrichment
 can change the candidate payload while its causal operation key stays the same.
+
+The executable file-delete executor uses the `cfapi-remote-namespace` scope and
+`enqueue_once`. Its production recovery/drain is wired before local absence and
+rename inference, and into existing work status/deadline processing. The planner
+caller is staged: snapshot reconciliation does not yet enqueue these candidates.
+Native tests enqueue real planned file jobs and replay them across executor
+reopens. Move/directory effects and their final caller cutover remain outstanding.
+
+Deletion requires a fresh clean cold or empty file under an exclusive source
+handle and the retained read-only ancestry capabilities. It never opens file
+content. Resident, partial, modified or independently rebound files are preserved
+as conflicts. Actual handle-derived root-relative spelling must still match the
+frozen source, including ancestor and case-only local moves. Queued, active and
+finalizing FETCH_DATA hold per-root/file-ID admissions; deletion obtains a
+nonblocking exclusion, and new callback ingress fails promptly while excluded.
+Rejected worker submissions retain admission through failure publication. The
+exclusive source also excludes ordinary file readers. Existing native sharing
+errors retain a retry deadline without requiring another remote event.
+
+Before the native delete disposition, the executor checkpoints the source proof.
+It closes the source while ancestry remains held, then checkpoints a positive
+deletion receipt. Exact namespace removal, source-revision fence and job completion
+publish atomically. Neither current local intents nor existing source fences can
+be bypassed by an older queued candidate. Baseline scans retain active origin
+reservations; atomic publication alone retires their source observation. A newer
+independent durable observation survives both publication CAS failure and later
+monitor scans. Malformed payload/progress becomes a visible conflict; an unknown
+origin reservation conservatively defers namespace work rather than disappearing.
+
+A pass executes at most 64 jobs. Active-origin protection is read once for the
+pass, and a complete error-aware recovery inventory is acquired lazily once when
+a checkpointed source is missing. Physical identities of ordinary entries are
+retained too. A source found at another path, a replacement, incomplete traversal,
+or ambiguous physical absence cannot publish a deletion fence. Positive receipt
+replay can publish without another snapshot, but never unlinks a present path
+again. If the process stops after filesystem deletion and before recording its
+positive receipt, the intent can remain conflicted: native NTFS file-ID lookup can
+return `STATUS_INVALID_PARAMETER` for a deleted ID, which is not treated as proof
+of absence. This explicit ambiguity preserves local move provenance. It does not
+claim a cross-filesystem/SQLite power-loss transaction.

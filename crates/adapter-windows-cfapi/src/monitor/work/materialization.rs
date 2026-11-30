@@ -67,6 +67,11 @@ impl CfapiWork {
     }
 
     pub(super) fn apply_materialization(&self, work: &Materialization) -> Result<WorkResult> {
+        if self.remote_namespace_protection()?.unknown {
+            return Ok(WorkResult::Retry(
+                "unknown durable provider-origin reservation requires review".into(),
+            ));
+        }
         if work.availability != ContentAvailability::MetadataOnly {
             anyhow::bail!("CFAPI namespace executor requires metadata availability");
         }
@@ -80,14 +85,18 @@ impl CfapiWork {
             .map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner()))
             .collect::<Vec<_>>();
         let local_intents = self.local_intents()?;
-        let protected = local_intents
-            .iter()
-            .flat_map(|intent| intent.paths().into_iter().map(ToOwned::to_owned))
-            .collect::<BTreeSet<_>>();
-        let protected_ids = local_intents
+        let protected = self.protected_paths()?;
+        let mut protected_ids = local_intents
             .iter()
             .map(LocalMutation::object_id)
+            .map(ToOwned::to_owned)
             .collect::<BTreeSet<_>>();
+        protected_ids.extend(
+            self.remote_namespace_protection()?
+                .sources
+                .into_iter()
+                .filter_map(|source| source.object_id),
+        );
         let mut conflicts = Vec::new();
         let mut waiting = None;
         let actions = self

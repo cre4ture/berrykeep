@@ -124,6 +124,7 @@ pub struct SourceInventory {
     sources: Vec<PhysicalSourceProof>,
     object_sources: BTreeMap<String, Vec<usize>>,
     pub ordinary_paths: BTreeSet<String>,
+    physical_paths: BTreeMap<(u32, u64), BTreeSet<String>>,
 }
 
 impl SourceInventory {
@@ -139,6 +140,13 @@ impl SourceInventory {
             }
         }
         Self {
+            physical_paths: sources.iter().fold(BTreeMap::new(), |mut paths, source| {
+                paths
+                    .entry(source.physical_identity)
+                    .or_insert_with(BTreeSet::new)
+                    .insert(source.relative_path.clone());
+                paths
+            }),
             sources,
             object_sources,
             ordinary_paths,
@@ -155,6 +163,7 @@ impl SourceInventory {
             sources: Vec::new(),
             object_sources: BTreeMap::new(),
             ordinary_paths: BTreeSet::new(),
+            physical_paths: BTreeMap::new(),
         };
         let mut entries = WalkDir::new(root).follow_links(false).into_iter();
         while let Some(entry) = entries.next() {
@@ -178,6 +187,11 @@ impl SourceInventory {
             // Keep this handle for classification, identity and ordinary-path evidence.
             let file = open_read_attributes_file(entry.path())
                 .with_context(|| format!("open inventory path {relative_path}"))?;
+            inventory
+                .physical_paths
+                .entry(local_file_identity(&file)?)
+                .or_default()
+                .insert(relative_path.clone());
             match PhysicalSourceProof::capture_from_handle(root, &relative_path, &file)
                 .with_context(|| format!("inspect inventory path {relative_path}"))?
             {
@@ -201,6 +215,16 @@ impl SourceInventory {
 
     pub fn sources(&self) -> &[PhysicalSourceProof] {
         &self.sources
+    }
+
+    /// Includes ordinary files: moving and deconverting a placeholder must not
+    /// make its physical identity disappear from recovery counterevidence.
+    pub fn paths_for_physical_identity(&self, identity: (u32, u64)) -> impl Iterator<Item = &str> {
+        self.physical_paths
+            .get(&identity)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
     }
 
     pub fn unique_source(&self, object_id: &str) -> Result<Option<&PhysicalSourceProof>> {

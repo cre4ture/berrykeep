@@ -26,6 +26,65 @@ fn proof(root: &Path, path: &str) -> PhysicalSourceProof {
 }
 
 #[test]
+fn exclusive_cold_delete_closes_source_before_reporting_absence() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (root, provider) = registered_test_sync_root("namespace-delete-cold");
+    create_clean_provider_placeholder(&root.root_path, provider, "cold", "r1", "hash", 1);
+    let source = proof(&root.root_path, "cold");
+    let reader = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_DATA)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(root.root_path.join("cold"))
+        .unwrap();
+    assert!(matches!(
+        NamespacePathGuard::open_for_delete(&root.root_path, &source),
+        Err(NamespacePathError::Retry(_))
+    ));
+    drop(reader);
+    let guard = NamespacePathGuard::open_for_delete(&root.root_path, &source).unwrap();
+    assert_eq!(guard.source_proof().on_disk_data_size, 0);
+    assert!(std::fs::File::open(root.root_path.join("cold")).is_err());
+    guard
+        .delete_file_observing(|| assert!(!root.root_path.join("cold").exists()))
+        .unwrap();
+    assert!(!root.root_path.join("cold").exists());
+}
+
+#[test]
+fn physical_id_recovery_finds_moved_sources_without_reading_content() {
+    let (root, provider) = registered_test_sync_root("namespace-recover-file-id");
+    create_clean_provider_placeholder(&root.root_path, provider, "cold", "r1", "hash", 1);
+    let source = proof(&root.root_path, "cold");
+    std::fs::rename(root.root_path.join("cold"), root.root_path.join("moved")).unwrap();
+    assert!(
+        NamespacePathGuard::physical_identity_exists(&root.root_path, source.physical_identity)
+            .unwrap()
+    );
+    assert_eq!(proof(&root.root_path, "moved").on_disk_data_size, 0);
+    std::fs::remove_file(root.root_path.join("moved")).unwrap();
+    assert!(
+        NamespacePathGuard::physical_identity_exists(&root.root_path, source.physical_identity)
+            .is_err(),
+        "deleted NTFS IDs return ambiguous STATUS_INVALID_PARAMETER, never positive absence proof"
+    );
+}
+
+#[test]
+fn exclusive_delete_checks_actual_ancestor_spelling_but_accepts_configured_root_alias() {
+    let (root, provider) = registered_test_sync_root("namespace-delete-ancestor-case");
+    create_clean_provider_placeholder(&root.root_path, provider, "Parent/cold", "r1", "hash", 1);
+    let source = proof(&root.root_path, "Parent/cold");
+    let alias = PathBuf::from(root.root_path.to_string_lossy().to_uppercase());
+    drop(NamespacePathGuard::open_for_delete(&alias, &source).unwrap());
+    std::fs::rename(root.root_path.join("Parent"), root.root_path.join("parent")).unwrap();
+    assert!(matches!(
+        NamespacePathGuard::open_for_delete(&root.root_path, &source),
+        Err(NamespacePathError::Conflict(_))
+    ));
+    assert!(root.root_path.join("parent/cold").exists());
+}
+
+#[test]
 fn cold_source_and_bound_directory_ancestors_are_held_without_hydration() {
     let (root, provider) = registered_test_sync_root("namespace-held-cold");
     crate::runtime::apply_action_plan(

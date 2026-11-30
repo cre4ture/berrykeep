@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-fn canonical_key(path: &Path) -> String {
+pub(crate) fn canonical_key(path: &Path) -> String {
     let path = path.to_string_lossy().replace('/', "\\").to_lowercase();
     if let Some(unc) = path.strip_prefix("\\\\?\\unc\\") {
         format!("\\\\{unc}")

@@ -56,11 +56,18 @@ impl CfapiWork {
     }
 
     pub(crate) fn protected_object_ids(&self) -> Result<BTreeSet<String>> {
-        Ok(self
+        let mut ids = self
             .local_intents()?
             .iter()
             .map(|intent| intent.object_id().to_owned())
-            .collect())
+            .collect::<BTreeSet<_>>();
+        ids.extend(
+            self.remote_namespace_protection()?
+                .sources
+                .into_iter()
+                .filter_map(|source| source.object_id),
+        );
+        Ok(ids)
     }
 
     fn completed_mutation(&self, intent: &LocalMutation) -> WorkResult {
@@ -111,11 +118,22 @@ impl CfapiWork {
     }
 
     pub(in crate::monitor) fn protected_paths(&self) -> Result<BTreeSet<String>> {
-        Ok(self
+        let mut paths = self
             .local_intents()?
             .iter()
             .flat_map(|intent| intent.paths().into_iter().map(ToOwned::to_owned))
-            .collect())
+            .collect::<BTreeSet<_>>();
+        let protection = self.remote_namespace_protection()?;
+        paths.extend(
+            protection
+                .sources
+                .into_iter()
+                .map(|source| source.relative_path),
+        );
+        if protection.unknown {
+            paths.insert(String::new());
+        }
+        Ok(paths)
     }
 
     #[cfg(test)]

@@ -383,8 +383,21 @@ impl CfapiWork {
             MATERIALIZATION_SCOPE,
             RECEIPT_SCOPE,
             RESOLUTION_SCOPE,
+            REMOTE_NAMESPACE_SCOPE,
         ] {
             for conflict in store.conflict_details(scope)? {
+                if scope == REMOTE_NAMESPACE_SCOPE {
+                    entries.push(ConflictDescription {
+                        path: conflict.work.payload["effect"]["source"]["relative_path"]
+                            .as_str()
+                            .unwrap_or(&conflict.work.key)
+                            .to_owned(),
+                        operation: "apply remote delete".into(),
+                        reason: conflict.reason,
+                        review_token: None,
+                    });
+                    continue;
+                }
                 let token = if scope == UPLOAD_SCOPE || scope == LOCAL_SCOPE {
                     Some(review_token(scope, &conflict.work)?)
                 } else {

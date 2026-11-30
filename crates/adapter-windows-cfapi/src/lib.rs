@@ -13,6 +13,7 @@ pub mod hydration_control;
 pub mod live;
 pub(crate) mod local_state;
 pub mod monitor;
+mod namespace_fetches;
 pub(crate) mod path_operations;
 pub mod placeholder_metadata;
 pub mod register;

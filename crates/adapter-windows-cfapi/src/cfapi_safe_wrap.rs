@@ -737,6 +737,8 @@ struct OwnedFetchCallbackInfo {
 }
 
 struct FetchWorkItem {
+    // Retained through failure/success publication, not only the network body.
+    _namespace_admission: crate::namespace_fetches::FetchAdmission,
     context: Arc<CallbackContext>,
     callback_info: OwnedFetchCallbackInfo,
     fetch_data: FetchDataCallbackParams,
@@ -821,17 +823,19 @@ impl FetchWorkerPool {
     /// Callback threads only enqueue work here. The dispatcher applies
     /// backpressure to the bounded worker queues without turning a temporary
     /// burst into a failed hydration request.
-    fn submit(&self, work: FetchWorkItem) -> bool {
+    fn submit(&self, work: FetchWorkItem) -> Option<FetchWorkItem> {
         if self.shutting_down.load(Ordering::Acquire) {
-            return false;
+            return Some(work);
         }
         let ingress = self
             .ingress
             .lock()
             .expect("fetch worker ingress lock poisoned")
             .clone();
-        !self.shutting_down.load(Ordering::Acquire)
-            && ingress.is_some_and(|ingress| ingress.send(work).is_ok())
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Some(work);
+        }
+        submit_fetch_or_retain(ingress, work)
     }
 
     /// Stops accepting callbacks, fails queued work while its connection keys
@@ -1206,23 +1210,35 @@ unsafe extern "system" fn callback_fetch_data(
         return;
     };
 
+    let Some(namespace_admission) = context
+        .namespace_fetches
+        .admit(callback_info_ref.FileId as u64)
+    else {
+        if let Err(error) =
+            execute_transfer_data_failure(callback_info_ref, fetch_failure_info(fetch_data))
+        {
+            tracing::debug!("cfapi fetch-data excluded by namespace operation: {error}");
+        }
+        return;
+    };
     let fetch_worker_pool = context.fetch_worker_pool.clone();
     let cancel_flag = context.register_fetch_cancellation(callback_info_ref, fetch_data);
     let work = FetchWorkItem {
+        _namespace_admission: namespace_admission,
         context: context.clone(),
         callback_info: OwnedFetchCallbackInfo::capture(callback_info_ref),
         fetch_data,
         cancel_flag,
     };
-    if !fetch_worker_pool.submit(work) {
-        context.unregister_fetch_cancellation(callback_info_ref, fetch_data);
-        if let Err(err) =
-            execute_transfer_data_failure(callback_info_ref, fetch_failure_info(fetch_data))
-        {
-            tracing::info!(
-                "cfapi fetch-data: failed to report unavailable-dispatcher failure: {err}"
-            );
-        }
+    if let Some(work) = fetch_worker_pool.submit(work) {
+        fail_fetch_work(work);
+    }
+}
+
+fn submit_fetch_or_retain<T>(ingress: Option<Sender<T>>, work: T) -> Option<T> {
+    match ingress {
+        Some(ingress) => ingress.send(work).err().map(|error| error.0),
+        None => Some(work),
     }
 }
 
@@ -1317,6 +1333,26 @@ unsafe extern "system" fn callback_file_close_completion(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rejected_fetch_retains_admission_through_failure_publication() {
+        let registry = crate::namespace_fetches::NamespaceFetches::for_root(std::path::Path::new(
+            r"C:\rejected-fetch-admission",
+        ));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        drop(receiver);
+        let rejected =
+            super::submit_fetch_or_retain(Some(sender), registry.admit(99).unwrap()).unwrap();
+        assert!(
+            registry.exclude(99).is_none(),
+            "rejected work still owns admission while failure is published"
+        );
+        drop(rejected);
+        assert!(registry.exclude(99).is_some());
+        let rejected = super::submit_fetch_or_retain(None, registry.admit(99).unwrap()).unwrap();
+        assert!(registry.exclude(99).is_none());
+        drop(rejected);
+        assert!(registry.exclude(99).is_some());
+    }
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
 

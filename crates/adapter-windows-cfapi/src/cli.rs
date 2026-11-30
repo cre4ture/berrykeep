@@ -726,6 +726,9 @@ fn serve_sync_root(args: ServeArgs) -> anyhow::Result<()> {
                     if let Err(error) = monitor_work.drain_upload_receipts() {
                         tracing::error!("CFAPI accepted upload receipt worker: {error:#}");
                     }
+                    if let Err(error) = monitor_work.drain_remote_namespace() {
+                        tracing::error!("CFAPI provider namespace worker: {error:#}");
+                    }
                     if let Err(error) = monitor_work.drain_resolutions(resolution_uploader.as_ref())
                     {
                         tracing::error!("CFAPI explicit conflict resolution worker: {error:#}");

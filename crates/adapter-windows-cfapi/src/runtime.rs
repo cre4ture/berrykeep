@@ -580,6 +580,7 @@ impl Drop for SyncRootConnection {
 
 pub(crate) struct CallbackContext {
     sync_root: PathBuf,
+    pub(crate) namespace_fetches: Arc<crate::namespace_fetches::NamespaceFetches>,
     runtime: Arc<CfapiRuntime>,
     hydrator: Box<dyn Hydrator>,
     hydrated_once_paths: Mutex<HashSet<String>>,
@@ -2066,6 +2067,9 @@ pub fn connect_sync_root(
     });
     let upload_debounce = Arc::new(UploadDebounceState::default());
     let callback_context = Arc::new(CallbackContext {
+        namespace_fetches: crate::namespace_fetches::NamespaceFetches::for_root(
+            &registration.root_path,
+        ),
         sync_root: registration.root_path.clone(),
         runtime,
         hydrator,
@@ -3409,6 +3413,7 @@ mod tests {
         let upload_debounce = Arc::new(UploadDebounceState::default());
         let uploader = Arc::new(DemoUploader);
         let callback_context = CallbackContext {
+            namespace_fetches: crate::namespace_fetches::NamespaceFetches::for_root(&sync_root),
             sync_root: sync_root.clone(),
             runtime: runtime.clone(),
             hydrator: Box::new(DemoHydrator),
@@ -3503,6 +3508,7 @@ mod tests {
         std::fs::create_dir_all(&sync_root).expect("sync root should be created");
         let runtime = Arc::new(CfapiRuntime::default());
         let context = CallbackContext {
+            namespace_fetches: crate::namespace_fetches::NamespaceFetches::for_root(&sync_root),
             sync_root: sync_root.clone(),
             runtime: runtime.clone(),
             hydrator: Box::new(DemoHydrator),

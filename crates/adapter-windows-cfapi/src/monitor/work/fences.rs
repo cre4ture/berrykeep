@@ -61,6 +61,14 @@ impl CfapiWork {
         snapshot: &sync_core::SyncSnapshot,
     ) -> Result<BTreeSet<String>> {
         let mut ids = self.protected_object_ids()?;
+        if self.remote_namespace_protection()?.unknown {
+            ids.extend(
+                snapshot
+                    .remote
+                    .iter()
+                    .filter_map(|entry| entry.object_id.clone()),
+            );
+        }
         for batch in snapshot.remote.chunks(MAX_FENCE_READ_KEYS) {
             let selected = self.read_fence_batch(
                 batch

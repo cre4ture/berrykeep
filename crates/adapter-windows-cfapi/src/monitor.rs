@@ -547,8 +547,12 @@ impl SyncRootMonitor {
     pub(crate) fn prepare_startup(&mut self) -> anyhow::Result<()> {
         self.work.recover_upload_observations()?;
         self.work.drain_upload_receipts()?;
+        self.work.drain_remote_namespace()?;
+        if self.work.remote_namespace_protection()?.unknown {
+            return Ok(());
+        }
         self.work.drain_resolutions(self.uploader.as_ref())?;
-        self.prior_paths.extend(self.work.prior());
+        self.merge_durable_prior()?;
         let snapshot = self.snapshot_entries();
         let mut current = snapshot.entries;
         let previous = self.prior_paths.clone();
@@ -682,8 +686,12 @@ impl SyncRootMonitor {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.work.recover_upload_observations()?;
         self.work.drain_upload_receipts()?;
+        self.work.drain_remote_namespace()?;
+        if self.work.remote_namespace_protection()?.unknown {
+            return Ok(());
+        }
         self.work.drain_resolutions(self.uploader.as_ref())?;
-        self.prior_paths.extend(self.work.prior());
+        self.merge_durable_prior()?;
         let previous = self.prior_paths.clone();
         let SnapshotEntries {
             entries: current,
@@ -781,7 +789,24 @@ impl SyncRootMonitor {
         &mut self,
         current: &mut HashMap<String, ObservedEntry>,
     ) -> anyhow::Result<HashSet<String>> {
+        let origin = self.work.remote_namespace_protection()?;
+        let origin_ids = origin
+            .sources
+            .iter()
+            .filter_map(|source| source.object_id.as_deref())
+            .collect::<HashSet<_>>();
         for (path, entry) in current.iter() {
+            if entry
+                .placeholder_object_id
+                .as_deref()
+                .is_some_and(|id| origin_ids.contains(id))
+                || origin
+                    .sources
+                    .iter()
+                    .any(|source| source.relative_path == *path)
+            {
+                continue;
+            }
             if self
                 .prior_paths
                 .get(path)
@@ -819,6 +844,13 @@ impl SyncRootMonitor {
         self.work.reconcile_pending_renames(current)?;
         let mut new_intents = Vec::new();
         for rename in detect_local_object_renames(&self.prior_paths, current) {
+            if current[&rename.to_path]
+                .placeholder_object_id
+                .as_deref()
+                .is_some_and(|id| origin_ids.contains(id))
+            {
+                continue;
+            }
             tracing::debug!(
                 from = rename.from_path,
                 to = rename.to_path,
@@ -849,6 +881,23 @@ impl SyncRootMonitor {
             .iter()
             .flat_map(|intent| intent.paths().into_iter().map(ToOwned::to_owned))
             .collect();
+        handled.extend(
+            origin
+                .sources
+                .iter()
+                .map(|source| source.relative_path.clone()),
+        );
+        handled.extend(
+            current
+                .iter()
+                .filter(|(_, entry)| {
+                    entry
+                        .placeholder_object_id
+                        .as_deref()
+                        .is_some_and(|id| origin_ids.contains(id))
+                })
+                .map(|(path, _)| path.clone()),
+        );
         handled.extend(
             self.prior_paths
                 .iter()
@@ -1490,6 +1539,7 @@ impl SyncRootMonitor {
         current: &mut HashMap<String, ObservedEntry>,
         handled_renames: &HashSet<String>,
     ) -> anyhow::Result<()> {
+        let protected = self.work.protected_paths()?;
         let superseded =
             self.work
                 .superseded_namespace_observations(self.prior_paths.iter().filter(
@@ -1500,6 +1550,7 @@ impl SyncRootMonitor {
             if current.contains_key(path)
                 || handled_renames.contains(path)
                 || superseded.contains(path)
+                || work::is_protected(path, &protected)
                 || is_internal_client_identity_relative_path(path)
                 || is_internal_connection_bootstrap_relative_path(path)
                 || is_internal_remote_snapshot_relative_path(path)
@@ -1533,6 +1584,16 @@ impl SyncRootMonitor {
                 self.seed_existing_entry(current, &to, is_dir);
             }
         }
+        Ok(())
+    }
+
+    fn merge_durable_prior(&mut self) -> anyhow::Result<()> {
+        let superseded = self
+            .work
+            .superseded_namespace_observations(self.prior_paths.iter())?;
+        self.prior_paths
+            .retain(|path, _| !superseded.contains(path));
+        self.prior_paths.extend(self.work.prior());
         Ok(())
     }
 }
