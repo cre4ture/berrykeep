@@ -345,6 +345,14 @@ fn path_is_cold_in_sync_placeholder(path: &Path) -> bool {
         Ok(file) => file,
         Err(_) => return false,
     };
+    // Empty files are fully resident even when their cache counters are zero.
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(_) => return false,
+    };
+    if metadata.len() == 0 {
+        return false;
+    }
     let info = match cf_get_placeholder_standard_info(&file) {
         Ok(info) => info,
         Err(_) => return false,

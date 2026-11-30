@@ -104,6 +104,54 @@ fn duplicate_observed_identity_and_cold_conflict_stop_retrying() {
 }
 
 #[test]
+fn empty_placeholder_can_receive_conflict_metadata_without_hydration() {
+    let (sync_root, provider) =
+        super::super::super::tests::registered_monitor_test_sync_root("empty-conflict-metadata");
+    let mut empty = file("empty.txt");
+    if let CfapiAction::EnsurePlaceholder { remote_size, .. } = &mut empty {
+        *remote_size = Some(0);
+    }
+    crate::runtime::apply_action_plan(
+        &sync_root.root_path,
+        &CfapiActionPlan {
+            actions: vec![empty],
+        },
+        provider,
+        true,
+    )
+    .unwrap();
+    let work = CfapiWork::new(
+        sync_root.root_path.clone(),
+        provider,
+        WorkStore::open(":memory:").unwrap(),
+        RemoteAppliedTracker::default(),
+    )
+    .unwrap();
+    let conflict = CfapiAction::MarkConflict {
+        object_id: Some("object-empty.txt".into()),
+        path: "empty.txt".into(),
+        local_version: Some("r1".into()),
+        remote_version: Some("r2".into()),
+        remote_content_hash: Some("changed".into()),
+        remote_size: Some(0),
+        remote_content_fingerprint: None,
+        remote_modified_at_unix: None,
+        remote_media: None,
+    };
+    let result = run(&work, vec![conflict]);
+    assert!(matches!(result, WorkResult::Complete), "{result:?}");
+    let entry = snapshot_entry(&work.root, "empty.txt", &work.root.join("empty.txt"), false);
+    assert_eq!(entry.placeholder_revision.as_deref(), Some("r2"));
+    assert_eq!(
+        std::fs::metadata(work.root.join("empty.txt"))
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(entry.placeholder_state.unwrap().on_disk_data_size, 0);
+}
+
+#[test]
 fn observed_object_disappearance_waits_without_recreating_it() {
     let (sync_root, provider) =
         super::super::super::tests::registered_monitor_test_sync_root("observed-disappearance");
