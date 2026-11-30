@@ -37,8 +37,9 @@ trust to different hosts, ports, or scheme downgrades.
 WebSocket TLS setup runs on blocking workers. Connections share the first usable
 parsed platform-root snapshot for the process lifetime, so restart the process
 after changing an already usable platform store. Configured private CA changes
-still apply to new connections immediately. An unavailable platform store is not
-cached and is retried on later connections.
+still apply to new connections immediately. Unavailable platform stores are
+cached for five minutes before retrying, bounding repeated scans and warnings
+while still picking up repairs without a restart.
 
 Platform loader errors or zero usable platform roots produce a warning with
 certificate and error counts. Ignored certificates in an otherwise usable store
