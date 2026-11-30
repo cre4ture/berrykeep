@@ -17907,6 +17907,9 @@ async fn delete_object_response(
     }
     let nonrecursive_directory_by_id =
         query.object_id.is_some() && key.ends_with('/') && !query.recursive;
+    if nonrecursive_directory_by_id && query.expected_revision.is_none() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
 
     let version_state = match query.state.as_deref() {
         None | Some("confirmed") => VersionConsistencyState::Confirmed,

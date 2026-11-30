@@ -15961,6 +15961,18 @@ async fn nonrecursive_object_id_directory_delete_requires_empty_live_namespace_i
 ) {
     let state = build_test_state(1, false, backend).await;
     let directory = put_marker_test_object(&state, "guarded-directory/", b"").await;
+    let unguarded = super::delete_object_by_id(
+        State(state.clone()),
+        HeaderMap::new(),
+        Path(directory.object_id.clone()),
+        Query(nonrecursive_marker_query(None)),
+    )
+    .await;
+    assert_eq!(
+        unguarded.status(),
+        StatusCode::BAD_REQUEST,
+        "an object-ID marker delete must supply its exact expected revision"
+    );
     assert_eq!(
         delete_marker_test_object(&state, &directory, "stale-revision")
             .await
