@@ -117,21 +117,20 @@ pub(super) async fn execute_buffered_transport_request(
     scope: &TransportExecutionScope,
     request: &BufferedTransportRequest,
 ) -> Result<BufferedTransportResponse> {
-    if let TransportExecutionScope::Internal(caller) = scope {
-        if let Err(status) = crate::membership_sync::authorize_peer(
+    if let TransportExecutionScope::Internal(caller) = scope
+        && let Err(status) = crate::membership_sync::authorize_peer(
             state,
             caller,
             request.method.trim(),
             request.path.trim(),
         )
         .await
-        {
-            return buffered_response_from_axum_response(
-                request.request_id.clone(),
-                status.into_response(),
-            )
-            .await;
-        }
+    {
+        return buffered_response_from_axum_response(
+            request.request_id.clone(),
+            status.into_response(),
+        )
+        .await;
     }
     if matches!(scope, TransportExecutionScope::Public)
         && state.cluster.lock().await.is_retired(state.node_id)

@@ -8050,11 +8050,11 @@ async fn membership_ledger_is_append_only_atomic_and_restart_safe_impl(
     });
     assert!(store.load_membership_records().await.unwrap().is_empty());
     store
-        .persist_membership_records(&[event.clone()])
+        .persist_membership_records(std::slice::from_ref(&event))
         .await
         .unwrap();
     store
-        .persist_membership_records(&[event.clone()])
+        .persist_membership_records(std::slice::from_ref(&event))
         .await
         .unwrap();
     let extra = MembershipRecord::Supports {

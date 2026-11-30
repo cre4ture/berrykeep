@@ -230,6 +230,8 @@ pub(crate) struct PlacementSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterSummary {
     pub local_node_id: NodeId,
+    pub local_node_retired: bool,
+    pub membership_ready: bool,
     pub total_nodes: usize,
     pub online_nodes: usize,
     pub offline_nodes: usize,
@@ -354,13 +356,14 @@ impl ClusterService {
             });
         descriptor.last_heartbeat_unix = unix_ts();
         descriptor.status = NodeStatus::Online;
-        if descriptor.node_id != self.local_node
-            && !self.nodes.contains_key(&descriptor.node_id)
-            && !self
-                .retired_nodes
-                .read()
-                .unwrap_or_else(|err| err.into_inner())
-                .is_empty()
+        if !self.nodes.contains_key(&descriptor.node_id)
+            && (self.pending_nodes.contains_key(&descriptor.node_id)
+                || (descriptor.node_id != self.local_node
+                    && !self
+                        .retired_nodes
+                        .read()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .is_empty()))
         {
             descriptor.status = NodeStatus::Offline;
             self.pending_nodes.insert(descriptor.node_id, descriptor);
@@ -406,6 +409,17 @@ impl ClusterService {
         nodes
     }
 
+    pub fn membership_ready(&self) -> bool {
+        self.nodes.contains_key(&self.local_node)
+    }
+
+    pub fn require_membership_sync(&mut self, node_id: NodeId) {
+        if let Some(mut node) = self.nodes.remove(&node_id) {
+            node.status = NodeStatus::Offline;
+            self.pending_nodes.insert(node_id, node);
+        }
+    }
+
     pub fn mark_membership_synced(&mut self, node_id: NodeId) {
         if self.is_retired(node_id) {
             return;
@@ -414,6 +428,9 @@ impl ClusterService {
             node.status = NodeStatus::Online;
             node.last_heartbeat_unix = unix_ts();
             self.nodes.insert(node_id, node);
+        } else if let Some(node) = self.nodes.get_mut(&node_id) {
+            node.status = NodeStatus::Online;
+            node.last_heartbeat_unix = unix_ts();
         }
     }
 
@@ -574,6 +591,8 @@ impl ClusterService {
 
         ClusterSummary {
             local_node_id: self.local_node,
+            local_node_retired: self.is_retired(self.local_node),
+            membership_ready: self.membership_ready(),
             total_nodes: self.nodes.len() + self.pending_nodes.len(),
             online_nodes,
             offline_nodes: (self.nodes.len() + self.pending_nodes.len())
@@ -591,6 +610,9 @@ impl ClusterService {
     }
 
     pub fn has_metadata_commit_quorum(&self) -> bool {
+        if self.pending_nodes.contains_key(&self.local_node) {
+            return false;
+        }
         let required = self.metadata_commit_quorum_size();
         if required == 0 {
             return false;
@@ -893,7 +915,11 @@ impl ClusterService {
 
     pub fn placement_for_key(&self, key: &str) -> PlacementDecision {
         let placement_key = replication_placement_key(key);
-        let selected_nodes = select_nodes_by_rendezvous(placement_key, &self.nodes, &self.policy);
+        let selected_nodes = if self.pending_nodes.contains_key(&self.local_node) {
+            Vec::new()
+        } else {
+            select_nodes_by_rendezvous(placement_key, &self.nodes, &self.policy)
+        };
         PlacementDecision {
             key: key.to_string(),
             selected_nodes,
@@ -905,7 +931,11 @@ impl ClusterService {
         PlacementSnapshot {
             retired_nodes: self.retired_nodes.clone(),
             policy: self.policy.clone(),
-            nodes: self.nodes.clone(),
+            nodes: if self.pending_nodes.contains_key(&self.local_node) {
+                HashMap::new()
+            } else {
+                self.nodes.clone()
+            },
         }
     }
 
@@ -916,14 +946,27 @@ impl ClusterService {
     pub fn replication_plan_snapshot(&self, keys: &[String]) -> ReplicationPlanSnapshot {
         let current_replicas_by_key = keys
             .iter()
-            .map(|key| (key.clone(), self.current_replica_nodes_for_subject(key)))
+            .map(|key| {
+                (
+                    key.clone(),
+                    if self.pending_nodes.contains_key(&self.local_node) {
+                        HashSet::new()
+                    } else {
+                        self.current_replica_nodes_for_subject(key)
+                    },
+                )
+            })
             .collect();
 
         ReplicationPlanSnapshot {
             retired_nodes: self.retired_nodes.clone(),
             keys: keys.to_vec(),
             policy: self.policy.clone(),
-            nodes: self.nodes.clone(),
+            nodes: if self.pending_nodes.contains_key(&self.local_node) {
+                HashMap::new()
+            } else {
+                self.nodes.clone()
+            },
             current_replicas_by_key,
         }
     }
@@ -2297,6 +2340,21 @@ mod tests {
         );
         svc.mark_membership_synced(peer);
         assert!(svc.placement_for_key("file").selected_nodes.contains(&peer));
+    }
+
+    #[test]
+    fn retirement_restored_local_identity_waits_for_membership_catchup() {
+        let local = NodeId::new_v4();
+        let mut svc = ClusterService::new(local, ReplicationPolicy::default(), 60);
+        let descriptor = mk_node(local, "dc", "rack", 100);
+        svc.register_node(descriptor.clone());
+        svc.require_membership_sync(local);
+        svc.register_node(descriptor);
+        assert!(!svc.summary().membership_ready);
+        assert!(svc.placement_for_key("file").selected_nodes.is_empty());
+        svc.mark_membership_synced(local);
+        assert!(svc.summary().membership_ready);
+        assert_eq!(svc.placement_for_key("file").selected_nodes, vec![local]);
     }
 
     #[test]

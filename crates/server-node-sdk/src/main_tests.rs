@@ -21028,6 +21028,135 @@ async fn retirement_api_rejects_online_self_unknown_and_unsupported_survivors() 
 }
 
 #[tokio::test]
+async fn retirement_allows_multiple_unknown_offline_hosts_without_deadlocking_recovery() {
+    let mut state = build_test_state(1, false, MainTestBackend::Sqlite).await;
+    state.access.admin_control.admin_token = Some("recovery-admin".into());
+    let targets = [NodeId::new_v4(), NodeId::new_v4()];
+    {
+        let mut cluster = state.cluster.lock().await;
+        let mut descriptor = cluster.list_nodes()[0].clone();
+        descriptor.status = cluster::NodeStatus::Offline;
+        for target in targets {
+            descriptor.node_id = target;
+            cluster.import_nodes(vec![descriptor.clone()]);
+        }
+        cluster.require_membership_sync(state.node_id);
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert("x-berrykeep-admin-token", "recovery-admin".parse().unwrap());
+    let response = super::membership_service::retirement_preflight(
+        State(state.clone()),
+        headers,
+        Path(targets[0]),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let preflight: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(preflight["blockers"].as_array().unwrap().is_empty());
+    assert_eq!(
+        preflight["compatibility_warnings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    for target in targets {
+        super::membership_service::create_retirement(
+            &state,
+            target,
+            &super::membership_service::RetireRequest {
+                reason: "Permanently lost".into(),
+                confirm_node_id: target,
+                idempotency_key: uuid::Uuid::new_v4(),
+            },
+            "admin",
+        )
+        .await
+        .unwrap();
+    }
+    let cluster = state.cluster.lock().await;
+    assert!(cluster.membership_ready());
+    assert!(cluster.has_metadata_commit_quorum());
+    assert_eq!(cluster.peer_candidates().len(), 1);
+    drop(cluster);
+    cleanup_test_state(&state).await;
+}
+
+#[tokio::test]
+async fn retirement_reciprocal_decisions_quarantine_both_but_preserve_admin_data_recovery() {
+    let mut a = build_test_state(1, false, MainTestBackend::Sqlite).await;
+    let mut b = build_test_state(1, false, MainTestBackend::Sqlite).await;
+    b.cluster_id = a.cluster_id;
+    b.membership = super::membership_service::MembershipRuntime::new(
+        super::membership::MembershipState::new(a.cluster_id),
+    );
+    a.access.admin_control.admin_token = Some("recovery-admin".into());
+    b.access.admin_control.admin_token = Some("recovery-admin".into());
+    for (local, peer) in [(&a, &b), (&b, &a)] {
+        let mut descriptor = peer.cluster.lock().await.list_nodes()[0].clone();
+        descriptor.status = cluster::NodeStatus::Offline;
+        local.cluster.lock().await.import_nodes(vec![descriptor]);
+        lock_store(local, "test.recovery.seed")
+            .await
+            .put_object_versioned(
+                "recoverable.txt",
+                Bytes::from_static(b"preserved local copy"),
+                PutOptions::default(),
+            )
+            .await
+            .unwrap();
+        super::membership_service::create_retirement(
+            local,
+            peer.node_id,
+            &super::membership_service::RetireRequest {
+                reason: "Partition mistaken for permanent loss".into(),
+                confirm_node_id: peer.node_id,
+                idempotency_key: uuid::Uuid::new_v4(),
+            },
+            "admin",
+        )
+        .await
+        .unwrap();
+    }
+    let mut union = a.membership.state.lock().await.records();
+    union.extend(b.membership.state.lock().await.records());
+    for state in [&a, &b] {
+        super::membership_service::apply_records(state, &union)
+            .await
+            .unwrap();
+        let summary = state.cluster.lock().await.summary();
+        assert!(summary.local_node_retired);
+        assert!(!summary.membership_ready);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-berrykeep-admin-token", "recovery-admin".parse().unwrap());
+        let response = super::get_object_admin(
+            State(state.clone()),
+            headers,
+            Path("recoverable.txt".into()),
+            Query(super::ObjectGetQuery {
+                snapshot: None,
+                version: None,
+                object_id: None,
+                read_mode: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"preserved local copy"
+        );
+    }
+    cleanup_test_state(&a).await;
+    cleanup_test_state(&b).await;
+}
+
+#[tokio::test]
 async fn retirement_api_requires_admin_and_same_origin_browser_requests() {
     let mut state = build_test_state(1, false, MainTestBackend::Sqlite).await;
     state.access.admin_control.admin_token = Some("retirement-admin-secret".into());

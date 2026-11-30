@@ -52,6 +52,39 @@ pub(crate) struct RetirementPreflight {
     remaining_online_nodes: usize,
     replication_factor: usize,
     policy_warnings: Vec<String>,
+    blockers: Vec<String>,
+    compatibility_warnings: Vec<String>,
+}
+
+fn membership_compatibility(
+    cluster: &ClusterService,
+    membership: &MembershipState,
+    excluding: NodeId,
+) -> (Vec<String>, Vec<String>) {
+    let mut blockers = Vec::new();
+    let mut warnings = Vec::new();
+    for peer in cluster.peer_candidates() {
+        if peer.node_id == excluding
+            || peer.node_id == cluster.summary().local_node_id
+            || membership.supports(peer.node_id)
+        {
+            continue;
+        }
+        if peer.status == cluster::NodeStatus::Online {
+            blockers.push(format!(
+                "Online host {} must support membership retirement; upgrade it and wait for synchronization",
+                peer.node_id
+            ));
+        } else {
+            warnings.push(format!(
+                "Offline host {} has unknown or unsupported software and must upgrade and synchronize membership before rejoining",
+                peer.node_id
+            ));
+        }
+    }
+    blockers.sort();
+    warnings.sort();
+    (blockers, warnings)
 }
 
 fn policy_warnings(cluster: &ClusterService, excluding: NodeId) -> Vec<String> {
@@ -169,6 +202,23 @@ async fn commit_records(
             if let MembershipRecord::Retirement(retirement) = record {
                 cluster.retire_node(retirement.target_node_id);
             }
+        }
+        for peer in cluster.peer_candidates() {
+            if peer.node_id != state.node_id {
+                if next.has_retirements()
+                    && (!next.supports(peer.node_id) || !next.peer_is_current(peer.node_id))
+                {
+                    cluster.require_membership_sync(peer.node_id);
+                }
+            }
+        }
+        if !cluster.is_retired(state.node_id)
+            && cluster
+                .peer_candidates()
+                .iter()
+                .all(|peer| peer.node_id == state.node_id)
+        {
+            cluster.mark_membership_synced(state.node_id);
         }
     }
     *current = next;
@@ -304,14 +354,11 @@ async fn create_retirement_inner(
                 "Only offline hosts can be permanently removed",
             ));
         }
-        if peers.iter().any(|peer| {
-            peer.node_id != node_id
-                && peer.node_id != state.node_id
-                && !membership.supports(peer.node_id)
-        }) {
+        let (blockers, _) = membership_compatibility(&cluster, &membership, node_id);
+        if !blockers.is_empty() {
             return Err(RetirementError::new(
                 StatusCode::CONFLICT,
-                "All other known members must support membership retirement; upgrade them and wait for membership synchronization",
+                blockers.join("; "),
             ));
         }
         (
@@ -405,7 +452,7 @@ pub(crate) async fn retire_node(
     Path(node_id): Path<NodeId>,
     Json(request): Json<RetireRequest>,
 ) -> Response {
-    let details = json!({ "target_node_id": node_id, "reason": request.reason });
+    let mut details = json!({ "target_node_id": node_id, "reason": request.reason });
     let auth = match authorize_admin_membership(&state, &headers, true, details.clone()).await {
         Ok(auth) => auth,
         Err(status) => return status.into_response(),
@@ -417,6 +464,9 @@ pub(crate) async fn retire_node(
         auth.actor.as_deref().unwrap_or("admin-token"),
     )
     .await;
+    if let Ok(status) = &result {
+        details["retirement_id"] = json!(status.retirement.retirement_id);
+    }
     let outcome = if result.is_ok() { "accepted" } else { "failed" };
     append_admin_audit(
         &state,
@@ -509,6 +559,7 @@ pub(crate) async fn retirement_preflight(
     {
         return status.into_response();
     }
+    let membership = state.membership.state.lock().await;
     let mut cluster = state.cluster.lock().await;
     cluster.update_health_and_detect_offline_transition();
     let Some(node) = cluster
@@ -521,8 +572,12 @@ pub(crate) async fn retirement_preflight(
     let (known_subjects, subjects_without_another_online_source) =
         cluster.retirement_impact(node_id);
     let summary = cluster.summary();
+    let (blockers, compatibility_warnings) =
+        membership_compatibility(&cluster, &membership, node_id);
     Json(RetirementPreflight {
         node,
+        blockers,
+        compatibility_warnings,
         known_subjects,
         subjects_without_another_online_source,
         remaining_online_nodes: summary.online_nodes.saturating_sub(usize::from(

@@ -219,7 +219,7 @@ mod tests {
         let b = retirement(cluster, target);
         let mut left = MembershipState::new(cluster);
         assert!(left.merge(&[a.clone(), b.clone()]).unwrap());
-        assert!(!left.merge(&[a.clone()]).unwrap());
+        assert!(!left.merge(std::slice::from_ref(&a)).unwrap());
         let mut right = MembershipState::new(cluster);
         right.merge(&[b, a]).unwrap();
         assert_eq!(left.records(), right.records());
@@ -232,7 +232,7 @@ mod tests {
         let cluster = ClusterId::new_v4();
         let original = retirement(cluster, NodeId::new_v4());
         let mut state = MembershipState::new(cluster);
-        state.merge(&[original.clone()]).unwrap();
+        state.merge(std::slice::from_ref(&original)).unwrap();
         let digest = state.digest();
         let mut conflict = original.clone();
         let MembershipRecord::Retirement(record) = &mut conflict else {

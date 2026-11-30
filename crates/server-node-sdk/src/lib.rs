@@ -7745,6 +7745,15 @@ async fn run_inner(
         status: cluster::NodeStatus::Online,
     });
 
+    if !cluster.is_retired(config.node_id)
+        && cluster
+            .peer_candidates()
+            .iter()
+            .any(|peer| peer.node_id != config.node_id)
+    {
+        cluster.require_membership_sync(config.node_id);
+    }
+
     let known_node_ids = cluster
         .peer_candidates()
         .into_iter()
@@ -10366,11 +10375,25 @@ async fn execute_peer_request(
     headers: Vec<RelayHttpHeader>,
     body: Vec<u8>,
 ) -> Result<PeerHttpResponse> {
+    execute_peer_request_with_generation(state, node, method, path_and_query, headers, body, None)
+        .await
+}
+
+async fn execute_peer_request_with_generation(
+    state: &ServerState,
+    node: &NodeDescriptor,
+    method: reqwest::Method,
+    path_and_query: &str,
+    headers: Vec<RelayHttpHeader>,
+    body: Vec<u8>,
+    expected_membership_generation: Option<u64>,
+) -> Result<PeerHttpResponse> {
     let exchange = membership_sync::is_membership_exchange(path_and_query);
-    let (retired, admitted) = {
+    let (retired, local_ready, admitted) = {
         let cluster = state.cluster.lock().await;
         (
             cluster.is_retired(state.node_id) || cluster.is_retired(node.node_id),
+            cluster.membership_ready(),
             cluster.node(node.node_id).is_some(),
         )
     };
@@ -10378,11 +10401,19 @@ async fn execute_peer_request(
         bail!("node identity is permanently retired");
     }
     if !exchange {
+        if !local_ready {
+            bail!("local node is awaiting membership catch-up");
+        }
         let membership = state.membership.state.lock().await;
         if (membership.has_retirements() && !admitted) || !membership.peer_is_current(node.node_id)
         {
             bail!("peer has not completed membership catch-up");
         }
+    }
+    if expected_membership_generation
+        .is_some_and(|expected| expected != state.membership.generation.load(Ordering::SeqCst))
+    {
+        bail!("membership changed while the peer operation was queued");
     }
     let plan = plan_peer_transport(state, node)?;
     let availability_sync = path_and_query == "/cluster/availability/subjects/local";
@@ -12377,7 +12408,7 @@ fn spawn_replication_auditor(state: ServerState, interval_secs: u64) {
                 _ = ticker.tick() => {},
                 _ = state.membership.repair_notify.notified() => {},
             }
-            if !state.cluster.lock().await.is_retired(state.node_id) {
+            if state.cluster.lock().await.membership_ready() {
                 run_replication_audit_once(&state).await;
             }
         }
@@ -14446,6 +14477,25 @@ fn spawn_startup_replication_repair(state: ServerState, delay_secs: u64) {
     tokio::spawn(async move {
         if delay_secs > 0 {
             tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+        }
+
+        loop {
+            let (retired, ready) = {
+                let cluster = state.cluster.lock().await;
+                (
+                    cluster.is_retired(state.node_id),
+                    cluster.membership_ready(),
+                )
+            };
+            if retired {
+                *state.maintenance.startup_repair_status.lock().await =
+                    StartupRepairStatus::Disabled;
+                return;
+            }
+            if ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
 
         let execution_deadline = repair_execution_deadline(&state);
@@ -28855,7 +28905,7 @@ fn update_persisted_node_enrollment_if_possible(
 async fn current_local_node_connection_priority(state: &ServerState) -> i16 {
     let cluster = state.cluster.lock().await;
     cluster
-        .list_nodes()
+        .peer_candidates()
         .into_iter()
         .find(|node| node.node_id == state.node_id)
         .and_then(|node| transport_sdk::node_connection_priority_from_labels(&node.labels).ok())
@@ -29135,7 +29185,7 @@ async fn refresh_local_node_reachability(state: &ServerState) -> Result<()> {
     let changed = {
         let mut cluster = state.cluster.lock().await;
         let existing = cluster
-            .list_nodes()
+            .peer_candidates()
             .into_iter()
             .find(|node| node.node_id == state.node_id);
         let labels = existing
@@ -32853,13 +32903,14 @@ async fn execute_replication_cleanup(
             attempted_deletions += 1;
 
             let path_and_query = build_replication_drop_path(&candidate.key, &candidate.version_id);
-            let response = execute_peer_request(
+            let response = execute_peer_request_with_generation(
                 &state,
                 &candidate.node,
                 reqwest::Method::POST,
                 &path_and_query,
                 Vec::new(),
                 Vec::new(),
+                Some(membership_generation),
             )
             .await;
 

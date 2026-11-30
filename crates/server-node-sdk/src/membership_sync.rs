@@ -28,6 +28,8 @@ struct MembershipPage {
 pub(crate) struct MembershipBatch {
     pub sender: NodeDescriptor,
     pub records: Vec<MembershipRecord>,
+    #[serde(default)]
+    pub complete: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -53,10 +55,11 @@ pub(crate) async fn authorize_peer(
         return Err(StatusCode::FORBIDDEN);
     }
     let exchange = is_membership_exchange(path);
-    let (local_retired, caller_retired, admitted) = {
+    let (local_retired, local_ready, caller_retired, admitted) = {
         let cluster = state.cluster.lock().await;
         (
             cluster.is_retired(state.node_id),
+            cluster.membership_ready(),
             cluster.is_retired(caller.node_id),
             cluster.node(caller.node_id).is_some(),
         )
@@ -69,6 +72,9 @@ pub(crate) async fn authorize_peer(
     }
     if exchange {
         return Ok(());
+    }
+    if !local_ready {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let membership = state.membership.state.lock().await;
     if membership.has_retirements() && (!admitted || !membership.peer_is_current(caller.node_id)) {
@@ -174,7 +180,10 @@ pub(crate) async fn import_membership(
         let mut cluster = state.cluster.lock().await;
         if !cluster.is_retired(caller.node_id) && !cluster.is_retired(state.node_id) {
             cluster.register_node(batch.sender);
-            if membership.supports(caller.node_id) && membership.peer_is_current(caller.node_id) {
+            if batch.complete
+                && membership.supports(caller.node_id)
+                && membership.peer_is_current(caller.node_id)
+            {
                 cluster.mark_membership_synced(caller.node_id);
             }
         }
@@ -217,11 +226,6 @@ async fn membership_request(
     .await
     .context("membership exchange timed out")??;
     anyhow::ensure!(
-        response.is_success(),
-        "membership exchange returned HTTP {}",
-        response.status
-    );
-    anyhow::ensure!(
         response.body.len() <= 512 * 1024,
         "membership response exceeds size limit"
     );
@@ -241,10 +245,29 @@ pub(crate) async fn sync_peer_once(state: &ServerState, peer: &NodeDescriptor) -
                 utf8_percent_encode(cursor, percent_encoding::NON_ALPHANUMERIC)
             ),
         };
-        let page: MembershipPage =
-            membership_request(state, peer, reqwest::Method::GET, &path, Vec::new())
-                .await?
-                .json()?;
+        let response =
+            membership_request(state, peer, reqwest::Method::GET, &path, Vec::new()).await?;
+        if response.status == 404 {
+            let membership = state.membership.state.lock().await;
+            anyhow::ensure!(
+                !membership.has_retirements(),
+                "legacy peer does not support active membership retirements"
+            );
+            let mut cluster = state.cluster.lock().await;
+            let resumed = !cluster.membership_ready() || cluster.node(peer.node_id).is_none();
+            cluster.mark_membership_synced(peer.node_id);
+            cluster.mark_membership_synced(state.node_id);
+            if resumed {
+                state.membership.repair_notify.notify_one();
+            }
+            return Ok(());
+        }
+        anyhow::ensure!(
+            response.is_success(),
+            "membership exchange returned HTTP {}",
+            response.status
+        );
+        let page: MembershipPage = response.json()?;
         anyhow::ensure!(
             page.cluster_id == state.cluster_id
                 && page.node_id == peer.node_id
@@ -302,27 +325,35 @@ pub(crate) async fn sync_peer_once(state: &ServerState, peer: &NodeDescriptor) -
         (
             membership.records(),
             cluster
-                .node(state.node_id)
-                .cloned()
-                .context("local node is not active")?,
+                .peer_candidates()
+                .into_iter()
+                .find(|node| node.node_id == state.node_id)
+                .context("local node is not available for membership exchange")?,
             membership.digest(),
         )
     };
     if peer_digest.as_deref() != Some(local_digest.as_str()) {
-        for records in records.chunks(PAGE_SIZE) {
+        let chunk_count = records.len().div_ceil(PAGE_SIZE);
+        for (index, records) in records.chunks(PAGE_SIZE).enumerate() {
             let batch = MembershipBatch {
                 sender: sender.clone(),
                 records: records.to_vec(),
+                complete: index + 1 == chunk_count,
             };
-            let ack: MembershipAck = membership_request(
+            let response = membership_request(
                 state,
                 peer,
                 reqwest::Method::POST,
                 EXCHANGE_PATH,
                 serde_json::to_vec(&batch)?,
             )
-            .await?
-            .json()?;
+            .await?;
+            anyhow::ensure!(
+                response.is_success(),
+                "membership apply returned HTTP {}",
+                response.status
+            );
+            let ack: MembershipAck = response.json()?;
             anyhow::ensure!(
                 ack.cluster_id == state.cluster_id && ack.node_id == peer.node_id,
                 "invalid membership acknowledgement identity"
@@ -356,12 +387,14 @@ pub(crate) async fn sync_peer_once(state: &ServerState, peer: &NodeDescriptor) -
     }
     {
         let membership = state.membership.state.lock().await;
-        if membership.peer_is_current(peer.node_id) {
-            state
-                .cluster
-                .lock()
-                .await
-                .mark_membership_synced(peer.node_id);
+        let mut cluster = state.cluster.lock().await;
+        if !cluster.is_retired(peer.node_id) && membership.peer_is_current(peer.node_id) {
+            let resumed = !cluster.membership_ready() || cluster.node(peer.node_id).is_none();
+            cluster.mark_membership_synced(peer.node_id);
+            cluster.mark_membership_synced(state.node_id);
+            if resumed {
+                state.membership.repair_notify.notify_one();
+            }
         }
     }
     Ok(())

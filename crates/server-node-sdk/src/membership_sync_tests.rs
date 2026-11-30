@@ -217,6 +217,7 @@ async fn retirement_exchange_rejects_cross_cluster_and_retired_callers() {
     let batch = membership_sync::MembershipBatch {
         sender: descriptor,
         records: Vec::new(),
+        complete: true,
     };
     let response = membership_sync::import_membership(
         State(state.clone()),
@@ -373,5 +374,200 @@ async fn retirement_exchange_avoids_retransmitting_unchanged_membership() {
     assert_eq!(payload["unchanged"], true);
     assert_eq!(payload["digest"], digest);
     assert_eq!(payload["records"], serde_json::json!([]));
+    cleanup_test_state(&state).await;
+}
+
+#[tokio::test]
+async fn retirement_old_backup_cannot_rejoin_distribution_before_catchup() {
+    let a = build_test_state(1, false, MainTestBackend::Sqlite).await;
+    let mut old = build_test_state(1, false, MainTestBackend::Sqlite).await;
+    old.cluster_id = a.cluster_id;
+    old.membership =
+        membership_service::MembershipRuntime::new(membership::MembershipState::new(a.cluster_id));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let descriptor_a =
+        set_membership_test_endpoint(&a, &format!("http://{}", listener.local_addr().unwrap()))
+            .await;
+    let mut descriptor_old = old.cluster.lock().await.node(old.node_id).unwrap().clone();
+    descriptor_old.status = cluster::NodeStatus::Offline;
+    a.cluster.lock().await.import_nodes(vec![descriptor_old]);
+    old.cluster.lock().await.register_node(descriptor_a.clone());
+    old.cluster
+        .lock()
+        .await
+        .require_membership_sync(old.node_id);
+    membership_service::create_retirement(
+        &a,
+        old.node_id,
+        &membership_service::RetireRequest {
+            confirm_node_id: old.node_id,
+            reason: "Old machine permanently removed".into(),
+            idempotency_key: uuid::Uuid::new_v4(),
+        },
+        "operator",
+    )
+    .await
+    .unwrap();
+    let server = serve_membership_test_peer(a.clone(), listener);
+    assert!(!old.cluster.lock().await.summary().membership_ready);
+    membership_sync::sync_peer_once(&old, &descriptor_a)
+        .await
+        .unwrap();
+    let cluster = old.cluster.lock().await;
+    assert!(cluster.summary().local_node_retired);
+    assert!(!cluster.summary().membership_ready);
+    assert!(
+        !cluster
+            .placement_for_key("file")
+            .selected_nodes
+            .contains(&old.node_id)
+    );
+    drop(cluster);
+    server.abort();
+    let _ = server.await;
+    cleanup_test_state(&a).await;
+    cleanup_test_state(&old).await;
+}
+
+#[tokio::test]
+async fn retirement_cleanup_rejects_a_stale_membership_generation_before_io() {
+    let state = build_test_state(1, false, MainTestBackend::Sqlite).await;
+    let peer_id = NodeId::new_v4();
+    let dead_id = NodeId::new_v4();
+    let peer = {
+        let mut cluster = state.cluster.lock().await;
+        let mut peer = cluster.node(state.node_id).unwrap().clone();
+        peer.node_id = peer_id;
+        peer.reachability.peer_api_url = Some("http://127.0.0.1:9".into());
+        peer.reachability.peer_direct_urls = vec!["http://127.0.0.1:9".into()];
+        peer.reachability.peer_direct_candidates.clear();
+        cluster.register_node(peer.clone());
+        let mut dead = peer.clone();
+        dead.node_id = dead_id;
+        cluster.import_nodes(vec![dead]);
+        peer
+    };
+    membership_service::apply_records(
+        &state,
+        &[membership::MembershipRecord::Supports {
+            cluster_id: state.cluster_id,
+            node_id: peer_id,
+            protocol_version: 1,
+        }],
+    )
+    .await
+    .unwrap();
+    let generation = state
+        .membership
+        .generation
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let operation = membership_service::create_retirement(
+        &state,
+        dead_id,
+        &membership_service::RetireRequest {
+            confirm_node_id: dead_id,
+            reason: "Dead".into(),
+            idempotency_key: uuid::Uuid::new_v4(),
+        },
+        "operator",
+    )
+    .await
+    .unwrap();
+    membership_service::apply_records(
+        &state,
+        &[membership::MembershipRecord::Applied {
+            cluster_id: state.cluster_id,
+            retirement_id: operation.retirement.retirement_id,
+            node_id: peer_id,
+        }],
+    )
+    .await
+    .unwrap();
+    state.cluster.lock().await.mark_membership_synced(peer_id);
+    let result = crate::execute_peer_request_with_generation(
+        &state,
+        &peer,
+        reqwest::Method::POST,
+        "/cluster/replication/drop?key=file&version_id=v1",
+        Vec::new(),
+        Vec::new(),
+        Some(generation),
+    )
+    .await;
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("stale cleanup must be rejected"),
+    };
+    assert!(
+        error.to_string().contains("membership changed"),
+        "{error:#}"
+    );
+    cleanup_test_state(&state).await;
+}
+
+#[tokio::test]
+async fn retirement_exchange_preserves_legacy_operation_before_any_retirements() {
+    let state = build_test_state(1, false, MainTestBackend::Sqlite).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let mut peer = state
+        .cluster
+        .lock()
+        .await
+        .node(state.node_id)
+        .unwrap()
+        .clone();
+    peer.node_id = NodeId::new_v4();
+    peer.reachability.peer_api_url = Some(url.clone());
+    peer.reachability.peer_direct_urls = vec![url];
+    peer.reachability.peer_direct_candidates.clear();
+    state.cluster.lock().await.register_node(peer.clone());
+    state
+        .cluster
+        .lock()
+        .await
+        .require_membership_sync(state.node_id);
+    let app = axum::Router::new().route(
+        membership_sync::EXCHANGE_PATH,
+        axum::routing::get(|| async { StatusCode::NOT_FOUND }),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    membership_sync::sync_peer_once(&state, &peer)
+        .await
+        .unwrap();
+    assert!(state.cluster.lock().await.summary().membership_ready);
+    assert!(
+        !state.membership.state.lock().await.supports(peer.node_id),
+        "a legacy response must not claim retirement support"
+    );
+    let event = membership::NodeRetirement {
+        schema_version: 1,
+        retirement_id: uuid::Uuid::new_v4(),
+        cluster_id: state.cluster_id,
+        target_node_id: NodeId::new_v4(),
+        initiated_by_node_id: state.node_id,
+        request_id: uuid::Uuid::new_v4(),
+        hostname: None,
+        quic_endpoint_ids: Vec::new(),
+        actor: "operator".into(),
+        reason: "Retirement from another supported peer".into(),
+        created_at_unix: 123,
+    };
+    membership_service::apply_records(&state, &[membership::MembershipRecord::Retirement(event)])
+        .await
+        .unwrap();
+    assert!(
+        membership_sync::sync_peer_once(&state, &peer)
+            .await
+            .is_err()
+    );
+    assert!(
+        state.cluster.lock().await.node(peer.node_id).is_none(),
+        "legacy peers cannot be admitted after retirement is active"
+    );
+    server.abort();
+    let _ = server.await;
     cleanup_test_state(&state).await;
 }
