@@ -1,4 +1,6 @@
 use super::*;
+mod materialization_refusals;
+mod materialization_reporting;
 
 struct ResolutionUploader {
     revision: Mutex<String>,

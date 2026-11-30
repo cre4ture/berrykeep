@@ -153,6 +153,14 @@ Missing previously observed paths wait for a topology scan so
 background population cannot recreate an unobserved user deletion or rename.
 Partial batch success is recorded per path before acknowledgement; a failed
 first entry does not prevent independent siblings from being attempted.
+Missing identities, ambiguous object paths, incomplete directory bindings, and
+refused cold-placeholder conflict updates become visible per-path conflicts.
+Batch ambiguity remains authoritative when independent entries are retried.
+Collision checks revalidate current bindings so stale pre-move inventory cannot
+conflict a completed move or mistake a user replacement for the old object.
+Uncertain inspection and metadata API failures remain retries, even when the
+object ID and revision already match. Idle conflict summaries are emitted only
+when the conflict count changes; each actual failed attempt still reports its reason.
 An intent arriving after scheduling temporarily blocks matching paths and object
 IDs. The batch remains pending and resumes from its persisted plan when that
 protection clears, without requiring another remote snapshot.

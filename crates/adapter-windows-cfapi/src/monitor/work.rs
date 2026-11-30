@@ -92,6 +92,7 @@ pub(crate) struct CfapiWork {
     inventory: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
     baseline: Arc<Mutex<HashMap<String, PriorPath>>>,
     wake: Arc<(Mutex<u64>, std::sync::Condvar)>,
+    reported_materialization_conflicts: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl CfapiWork {
@@ -158,6 +159,7 @@ impl CfapiWork {
             inventory: Arc::new(Mutex::new(inventory)),
             baseline: Arc::new(Mutex::new(baseline)),
             wake: Arc::default(),
+            reported_materialization_conflicts: Arc::default(),
         })
     }
 

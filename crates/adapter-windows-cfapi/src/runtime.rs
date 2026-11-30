@@ -52,6 +52,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use sync_core::NamespaceMediaMetadata;
 use walkdir::WalkDir;
+mod action_report;
+use action_report::ActionPlanReport;
 use widestring::U16String;
 use wincs::{
     HydrationPolicy, HydrationType, PopulationType, Registration, SecurityId, SyncRootId,
@@ -337,11 +339,8 @@ fn path_matches_desired_sync_state(path: &Path, desired_state: DesiredSyncState)
 }
 
 fn path_is_cold_in_sync_placeholder(path: &Path) -> bool {
-    let placeholder_state = path_placeholder_state(path).unwrap_or(CF_PLACEHOLDER_STATE_NO_STATES);
-    if (placeholder_state & CF_PLACEHOLDER_STATE_PARTIAL) == 0 {
-        return false;
-    }
-
+    // Attribute-derived flags can be absent immediately after creation. The
+    // held metadata handle supplies the authoritative cache and in-sync facts.
     let file = match open_sync_path(path, false) {
         Ok(file) => file,
         Err(_) => return false,
@@ -1130,6 +1129,7 @@ pub fn apply_action_plan(
         allow_empty_directories,
         None,
     )
+    .into_result()
 }
 
 /// Applies a remote action plan using an inventory captured by the immediately
@@ -1142,39 +1142,48 @@ pub(crate) fn apply_action_plan_with_observed_placeholder_paths(
     provider_instance_id: uuid::Uuid,
     allow_empty_directories: bool,
     observed_placeholder_paths_by_object_id: Option<&BTreeMap<String, BTreeSet<String>>>,
-) -> Result<()> {
-    std::fs::create_dir_all(root_path)?;
+) -> ActionPlanReport {
     let existing_placeholder_paths = observed_placeholder_paths_by_object_id
         .cloned()
         .unwrap_or_else(|| local_placeholder_paths_by_object_id(root_path));
-    let mut planned_paths_by_object_id = BTreeMap::<String, BTreeSet<String>>::new();
-    for action in &plan.actions {
-        let (object_id, path) = match action {
-            CfapiAction::EnsurePlaceholder {
-                object_id: Some(object_id),
-                path,
-                ..
-            }
-            | CfapiAction::HydrateOnDemand {
-                object_id: Some(object_id),
-                path,
-                ..
-            }
-            | CfapiAction::EnsureDirectory {
-                object_id: Some(object_id),
-                path,
-                ..
-            } => (object_id.trim(), normalize_path(path)),
-            _ => continue,
-        };
-        if !object_id.is_empty() {
-            planned_paths_by_object_id
-                .entry(object_id.to_string())
-                .or_default()
-                .insert(path);
-        }
-    }
+    let mut report =
+        action_report::inspect_action_plan(root_path, plan, &existing_placeholder_paths);
+    let approved = CfapiActionPlan {
+        actions: plan
+            .actions
+            .iter()
+            .filter(|action| {
+                !report
+                    .refusals
+                    .contains_key(&normalize_path(action_report::action_path(action)))
+                    && !report
+                        .retry_paths
+                        .contains_key(&normalize_path(action_report::action_path(action)))
+            })
+            .cloned()
+            .collect(),
+    };
+    report.retry_error = apply_approved_action_plan(
+        root_path,
+        &approved,
+        provider_instance_id,
+        allow_empty_directories,
+        &existing_placeholder_paths,
+        &mut report.retry_paths,
+    )
+    .err();
+    report
+}
 
+fn apply_approved_action_plan(
+    root_path: &Path,
+    plan: &CfapiActionPlan,
+    provider_instance_id: uuid::Uuid,
+    allow_empty_directories: bool,
+    observed_placeholder_paths: &BTreeMap<String, BTreeSet<String>>,
+    retry_paths: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    std::fs::create_dir_all(root_path)?;
     struct PendingPlaceholder {
         object_id: Option<String>,
         remote_version: String,
@@ -1203,19 +1212,6 @@ pub(crate) fn apply_action_plan_with_observed_placeholder_paths(
                     .as_deref()
                     .map(str::trim)
                     .filter(|value| !value.is_empty());
-                if let Some(stable_object_id) = stable_object_id
-                    && existing_placeholder_paths
-                        .get(stable_object_id)
-                        .is_some_and(|paths| !paths.contains(&normalized_path))
-                {
-                    tracing::warn!(
-                        "apply_action_plan: object_id={} already exists at {:?}; refusing a second directory placeholder at {}",
-                        stable_object_id,
-                        existing_placeholder_paths.get(stable_object_id),
-                        normalized_path
-                    );
-                    continue;
-                }
                 // On a remote refresh, a directory without object_id is only
                 // a synthesized parent inferred from another path.  It must
                 // not independently recreate an old namespace branch from a
@@ -1226,12 +1222,7 @@ pub(crate) fn apply_action_plan_with_observed_placeholder_paths(
                     let directory_path = root_path.join(normalized_path.replace('/', "\\"));
                     let directory_existed = directory_path.exists();
                     std::fs::create_dir_all(&directory_path)?;
-                    if stable_object_id.is_some() != stable_revision.is_some() {
-                        tracing::warn!(
-                            "apply_action_plan: refusing incomplete directory identity at {}",
-                            normalized_path
-                        );
-                    } else if let (Some(stable_object_id), Some(stable_revision)) =
+                    if let (Some(stable_object_id), Some(stable_revision)) =
                         (stable_object_id, stable_revision)
                     {
                         // CFAPI does not create a placeholder when a directory is made with
@@ -1268,6 +1259,7 @@ pub(crate) fn apply_action_plan_with_observed_placeholder_paths(
                             )
                         };
                         if let Err(err) = refresh_result {
+                            retry_paths.insert(normalized_path.clone(), format!("{err:#}"));
                             tracing::info!(
                                 "apply_action_plan: failed to refresh directory identity for {}: {:#}",
                                 normalized_path,
@@ -1313,23 +1305,9 @@ pub(crate) fn apply_action_plan_with_observed_placeholder_paths(
                 if full_path.exists() {
                     continue;
                 }
-                if planned_paths_by_object_id
-                    .get(stable_object_id)
-                    .is_some_and(|paths| paths.len() != 1)
-                {
-                    tracing::warn!(
-                        "apply_action_plan: object_id={} has multiple planned paths; refusing ambiguous placeholder creation",
-                        stable_object_id
-                    );
-                    continue;
-                }
-                if let Some(existing_paths) = existing_placeholder_paths.get(stable_object_id) {
-                    tracing::warn!(
-                        "apply_action_plan: object_id={} already exists at {:?}; refusing a second placeholder at {}",
-                        stable_object_id,
-                        existing_paths,
-                        normalized
-                    );
+                // An observed object that disappeared after inventory capture
+                // needs local topology reconciliation before any recreation.
+                if observed_placeholder_paths.contains_key(stable_object_id) {
                     continue;
                 }
                 if let Some(parent) = Path::new(&normalized).parent()
@@ -1508,15 +1486,6 @@ pub(crate) fn apply_action_plan_with_observed_placeholder_paths(
                     );
                     continue;
                 };
-                if existing_placeholder_paths
-                    .get(stable_object_id)
-                    .is_some_and(|paths| paths.len() != 1 || !paths.contains(&normalize_path(path)))
-                    || planned_paths_by_object_id
-                        .get(stable_object_id)
-                        .is_some_and(|paths| paths.len() != 1)
-                {
-                    continue;
-                }
                 if let Err(err) = refresh_remote_placeholder_state(
                     root_path,
                     path,
@@ -1531,6 +1500,7 @@ pub(crate) fn apply_action_plan_with_observed_placeholder_paths(
                         remote_media: remote_media.as_ref(),
                     },
                 ) {
+                    retry_paths.insert(normalize_path(path), format!("{err:#}"));
                     tracing::info!(
                         "apply_action_plan: failed to refresh placeholder metadata for {}: {:#}",
                         path,
@@ -1549,15 +1519,6 @@ pub(crate) fn apply_action_plan_with_observed_placeholder_paths(
                 remote_media,
                 ..
             } => {
-                let full_path = root_path.join(normalize_path(path).replace('/', "\\"));
-                if path_is_cold_in_sync_placeholder(&full_path) {
-                    tracing::info!(
-                        "apply_action_plan: skipping conflict metadata refresh for cold placeholder {} state={}",
-                        path,
-                        describe_path_state(&full_path)
-                    );
-                    continue;
-                }
                 if let Err(err) = refresh_remote_conflict_identity(
                     root_path,
                     path,
@@ -1572,6 +1533,7 @@ pub(crate) fn apply_action_plan_with_observed_placeholder_paths(
                         remote_media: remote_media.as_ref(),
                     },
                 ) {
+                    retry_paths.insert(normalize_path(path), format!("{err:#}"));
                     tracing::info!(
                         "apply_action_plan: failed to refresh conflict placeholder metadata for {}: {:#}",
                         path,

@@ -57,7 +57,10 @@ impl CfapiWork {
             }
         }
         let status = self.store.status(MATERIALIZATION_SCOPE)?;
-        if status.conflicts > 0 {
+        let previously_reported = self
+            .reported_materialization_conflicts
+            .swap(status.conflicts, std::sync::atomic::Ordering::Relaxed);
+        if status.conflicts > 0 && status.conflicts != previously_reported {
             tracing::warn!(conflicts=status.conflicts,journal=%self.store.path().display(),"CFAPI materialization conflicts require reconciliation");
         }
         Ok(())
@@ -159,19 +162,26 @@ impl CfapiWork {
         let plan = CfapiActionPlan {
             actions: actions.clone(),
         };
-        if crate::runtime::apply_action_plan_with_observed_placeholder_paths(
+        let mut report = crate::runtime::apply_action_plan_with_observed_placeholder_paths(
             &self.root,
             &plan,
             self.provider,
             true,
             Some(&inventory),
-        )
-        .is_err()
-        {
+        );
+        if report.retry_error.is_some() {
             // A locked first entry must not prevent the remainder of its batch
             // from materializing. Successful entries are recognized on replay.
             for action in &actions {
-                let _ = crate::runtime::apply_action_plan_with_observed_placeholder_paths(
+                // Keep the original batch's identity ambiguity authoritative.
+                // Retrying its members separately must not create duplicates.
+                if report
+                    .refusals
+                    .contains_key(&crate::helpers::normalize_path(action_path(action)))
+                {
+                    continue;
+                }
+                let individual = crate::runtime::apply_action_plan_with_observed_placeholder_paths(
                     &self.root,
                     &CfapiActionPlan {
                         actions: vec![action.clone()],
@@ -180,12 +190,31 @@ impl CfapiWork {
                     true,
                     Some(&inventory),
                 );
+                report
+                    .retry_paths
+                    .remove(&crate::helpers::normalize_path(action_path(action)));
+                report.retry_paths.extend(individual.retry_paths);
+                report.refusals.extend(individual.refusals);
             }
         }
         let mut observed = Vec::new();
         let mut retry = waiting;
         for action in &actions {
             let path = action_path(action);
+            if let Some(reason) = report.refusals.get(&crate::helpers::normalize_path(path)) {
+                conflicts.push(controls::ConflictDescription::materialization(
+                    path,
+                    reason.clone(),
+                ));
+                continue;
+            }
+            if let Some(error) = report
+                .retry_paths
+                .get(&crate::helpers::normalize_path(path))
+            {
+                retry = Some(error.clone());
+                continue;
+            }
             let full = self.root.join(path.replace('/', "\\"));
             if !full.exists() {
                 retry = Some(format!("placeholder still absent at {path}"));
