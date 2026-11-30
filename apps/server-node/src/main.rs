@@ -1,5 +1,9 @@
 use anyhow::Result;
 use clap::Parser;
+use std::future::Future;
+use std::time::Duration;
+
+const SERVER_RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 const BUILD_INFO: &str = git_version::git_version!(
@@ -43,7 +47,28 @@ fn main() -> Result<()> {
 }
 
 fn run_server_node() -> Result<()> {
-    build_runtime()?.block_on(server_node_sdk::run_from_env())
+    run_service_runtime(
+        build_runtime()?,
+        server_node_sdk::run_from_env(),
+        SERVER_RUNTIME_SHUTDOWN_GRACE,
+    )
+}
+
+fn run_service_runtime(
+    runtime: tokio::runtime::Runtime,
+    service: impl Future<Output = Result<()>>,
+    shutdown_grace: Duration,
+) -> Result<()> {
+    let result = runtime.block_on(service);
+    eprintln!(
+        "berrykeep-server-node: service finished; draining Tokio runtime for up to {shutdown_grace:?}"
+    );
+    // Runtime::drop waits indefinitely for started blocking tasks. The service
+    // has already shut down listeners and persisted its shutdown state, so a
+    // stalled background worker must not prevent process or SCM service exit.
+    runtime.shutdown_timeout(shutdown_grace);
+    eprintln!("berrykeep-server-node: Tokio runtime shutdown finished");
+    result
 }
 
 fn build_runtime() -> Result<tokio::runtime::Runtime> {
@@ -198,7 +223,11 @@ mod windows_service_host {
                     0,
                 ))
                 .context("failed reporting BerryKeep Server Node service running")?;
-            runtime.block_on(server_node_sdk::run_from_env_with_shutdown(shutdown_rx))
+            run_service_runtime(
+                runtime,
+                server_node_sdk::run_from_env_with_shutdown(shutdown_rx),
+                SERVER_RUNTIME_SHUTDOWN_GRACE,
+            )
         })();
 
         let error_code = u32::from(result.is_err());
@@ -258,5 +287,43 @@ mod windows_service_host {
             assert!(is_allowed_environment_name("RUST_LOG"));
             assert!(!is_allowed_environment_name("PATH"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_shutdown_is_bounded_when_background_blocking_work_stalls() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (drained_tx, drained_rx) = std::sync::mpsc::channel();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let service = async move {
+                let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+                let _blocking = tokio::task::spawn_blocking(move || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    drained_tx.send(()).unwrap();
+                });
+                started_rx.await.unwrap();
+                Err(anyhow::anyhow!("expected server error"))
+            };
+            let result = run_service_runtime(runtime, service, Duration::from_millis(25))
+                .map_err(|error| error.to_string());
+            finished_tx.send(result).unwrap();
+        });
+        let finished = finished_rx.recv_timeout(Duration::from_secs(3));
+        release_tx.send(()).unwrap();
+        drained_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        worker.join().unwrap();
+        let result =
+            finished.expect("runtime teardown must not wait indefinitely for blocking work");
+        assert_eq!(result.unwrap_err(), "expected server error");
     }
 }

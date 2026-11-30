@@ -9120,13 +9120,16 @@ async fn run_server_listeners(
             if let Some(task) = local_status_server_task.take() {
                 task.await.context("local status server task join failure")??;
             }
+            info!(node_id = %state.node_id, "server node HTTP listeners stopped");
             if let Some(task) = embedded_rendezvous_task.take() {
                 task.await.context("embedded rendezvous supervisor task join failure")?;
             }
             shutdown_direct_quic_runtime(&state).await;
+            info!(node_id = %state.node_id, "server node network endpoints stopped");
             if let Err(err) = persist_upload_session_store_now(&state).await {
                 warn!(error = %err, "failed to persist upload session state during shutdown");
             }
+            info!(node_id = %state.node_id, "server node shutdown work completed");
             return Ok(());
         }
     }
