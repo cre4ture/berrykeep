@@ -2063,6 +2063,7 @@ impl AdminSessionStore {
 }
 
 const CLIENT_AUTH_MAX_CLOCK_SKEW_SECS: u64 = 300;
+const DEFAULT_CLIENT_IDENTITY_VALIDITY_SECS: u64 = 90 * 24 * 60 * 60;
 const ADMIN_SESSION_TTL_SECS: u64 = 12 * 60 * 60;
 const UPLOAD_SESSION_TTL_SECS: u64 = 24 * 60 * 60;
 
@@ -2377,9 +2378,11 @@ fn issue_client_rendezvous_identity_pem(
         .context("failed to build rendezvous client certificate issuer")?;
 
     let issued_at_unix = unix_ts();
-    let not_after_unix = expires_at_unix
-        .filter(|value| *value > issued_at_unix)
-        .unwrap_or_else(|| issued_at_unix + (30 * 24 * 60 * 60));
+    let not_after_unix = match expires_at_unix {
+        Some(value) if value > issued_at_unix => value,
+        Some(value) => bail!("rendezvous client certificate expiry {value} is already expired"),
+        None => issued_at_unix + DEFAULT_CLIENT_IDENTITY_VALIDITY_SECS,
+    };
 
     let mut params =
         CertificateParams::new(Vec::new()).context("failed to initialize client cert params")?;
@@ -8897,6 +8900,31 @@ fn build_server_apps(state: &ServerState) -> ServerApps {
     }
 }
 
+const SERVER_LISTENER_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+async fn serve_http_listener(
+    bind_addr: SocketAddr,
+    app: Router,
+    shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let handle = Handle::new();
+    let server = axum_server::bind(bind_addr)
+        .handle(handle.clone())
+        .serve(app.into_make_service());
+    tokio::pin!(server);
+
+    tokio::select! {
+        result = &mut server => result,
+        _ = wait_for_shutdown_trigger(shutdown_rx) => {
+            // Match TLS listener shutdown: give active requests time to finish,
+            // then close remaining connections so a stalled client cannot keep
+            // the process alive indefinitely.
+            handle.graceful_shutdown(Some(SERVER_LISTENER_SHUTDOWN_GRACE));
+            server.await
+        }
+    }
+}
+
 async fn run_server_listeners(
     config: ServerNodeConfig,
     state: ServerState,
@@ -8925,9 +8953,7 @@ async fn run_server_listeners(
                 "server node local status (unauthenticated, loopback-only) listener"
             );
 
-            let listener = tokio::net::TcpListener::bind(local_status_bind_addr).await?;
-            axum::serve(listener, local_status_app)
-                .with_graceful_shutdown(wait_for_shutdown_trigger(shutdown_rx))
+            serve_http_listener(local_status_bind_addr, local_status_app, shutdown_rx)
                 .await
                 .context("local status server listener stopped")
         }));
@@ -9000,9 +9026,7 @@ async fn run_server_listeners(
         } else {
             let shutdown_rx = shutdown_rx.clone();
             s3_server_task = Some(tokio::spawn(async move {
-                let listener = tokio::net::TcpListener::bind(s3_bind_addr).await?;
-                axum::serve(listener, s3_app)
-                    .with_graceful_shutdown(wait_for_shutdown_trigger(shutdown_rx))
+                serve_http_listener(s3_bind_addr, s3_app, shutdown_rx)
                     .await
                     .context("S3 HTTP server listener stopped")
             }));
@@ -9037,9 +9061,7 @@ async fn run_server_listeners(
     } else {
         let shutdown_rx = shutdown_rx.clone();
         tokio::spawn(async move {
-            let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
-            axum::serve(listener, public_app)
-                .with_graceful_shutdown(wait_for_shutdown_trigger(shutdown_rx))
+            serve_http_listener(config.bind_addr, public_app, shutdown_rx)
                 .await
                 .context("public HTTP server listener stopped")
         })
@@ -9066,13 +9088,13 @@ async fn run_server_listeners(
             info!(node_id = %state.node_id, "shutdown signal received");
             let _ = shutdown_tx.send(true);
             if let Some(handle) = public_server_handle.as_ref() {
-                handle.graceful_shutdown(Some(Duration::from_secs(5)));
+                handle.graceful_shutdown(Some(SERVER_LISTENER_SHUTDOWN_GRACE));
             }
             if let Some(handle) = s3_server_handle.as_ref() {
-                handle.graceful_shutdown(Some(Duration::from_secs(5)));
+                handle.graceful_shutdown(Some(SERVER_LISTENER_SHUTDOWN_GRACE));
             }
             if let Some(handle) = internal_server_handle.as_ref() {
-                handle.graceful_shutdown(Some(Duration::from_secs(5)));
+                handle.graceful_shutdown(Some(SERVER_LISTENER_SHUTDOWN_GRACE));
             }
 
             public_server_task
@@ -27731,7 +27753,7 @@ async fn enroll_client_device_impl(
     }
 
     let now = unix_ts();
-    let credential_expires_at_unix = Some(now + (30 * 24 * 60 * 60));
+    let credential_expires_at_unix = Some(now + DEFAULT_CLIENT_IDENTITY_VALIDITY_SECS);
     let device_id = request
         .device_id
         .map(|value| value.to_string())
@@ -27930,17 +27952,24 @@ async fn renew_device_rendezvous_identity_response(
     state: &ServerState,
     device_id: &str,
 ) -> Response {
-    let expires_at_unix = {
+    let active_device = {
         let auth_state = state.access.client_credentials.lock().await;
         auth_state
             .credentials
             .iter()
-            .find(|r| r.device_id == device_id && r.revoked_at_unix.is_none())
-            .and_then(|r| r.issued_credential_pem.as_deref())
-            .and_then(parse_credential_pem_expires_at)
+            .any(|record| record.device_id == device_id && record.revoked_at_unix.is_none())
     };
+    if !active_device {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "device is not registered or has been revoked" })),
+        )
+            .into_response();
+    }
 
-    match issue_client_rendezvous_identity_pem(state, device_id, expires_at_unix) {
+    // Request authentication proves the durable device identity. Give each transport certificate
+    // a fresh lifetime instead of capping every renewal at the original enrollment timestamp.
+    match issue_client_rendezvous_identity_pem(state, device_id, None) {
         Ok(Some(pem)) => (
             StatusCode::OK,
             Json(json!({ "rendezvous_client_identity_pem": pem })),
@@ -27957,13 +27986,6 @@ async fn renew_device_rendezvous_identity_response(
         )
             .into_response(),
     }
-}
-
-fn parse_credential_pem_expires_at(credential_pem: &str) -> Option<u64> {
-    credential_pem.lines().find_map(|line| {
-        line.strip_prefix("expires_at_unix=")
-            .and_then(|v| v.trim().parse::<u64>().ok())
-    })
 }
 
 async fn export_client_credentials(

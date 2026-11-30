@@ -52,9 +52,14 @@ use crate::session_pool::{
 };
 use crate::staged_download_coordination::coordinate_staged_download;
 
+mod object_read;
+use object_read::{ObjectReadFailure, ObjectReadOptions, read_object_response_to_writer};
+
 const LARGE_UPLOAD_THRESHOLD_BYTES: usize = 1024 * 1024;
 const CHUNK_UPLOAD_SIZE_BYTES: usize = 1024 * 1024;
 const DOWNLOAD_SEGMENT_SIZE_BYTES: usize = 1024 * 1024;
+const DOWNLOAD_INTERRUPTED_RANGE_RETRIES: u32 = 2;
+const DOWNLOAD_RANGE_RETRY_DELAY: Duration = Duration::from_millis(250);
 const STAGED_DOWNLOAD_COPY_BUFFER_SIZE_BYTES: usize = 64 * 1024;
 const TRANSPORT_STREAM_COPY_BUFFER_SIZE_BYTES: usize = 64 * 1024;
 const CLIENT_ROUTE_UNKNOWN_LATENCY_MS: f64 = 75.0;
@@ -610,6 +615,8 @@ struct ClientEndpointState {
     /// Most recent real request attempt on this route. Synthetic background
     /// probes deliberately do not update this value.
     last_used_unix_ms: Option<u64>,
+    /// Completion of real traffic, including auxiliary requests, never health probes.
+    last_successful_use_unix_ms: Option<u64>,
     last_user_facing_success_unix_ms: Option<u64>,
     last_user_facing_success_url: Option<String>,
     last_failure_unix_ms: Option<u64>,
@@ -769,6 +776,9 @@ pub struct ClientConnectionRouteEndpointSnapshot {
     pub last_success_unix_ms: Option<u64>,
     #[serde(default)]
     pub last_used_unix_ms: Option<u64>,
+    /// Last completed real request; unlike `last_success_unix_ms`, excludes probes.
+    #[serde(default)]
+    pub last_successful_use_unix_ms: Option<u64>,
     #[serde(default)]
     pub last_failure_unix_ms: Option<u64>,
     #[serde(default)]
@@ -862,10 +872,10 @@ impl<'a> ForegroundRequestExecutor<'a> {
     }
 
     fn next(&mut self) -> Option<(usize, ClientEndpoint)> {
-        while let Some(route_id) = self
-            .routes
-            .next_route(|route_id| self.client.transport_router.route_admission(route_id))
-        {
+        while let Some(route_id) = self.routes.next_route(
+            || self.client.transport_router.foreground_route_ids(),
+            |route_id| self.client.transport_router.route_admission(route_id),
+        ) {
             let Some((index, endpoint)) = self.client.transport_router.endpoint_by_id(&route_id)
             else {
                 continue;
@@ -985,8 +995,12 @@ impl<'a> ForegroundRequestExecutor<'a> {
         }
     }
 
-    fn finish<T>(self, no_routes: impl FnOnce() -> anyhow::Error) -> Result<T> {
-        let error = self.last_error.unwrap_or_else(no_routes);
+    fn finish<T>(mut self, no_routes: impl FnOnce() -> anyhow::Error) -> Result<T> {
+        let error = self.last_error.take().unwrap_or_else(no_routes);
+        self.finish_with_error(error)
+    }
+
+    fn finish_with_error<T>(self, error: anyhow::Error) -> Result<T> {
         if self.route_diagnostics_tracking.is_enabled() {
             self.client
                 .publish_connection_diagnostics(self.last_completed_operation);
@@ -1527,8 +1541,11 @@ impl ClientEndpointRouter {
             // At cold start, foreground traffic owns the preferred candidate
             // while background work probes its alternatives. Once real traffic
             // has used any route, a newly discovered preferred route still
-            // needs a probe before it can leave probation.
+            // needs a probe before it can leave probation. A failed preferred route also
+            // needs recovery probes after its circuit expires, even when its old latency
+            // score still ranks ahead of a slower healthy fallback.
             if Some(index) == preferred_index
+                && state.consecutive_failures == 0
                 && (state.validation == RouteValidationState::Validated
                     || !has_foreground_route_use)
             {
@@ -1704,6 +1721,7 @@ impl ClientEndpointRouter {
         let first_relay_connection =
             state.total_successes == 0 && endpoint.transport.relay_target_node_id().is_some();
         record_endpoint_success_sample(&mut state, route_latency_ms, response_bytes, false);
+        state.last_successful_use_unix_ms = Some(unix_ts_ms());
         drop(state);
         if first_relay_connection {
             self.notify_first_relay_connection(index, endpoint);
@@ -1794,6 +1812,7 @@ impl ClientEndpointRouter {
                     last_measurement_unix_ms: state.last_measurement_unix_ms,
                     last_success_unix_ms: state.last_success_unix_ms,
                     last_used_unix_ms: state.last_used_unix_ms,
+                    last_successful_use_unix_ms: state.last_successful_use_unix_ms,
                     last_failure_unix_ms: state.last_failure_unix_ms,
                     circuit_open_until_unix_ms: state.circuit.open_until(),
                     background_probe_in_flight: state.probe.is_in_flight(),
@@ -1857,6 +1876,7 @@ impl ClientEndpointRouter {
         let first_relay_connection =
             state.total_successes == 0 && endpoint.transport.relay_target_node_id().is_some();
         let finished_unix_ms = unix_ts_ms();
+        state.last_successful_use_unix_ms = Some(finished_unix_ms);
         let timing = ClientRequestSuccessTiming::measure(endpoint, attempt, &measurement);
         record_endpoint_success_sample(
             &mut state,
@@ -3036,9 +3056,10 @@ async fn execute_streaming_object_read_request_for_transport(
     connection_name: Option<&str>,
     url: &Url,
     headers: &[RelayHttpHeader],
+    options: ObjectReadOptions,
     writer: &mut dyn Write,
-) -> Result<StreamedTransportResponseMeta> {
-    let mut response = execute_streaming_read_request_for_transport(
+) -> std::result::Result<StreamedTransportResponseMeta, ObjectReadFailure> {
+    let response = execute_streaming_read_request_for_transport(
         transport,
         auth,
         connection_name,
@@ -3047,26 +3068,12 @@ async fn execute_streaming_object_read_request_for_transport(
         url,
         headers,
     )
-    .await?;
-    let mut bytes_written = 0_u64;
-    while let Some(chunk) = response.body.next().await {
-        let chunk = chunk.context("failed reading streamed transport response body")?;
-        if !chunk.is_empty() {
-            writer
-                .write_all(chunk.as_ref())
-                .context("failed writing streamed transport response body")?;
-            bytes_written += chunk.len() as u64;
-        }
-    }
-    writer
-        .flush()
-        .context("failed flushing streamed transport response body")?;
-
-    Ok(StreamedTransportResponseMeta {
-        status: response.status,
-        headers: response.headers,
-        bytes_written,
-    })
+    .await
+    .map_err(|error| ObjectReadFailure::Transport {
+        error,
+        output_reusable: true,
+    })?;
+    read_object_response_to_writer(response, options, writer).await
 }
 
 async fn execute_streaming_object_write_request_for_transport(
@@ -7248,10 +7255,11 @@ impl BerryKeepClient {
         key: &str,
         snapshot: Option<&str>,
         version: Option<&str>,
-        range: Option<(u64, u64)>,
+        mut options: ObjectReadOptions,
         if_range: Option<&str>,
         writer: &mut dyn Write,
     ) -> Result<StreamedTransportResponseMeta> {
+        let range = options.range;
         let mut url = self.store_key_url(key)?;
         append_optional_query(&mut url, "snapshot", snapshot);
         append_optional_query(&mut url, "version", version);
@@ -7261,18 +7269,40 @@ impl BerryKeepClient {
             None => self.transport_router.foreground_route_ids(),
         };
 
-        let mut headers = Vec::new();
-        if let Some((start, end_inclusive)) = range {
-            headers.push(range_header(start, end_inclusive));
-        }
-        if let Some(if_range) = if_range {
-            headers.push(simple_header(IF_RANGE, if_range)?);
-        }
         let auth = self.auth_snapshot();
 
         let mut response = None;
+        let mut resumed_bytes = 0;
         let mut execution = ForegroundRequestExecutor::new(self, route_ids);
-        while let Some((index, endpoint)) = execution.next() {
+        let mut interrupted_range = false;
+        let mut range_retries = 0;
+        loop {
+            let Some((index, endpoint)) = execution.next() else {
+                if !interrupted_range || range_retries == DOWNLOAD_INTERRUPTED_RANGE_RETRIES {
+                    break;
+                }
+                tokio::time::sleep(DOWNLOAD_RANGE_RETRY_DELAY * (1 << range_retries)).await;
+                range_retries += 1;
+                interrupted_range = false;
+                // Discovery may have changed membership or ranking during the failed read.
+                // Keep qualified snapshots restricted to their owner when replanning.
+                let route_ids = match snapshot_owner_node_id {
+                    Some(node_id) => match self.route_ids_for_target_node(node_id) {
+                        Ok(route_ids) => route_ids,
+                        Err(error) => return execution.finish(|| error),
+                    },
+                    None => self.transport_router.foreground_route_ids(),
+                };
+                execution.routes = RequestExecutor::new(route_ids);
+                tracing::info!(
+                    key,
+                    ?range,
+                    remaining_range = ?options.range,
+                    range_retries,
+                    "retrying interrupted object range after route failover was exhausted"
+                );
+                continue;
+            };
             let endpoint_url = endpoint
                 .rewrite_url(&url)
                 .with_context(|| format!("failed to rewrite streamed GET {}", url));
@@ -7283,6 +7313,13 @@ impl BerryKeepClient {
                     continue;
                 }
             };
+            let mut headers = Vec::new();
+            if let Some((start, end_inclusive)) = options.range {
+                headers.push(range_header(start, end_inclusive));
+            }
+            if let Some(if_range) = if_range {
+                headers.push(simple_header(IF_RANGE, if_range)?);
+            }
             let attempt_headers = request_headers_for_attempt(
                 &auth,
                 &Method::GET,
@@ -7300,11 +7337,12 @@ impl BerryKeepClient {
                 self.connection_name.as_deref(),
                 &endpoint_url,
                 &attempt_headers,
+                options,
                 writer,
             )
             .await
             {
-                Ok(candidate_response) => {
+                Ok(mut candidate_response) => {
                     execution.record_success(
                         index,
                         &endpoint,
@@ -7324,10 +7362,62 @@ impl BerryKeepClient {
                             response_body_complete: true,
                         },
                     );
+                    candidate_response.bytes_written += resumed_bytes;
                     response = Some(candidate_response);
                     break;
                 }
-                Err(error) => {
+                Err(failure) => {
+                    let (error, output_reusable) = match failure {
+                        ObjectReadFailure::Output(error) => {
+                            return execution.finish_with_error(error);
+                        }
+                        ObjectReadFailure::RejectedResponse(status) => {
+                            let error =
+                                anyhow!("server rejected object download for key={key}: {status}");
+                            if RequestExecutor::classify_http_status(is_retryable_transport_status(
+                                status,
+                            )) == AttemptDisposition::RetryNextRoute
+                            {
+                                execution.record_retryable_status(
+                                    index,
+                                    &endpoint,
+                                    ClientRequestAttemptContext {
+                                        method: &Method::GET,
+                                        url: &endpoint_url,
+                                        timeout: None,
+                                        started_unix_ms,
+                                        session_pool_before,
+                                    },
+                                    status,
+                                    error,
+                                );
+                                continue;
+                            }
+                            return execution.finish_with_error(error);
+                        }
+                        ObjectReadFailure::InterruptedRange {
+                            error,
+                            bytes_written,
+                        } => {
+                            let can_resume = options
+                                .range
+                                .is_some_and(|(start, end)| bytes_written <= end - start)
+                                && (bytes_written == 0
+                                    || if_range.is_some()
+                                    || snapshot.is_some()
+                                    || version.is_some());
+                            if can_resume {
+                                options.resume_after(bytes_written);
+                                resumed_bytes += bytes_written;
+                                interrupted_range = true;
+                            }
+                            (error, can_resume)
+                        }
+                        ObjectReadFailure::Transport {
+                            error,
+                            output_reusable,
+                        } => (error, output_reusable),
+                    };
                     let disposition = execution.record_transport_failure(
                         index,
                         &endpoint,
@@ -7339,7 +7429,7 @@ impl BerryKeepClient {
                             session_pool_before,
                         },
                         error,
-                        true,
+                        output_reusable,
                     );
                     if disposition == AttemptDisposition::Stop {
                         break;
@@ -7361,7 +7451,7 @@ impl BerryKeepClient {
         };
 
         tracing::info!(
-            "client streamed object-read: key={} snapshot={} version={} range_start={} range_end={} status={} content_length={} content_range={} object_size={} etag={} accept_ranges={} bytes_written={}",
+            "client streamed object-read: key={} snapshot={} version={} range_start={} range_end={} status={} content_length={} content_range={} object_size={} etag={} accept_ranges={} bytes_written={} resumed_bytes={}",
             key,
             snapshot.unwrap_or("<none>"),
             version.unwrap_or("<none>"),
@@ -7377,7 +7467,8 @@ impl BerryKeepClient {
             header_value_for_log(&response.headers, "x-berrykeep-object-size"),
             header_value_for_log(&response.headers, ETAG.as_str()),
             header_value_for_log(&response.headers, ACCEPT_RANGES.as_str()),
-            response.bytes_written
+            response.bytes_written,
+            resumed_bytes
         );
 
         Ok(response)
@@ -7400,7 +7491,14 @@ impl BerryKeepClient {
 
         if !head.accept_ranges {
             let response = self
-                .stream_object_request_to_writer(key, snapshot, version, None, None, writer)
+                .stream_object_request_to_writer(
+                    key,
+                    snapshot,
+                    version,
+                    ObjectReadOptions::FULL,
+                    None,
+                    writer,
+                )
                 .await?;
             if response.status != StatusCode::OK {
                 bail!(
@@ -7422,7 +7520,7 @@ impl BerryKeepClient {
                     key,
                     snapshot,
                     version,
-                    Some((offset, end_inclusive)),
+                    ObjectReadOptions::range((offset, end_inclusive), offset == 0),
                     head.etag.as_deref(),
                     writer,
                 )
@@ -7524,7 +7622,14 @@ impl BerryKeepClient {
             }
 
             let response = await_download_with_cancellation(
-                self.stream_object_request_to_writer(key, snapshot, version, None, None, writer),
+                self.stream_object_request_to_writer(
+                    key,
+                    snapshot,
+                    version,
+                    ObjectReadOptions::FULL,
+                    None,
+                    writer,
+                ),
                 should_cancel,
                 format!("download canceled for key={key}"),
             )
@@ -7572,7 +7677,10 @@ impl BerryKeepClient {
                     key,
                     snapshot,
                     version,
-                    Some((offset, end_inclusive)),
+                    ObjectReadOptions::range(
+                        (offset, end_inclusive),
+                        offset == 0 && range_length == head.total_size_bytes,
+                    ),
                     head.etag.as_deref(),
                     writer,
                 ),
@@ -8018,7 +8126,7 @@ impl BerryKeepClient {
                 key,
                 snapshot_owned.as_deref(),
                 version_owned.as_deref(),
-                Some((offset, end_inclusive)),
+                ObjectReadOptions::range((offset, end_inclusive), offset == 0),
                 Some(current_etag.as_str()),
                 &mut file,
             ))?;

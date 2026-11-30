@@ -43,6 +43,98 @@ fn direct_quic_relay_urls_are_trimmed_and_deduplicated() {
     assert!(parse_direct_quic_relay_urls(None).is_empty());
 }
 
+#[tokio::test]
+async fn http_listeners_bound_shutdown_with_stalled_requests() {
+    let state = build_test_state(1, false, MainTestBackend::Sqlite).await;
+    let data_dir = lock_store(&state, "tests.shutdown.store")
+        .await
+        .root_dir()
+        .to_path_buf();
+    let reserved: Vec<_> = (0..3)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let addresses: Vec<_> = reserved
+        .iter()
+        .map(|listener| listener.local_addr().unwrap())
+        .collect();
+    let mut config = test_cluster_config_without_internal_tls(data_dir, addresses[0]);
+    config.s3_bind_addr = Some(addresses[1]);
+    config.local_status_bind_addr = Some(addresses[2]);
+    drop(reserved);
+
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = axum::Router::new()
+        .route("/health", axum::routing::get(|| async { "ok" }))
+        .route(
+            "/stall",
+            axum::routing::get(move || {
+                let started_tx = started_tx.clone();
+                async move {
+                    started_tx.send(()).unwrap();
+                    std::future::pending::<StatusCode>().await
+                }
+            }),
+        );
+    let apps = super::ServerApps {
+        public_app: app.clone(),
+        internal_app: axum::Router::new(),
+        s3_app: app.clone(),
+        local_status_app: app,
+    };
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut server = tokio::spawn(super::run_server_listeners(
+        config,
+        state.clone(),
+        apps,
+        shutdown_rx,
+    ));
+    let http = reqwest::Client::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for address in &addresses {
+            loop {
+                if http
+                    .get(format!("http://{address}/health"))
+                    .send()
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    })
+    .await
+    .expect("HTTP listeners should become ready");
+
+    let requests: Vec<_> = addresses
+        .iter()
+        .map(|address| {
+            let http = http.clone();
+            let url = format!("http://{address}/stall");
+            tokio::spawn(async move { http.get(url).send().await })
+        })
+        .collect();
+    for _ in &addresses {
+        tokio::time::timeout(Duration::from_secs(10), started_rx.recv())
+            .await
+            .expect("request should reach each listener")
+            .expect("request notification channel should remain open");
+    }
+
+    shutdown_tx.send(true).unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(10), &mut server).await;
+    server.abort();
+    for request in requests {
+        request.abort();
+    }
+    cleanup_test_state(&state).await;
+    outcome
+        .expect("HTTP shutdown must finish even while requests remain stalled")
+        .expect("listener task should join")
+        .expect("bounded shutdown should succeed");
+}
+
 #[test]
 fn node_identity_san_check_accepts_legacy_identity_uris() {
     let node_id = NodeId::new_v4();
@@ -7873,6 +7965,11 @@ async fn enroll_client_device_issues_relay_identity_when_control_mtls_is_disable
         .expect("rendezvous client identity should include a certificate");
     let (_, parsed) = x509_parser::certificate::X509Certificate::from_der(cert.as_ref())
         .expect("rendezvous client identity certificate DER should parse");
+    let expires_at = parsed.validity().not_after.timestamp();
+    let credential_issued_at = enrolled["created_at_unix"].as_i64().unwrap();
+    assert_eq!(expires_at - credential_issued_at, 90 * 24 * 60 * 60);
+    assert_eq!(enrolled["expires_at_unix"].as_i64(), Some(expires_at));
+
     let mut saw_device_uri = false;
     let mut saw_cluster_uri = false;
     let mut saw_legacy_device_uri = false;
@@ -7945,6 +8042,94 @@ async fn enroll_client_device_fails_closed_when_relay_identity_signer_is_unavail
             "client enrollment issuance is unavailable on this node: relay inner mTLS client identity issuance requires internal_ca_key_pem"
         )
     );
+
+    cleanup_test_state(&state).await;
+}
+
+#[tokio::test]
+async fn client_identity_issuance_uses_ninety_day_default_and_validates_explicit_expiry() {
+    let mut state = build_test_state(1, false, MainTestBackend::Sqlite).await;
+    let (cluster_ca_pem, internal_ca_key_pem) = generate_test_internal_ca();
+    state.network.cluster_ca_pem = Some(cluster_ca_pem);
+    state.network.internal_ca_key_pem = Some(internal_ca_key_pem);
+    state.network.relay_mode = super::RelayMode::Required;
+
+    let explicit_expiry = super::unix_ts() + 10 * 24 * 60 * 60;
+    for expires_at in [None, Some(explicit_expiry)] {
+        let pem = super::issue_client_rendezvous_identity_pem(
+            &state,
+            &Uuid::now_v7().to_string(),
+            expires_at,
+        )
+        .unwrap()
+        .unwrap();
+        let mut reader = std::io::Cursor::new(pem.as_bytes());
+        let cert = CertificateDer::pem_reader_iter(&mut reader)
+            .next()
+            .unwrap()
+            .unwrap();
+        let (_, parsed) =
+            x509_parser::certificate::X509Certificate::from_der(cert.as_ref()).unwrap();
+        let issued_at = parsed.validity().not_before.timestamp();
+        let not_after = parsed.validity().not_after.timestamp();
+        match expires_at {
+            Some(expiry) => assert_eq!(not_after, expiry as i64),
+            None => assert_eq!(not_after - issued_at, 90 * 24 * 60 * 60),
+        }
+    }
+
+    let error = super::issue_client_rendezvous_identity_pem(
+        &state,
+        &Uuid::now_v7().to_string(),
+        Some(super::unix_ts() - 1),
+    )
+    .expect_err("an explicitly expired certificate limit must fail closed");
+    assert!(error.to_string().contains("expired"));
+
+    cleanup_test_state(&state).await;
+}
+
+#[tokio::test]
+async fn client_identity_renewal_extends_validity_and_requires_active_device() {
+    let mut state = build_test_state(1, false, MainTestBackend::Sqlite).await;
+    let (cluster_ca_pem, internal_ca_key_pem) = generate_test_internal_ca();
+    state.network.cluster_ca_pem = Some(cluster_ca_pem);
+    state.network.internal_ca_key_pem = Some(internal_ca_key_pem);
+    state.network.relay_mode = super::RelayMode::Required;
+    let device_id = Uuid::now_v7().to_string();
+    let mut record =
+        super::imported_client_credential_record(sample_replicated_client_credential(&device_id))
+            .unwrap();
+    let original_expiry = super::unix_ts() + 10 * 24 * 60 * 60;
+    record.issued_credential_pem = Some(format!("expires_at_unix={original_expiry}\n"));
+    state
+        .access
+        .client_credentials
+        .lock()
+        .await
+        .credentials
+        .push(record);
+
+    let renewal_started_at = super::unix_ts();
+    let response = super::renew_device_rendezvous_identity_response(&state, &device_id).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let pem = payload["rendezvous_client_identity_pem"].as_str().unwrap();
+    let not_after =
+        transport_sdk::rendezvous_client_identity_not_after_unix(pem.as_bytes()).unwrap();
+    assert!(not_after >= renewal_started_at + 90 * 24 * 60 * 60);
+    assert!(!transport_sdk::rendezvous_client_identity_needs_renewal_at(
+        pem.as_bytes(),
+        renewal_started_at,
+    ));
+
+    state.access.client_credentials.lock().await.credentials[0].revoked_at_unix =
+        Some(super::unix_ts());
+    let revoked = super::renew_device_rendezvous_identity_response(&state, &device_id).await;
+    assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+    let unknown = super::renew_device_rendezvous_identity_response(&state, "unknown").await;
+    assert_eq!(unknown.status(), StatusCode::UNAUTHORIZED);
 
     cleanup_test_state(&state).await;
 }
