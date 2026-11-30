@@ -1,5 +1,7 @@
 #![allow(unsafe_code)]
 
+pub(crate) mod namespace_handles;
+
 use crate::helpers::{hresult_nonneg, utf16_verbatim_path};
 use crate::runtime::{
     CallbackContext, handle_callback_cancel_fetch_data, handle_callback_fetch_data,
@@ -685,6 +687,11 @@ pub(crate) fn local_file_identity(file: &std::fs::File) -> Result<(u32, u64)> {
 }
 
 pub(crate) fn placeholder_state_for_file(file: &std::fs::File) -> Result<CF_PLACEHOLDER_STATE> {
+    let info = file_attribute_tag_info(file)?;
+    Ok(unsafe { CfGetPlaceholderStateFromAttributeTag(info.FileAttributes, info.ReparseTag) })
+}
+
+pub(crate) fn file_attribute_tag_info(file: &std::fs::File) -> Result<FILE_ATTRIBUTE_TAG_INFO> {
     let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
     let ok = unsafe {
         GetFileInformationByHandleEx(
@@ -697,7 +704,7 @@ pub(crate) fn placeholder_state_for_file(file: &std::fs::File) -> Result<CF_PLAC
     if ok == 0 {
         return Err(std::io::Error::last_os_error()).context("read source attribute tag by handle");
     }
-    Ok(unsafe { CfGetPlaceholderStateFromAttributeTag(info.FileAttributes, info.ReparseTag) })
+    Ok(info)
 }
 
 fn callback_context(callback_info: &CF_CALLBACK_INFO) -> Option<&CallbackContext> {

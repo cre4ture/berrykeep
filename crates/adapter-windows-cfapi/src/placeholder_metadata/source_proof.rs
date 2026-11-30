@@ -109,7 +109,7 @@ impl PhysicalSourceProof {
             .is_some_and(|current| self.same_binding(&current)))
     }
 
-    fn same_binding(&self, current: &Self) -> bool {
+    pub(crate) fn same_binding(&self, current: &Self) -> bool {
         self.physical_identity == current.physical_identity
             && self.object_id == current.object_id
             && self.revision == current.revision
@@ -219,7 +219,7 @@ fn known_absence(error: &std::io::Error) -> bool {
     )
 }
 
-pub(super) fn checked_relative_path(path: &str) -> Result<String> {
+pub(crate) fn checked_relative_path(path: &str) -> Result<String> {
     let path = path.replace('\\', "/");
     if path.is_empty()
         || path.contains([':', '\0'])

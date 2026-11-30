@@ -282,6 +282,26 @@ evidence. A completed scan is not an atomic filesystem snapshot. This read-only
 foundation does not yet replace the existing provider reconciliation executor;
 durable pre-effect origin publication and recovery are the next integration step.
 
+The read-only namespace path guard walks both absolute root ancestry and relative
+source/target parents one component at a time from retained native directory
+handles. It rejects junctions, symlinks and unknown reparses, and allows the Cloud
+tag family. Directory traversal access makes write/delete sharing exclusions
+effective; attributes-only ancestor handles did not pin an empty directory in
+native tests. Source acquisition requests DELETE and READ_ATTRIBUTES, never
+FILE_READ_DATA. Native regressions cover physical replacement, target collisions,
+same-physical case aliases, sharing retries, junction redirects and attempted
+in-place reparse mutation blocked until guard release. Production AlwaysFull
+population can represent bound directories with tag zero; native directory
+coverage uses that state and Cloud-family tag acceptance is separately unit
+tested. A physical destination alias is not deletion authority.
+This capability does not create missing target parents or mutate namespaces.
+Future effects require checkpointed parent creation/physical origin evidence and
+native-tested non-replacing operations under suitable held capabilities, without
+reopening mutation paths through absolute strings. Readers can still hydrate the
+source, so acquisition counters do not drain or freeze FETCH_DATA. Target-revision
+rebinding must coordinate active transfers and prevent new incompatible reads;
+the read-only guard alone is not content or mutation authorization.
+
 The staged namespace planner is pure: it accepts a complete inventory, explicit
 expected source revisions, resolved object facts and selected local-intent/causal
 protections. Missing snapshots and `NotFound` never become deletion authority;

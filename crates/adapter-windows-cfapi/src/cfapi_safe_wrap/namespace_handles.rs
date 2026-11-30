@@ -1,0 +1,337 @@
+//! Held, metadata-only path capabilities for the durable namespace executor.
+//! Acquisition performs no namespace mutation and is not content authorization.
+use super::{file_attribute_tag_info, local_file_identity};
+use crate::placeholder_metadata::source_proof::PhysicalSourceProof;
+use crate::placeholder_metadata::source_proof::checked_relative_path;
+use std::fs::File;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::{Component, Path, PathBuf, Prefix};
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT,
+    FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+};
+use windows_sys::Win32::Foundation::{
+    HANDLE, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
+};
+use windows_sys::Win32::Storage::FileSystem::*;
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_CLOUD;
+
+#[derive(Debug)]
+pub enum NamespacePathError {
+    Conflict(String),
+    Retry(anyhow::Error),
+}
+
+impl std::fmt::Display for NamespacePathError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict(reason) => write!(formatter, "namespace path conflict: {reason}"),
+            Self::Retry(error) => {
+                write!(formatter, "namespace path inspection deferred: {error:#}")
+            }
+        }
+    }
+}
+impl std::error::Error for NamespacePathError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Retry(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+type GuardResult<T> = Result<T, NamespacePathError>;
+
+#[derive(Debug)]
+/// Read-only acquisition capability. It keeps the opened physical ancestry and
+/// source stable against ordinary write/delete opens, but performs no effect.
+/// Target parents must already exist. All final effects still require durable
+/// intent/progress, fresh content policy and handle-based non-replacing APIs.
+pub struct NamespacePathGuard {
+    source: PhysicalSourceProof,
+    target_alias: bool,
+    // Close the source before releasing its containing directories.
+    _source_handle: File,
+    _held: Vec<File>,
+}
+
+impl NamespacePathGuard {
+    pub fn open(
+        root: &Path,
+        source: &PhysicalSourceProof,
+        target: Option<&str>,
+    ) -> GuardResult<Self> {
+        let source_path = checked_relative_path(&source.relative_path)
+            .map_err(|error| NamespacePathError::Conflict(error.to_string()))?;
+        let target_path = target
+            .map(checked_relative_path)
+            .transpose()
+            .map_err(|error| NamespacePathError::Conflict(error.to_string()))?;
+        let (mut held, root_index) = open_root(root)?;
+        let (parent, leaf) = open_parent(&mut held, root_index, &source_path)?;
+        let source_handle = open_relative(
+            &held[parent],
+            &leaf,
+            FILE_READ_ATTRIBUTES | DELETE,
+            FILE_SHARE_READ,
+            false,
+        )?;
+        check_reparse(&source_handle, false)?;
+        let fresh = PhysicalSourceProof::capture_from_handle(root, &source_path, &source_handle)
+            .map_err(NamespacePathError::Retry)?
+            .ok_or_else(|| {
+                NamespacePathError::Conflict("source is no longer a bound placeholder".into())
+            })?;
+        if !source.same_binding(&fresh) {
+            return Err(NamespacePathError::Conflict(
+                "source physical or namespace identity changed".into(),
+            ));
+        }
+        let mut target_alias = false;
+        if let Some(target) = target_path {
+            let (parent, leaf) = open_parent(&mut held, root_index, &target)?;
+            match open_relative(
+                &held[parent],
+                &leaf,
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                false,
+            ) {
+                Ok(target_handle) => {
+                    check_reparse(&target_handle, false)?;
+                    let target_id =
+                        local_file_identity(&target_handle).map_err(NamespacePathError::Retry)?;
+                    if target_id != fresh.physical_identity {
+                        return Err(NamespacePathError::Conflict(
+                            "target already belongs to another local object".into(),
+                        ));
+                    }
+                    target_alias = true;
+                }
+                Err(NamespacePathError::Retry(error))
+                    if error.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(Self {
+            source: fresh,
+            target_alias,
+            _source_handle: source_handle,
+            _held: held,
+        })
+    }
+
+    /// Metadata observed at acquisition, not a continuously quiesced cache:
+    /// readers/FETCH_DATA can still hydrate while this read-only guard is held.
+    pub fn source_proof(&self) -> &PhysicalSourceProof {
+        &self.source
+    }
+    /// Physical identity equality is never authority to remove the destination.
+    pub fn target_aliases_source(&self) -> bool {
+        self.target_alias
+    }
+
+    pub fn revalidate_ancestry(&self) -> GuardResult<()> {
+        for directory in &self._held {
+            check_reparse(directory, true)?;
+        }
+        Ok(())
+    }
+}
+
+fn open_root(root: &Path) -> GuardResult<(Vec<File>, usize)> {
+    let mut components = root.components();
+    let volume = match components.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                PathBuf::from(format!("{}:\\", char::from(drive)))
+            }
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                PathBuf::from(format!(
+                    "\\\\{}\\{}\\",
+                    server.to_string_lossy(),
+                    share.to_string_lossy()
+                ))
+            }
+            _ => {
+                return Err(NamespacePathError::Conflict(
+                    "unsupported root namespace".into(),
+                ));
+            }
+        },
+        _ => {
+            return Err(NamespacePathError::Conflict(
+                "namespace root must be absolute".into(),
+            ));
+        }
+    };
+    if components.next() != Some(Component::RootDir) {
+        return Err(NamespacePathError::Conflict(
+            "namespace root must be absolute".into(),
+        ));
+    }
+    let path = crate::helpers::utf16_verbatim_path(&volume);
+    let raw = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE,
+            FILE_SHARE_READ,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(NamespacePathError::Retry(
+            std::io::Error::last_os_error().into(),
+        ));
+    }
+    let mut held = vec![unsafe { File::from_raw_handle(raw.cast()) }];
+    check_reparse(&held[0], true)?;
+    for component in components {
+        let Component::Normal(component) = component else {
+            return Err(NamespacePathError::Conflict(
+                "invalid namespace root component".into(),
+            ));
+        };
+        let name = component
+            .to_str()
+            .ok_or_else(|| NamespacePathError::Conflict("non-Unicode root component".into()))?;
+        checked_relative_path(name)
+            .map_err(|error| NamespacePathError::Conflict(error.to_string()))?;
+        let file = open_relative(
+            held.last().expect("volume is held"),
+            name,
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ,
+            true,
+        )?;
+        check_reparse(&file, true)?;
+        held.push(file);
+    }
+    let root_index = held.len() - 1;
+    Ok((held, root_index))
+}
+
+fn open_parent(held: &mut Vec<File>, root: usize, path: &str) -> GuardResult<(usize, String)> {
+    let mut components = path.split('/').peekable();
+    let mut parent = root;
+    while let Some(component) = components.next() {
+        if components.peek().is_none() {
+            return Ok((parent, component.into()));
+        }
+        let file = open_relative(
+            &held[parent],
+            component,
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ,
+            true,
+        )?;
+        check_reparse(&file, true)?;
+        held.push(file);
+        parent = held.len() - 1;
+    }
+    Err(NamespacePathError::Conflict("empty namespace path".into()))
+}
+
+fn open_relative(
+    parent: &File,
+    component: &str,
+    access: u32,
+    sharing: u32,
+    directory: bool,
+) -> GuardResult<File> {
+    // A single component plus OPEN_REPARSE_POINT prevents unchecked intermediate resolution.
+    if component.contains(['/', '\\', ':', '\0']) {
+        return Err(NamespacePathError::Conflict(
+            "invalid relative component".into(),
+        ));
+    }
+    let mut name_units: Vec<u16> = std::ffi::OsStr::new(component).encode_wide().collect();
+    let bytes = name_units
+        .len()
+        .checked_mul(2)
+        .and_then(|bytes| u16::try_from(bytes).ok())
+        .ok_or_else(|| NamespacePathError::Conflict("namespace component too long".into()))?;
+    let name = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: name_units.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle().cast(),
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        ..Default::default()
+    };
+    let mut status = IO_STATUS_BLOCK::default();
+    let mut raw: HANDLE = std::ptr::null_mut();
+    // Attributes-only handles do not enforce directory sharing exclusions.
+    // TRAVERSE activates that accounting without FILE_READ_DATA/listing rights.
+    // This read-only capability excludes ancestor WRITE as well as DELETE;
+    // a later mutation capability must prove its own compatible native semantics.
+    let result = unsafe {
+        NtCreateFile(
+            &mut raw,
+            access | SYNCHRONIZE | if directory { FILE_TRAVERSE } else { 0 },
+            &attributes,
+            &mut status,
+            std::ptr::null(),
+            0,
+            sharing,
+            FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT
+                | FILE_OPEN_FOR_BACKUP_INTENT
+                | FILE_SYNCHRONOUS_IO_NONALERT
+                | if directory { FILE_DIRECTORY_FILE } else { 0 },
+            std::ptr::null(),
+            0,
+        )
+    };
+    if result < 0 {
+        let error =
+            std::io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(result) } as i32);
+        if directory
+            && error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_DIRECTORY as i32)
+        {
+            return Err(NamespacePathError::Conflict(
+                "required ancestor was replaced by an ordinary file".into(),
+            ));
+        }
+        return Err(NamespacePathError::Retry(error.into()));
+    }
+    Ok(unsafe { File::from_raw_handle(raw.cast()) })
+}
+
+fn check_reparse(file: &File, directory: bool) -> GuardResult<()> {
+    let info = file_attribute_tag_info(file).map_err(NamespacePathError::Retry)?;
+    if directory && info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(NamespacePathError::Conflict(
+            "ancestor is no longer a directory".into(),
+        ));
+    }
+    if info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && !cloud_tag(info.ReparseTag) {
+        return Err(NamespacePathError::Conflict(format!(
+            "redirecting or unknown reparse tag 0x{:08x}",
+            info.ReparseTag
+        )));
+    }
+    Ok(())
+}
+
+fn cloud_tag(tag: u32) -> bool {
+    tag & !0x0000_f000 == IO_REPARSE_TAG_CLOUD
+}
+
+#[cfg(test)]
+mod tests;

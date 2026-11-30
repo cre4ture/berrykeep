@@ -30,12 +30,17 @@ windows = { version = "0.61.3", features = [
 	"Win32_Foundation",
 ] }
 windows-sys = { version = "0.61", features = [
+	"Wdk_Foundation",
+	"Wdk_Storage_FileSystem",
 	"Win32_Foundation",
 	"Win32_Graphics_Gdi",
 	"Win32_Storage_CloudFilters",
 	"Win32_Storage_FileSystem",
 	"Win32_System_CorrelationVector",
 	"Win32_System_IO",
+	"Win32_System_Ioctl",
+	"Win32_System_SystemServices",
+	"Win32_Security",
 	"Win32_System_LibraryLoader",
 	"Win32_UI_Shell",
 	"Win32_UI_WindowsAndMessaging",
