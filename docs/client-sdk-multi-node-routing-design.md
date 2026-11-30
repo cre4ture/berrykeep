@@ -113,6 +113,7 @@ For each request:
 The first attempt preserves explicit route preferences. Retries retain the request's original
 eligible route set, including snapshot-owner and upload-session affinity, and attempt each route at
 most once. An attempt already performing I/O completes before a retry selects its next route.
+
 The router must not hold a global mutex while performing network I/O.
 
 ## Background quality refresh

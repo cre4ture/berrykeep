@@ -1,9 +1,9 @@
 //! Stable route planning and the orthogonal state used by the client route supervisor.
 //!
 //! This module intentionally contains no transport I/O. The router owns route membership and
-//! measurements, while [`RequestExecutor`] owns only a stable-ID request plan. Keeping those two
-//! concerns separate lets Rendezvous reconciliation replace/reorder the registry without changing
-//! the route represented by an in-flight plan.
+//! measurements, while [`RequestExecutor`] retains the eligible route IDs and follows current
+//! rankings between attempts. Stable IDs let Rendezvous reconciliation replace/reorder the registry
+//! without retargeting an already-running attempt to a different endpoint.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -262,10 +262,11 @@ impl RequestExecutor {
 
     pub(crate) fn next_route(
         &mut self,
-        ranked_routes: &[RouteId],
+        ranked_routes: impl FnOnce() -> Vec<RouteId>,
         mut admission: impl FnMut(&RouteId) -> RouteAdmission,
     ) -> Option<RouteId> {
-        if self.has_selected_route {
+        if self.has_selected_route && self.pending.len() > 1 {
+            let ranked_routes = ranked_routes();
             let ranks = ranked_routes
                 .iter()
                 .enumerate()
@@ -313,6 +314,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn executor_only_refreshes_ranking_when_a_retry_has_multiple_candidates() {
+        let primary = RouteId::new("primary");
+        let stale = RouteId::new("stale");
+        let recovered = RouteId::new("recovered");
+        let mut executor =
+            RequestExecutor::new(vec![primary.clone(), stale.clone(), recovered.clone()]);
+        let ranking_calls = std::cell::Cell::new(0);
+        let ranking = || {
+            ranking_calls.set(ranking_calls.get() + 1);
+            vec![recovered.clone(), stale.clone(), primary.clone()]
+        };
+        let admission = |_: &RouteId| RouteAdmission::Available;
+
+        assert_eq!(
+            executor.next_route(ranking, admission),
+            Some(primary.clone())
+        );
+        assert_eq!(
+            ranking_calls.get(),
+            0,
+            "the initial preference needs no fresh ranking"
+        );
+        assert_eq!(
+            executor.next_route(ranking, admission),
+            Some(recovered.clone())
+        );
+        assert_eq!(
+            ranking_calls.get(),
+            1,
+            "retry choices must use current ranking"
+        );
+        assert_eq!(executor.next_route(ranking, admission), Some(stale.clone()));
+        assert!(executor.next_route(ranking, admission).is_none());
+        assert_eq!(
+            ranking_calls.get(),
+            1,
+            "a single remaining route or exhausted plan needs no ranking"
+        );
+    }
+
+    #[test]
     fn executor_rechecks_rank_and_admission_on_every_retry() {
         let primary = RouteId::new("primary");
         let stale = RouteId::new("stale");
@@ -345,11 +387,11 @@ mod tests {
             primary.clone(),
         ];
         assert_eq!(
-            executor.next_route(&ranking, admission),
+            executor.next_route(|| ranking.to_vec(), admission),
             Some(primary.clone())
         );
         assert_eq!(
-            executor.next_route(&ranking, admission),
+            executor.next_route(|| ranking.to_vec(), admission),
             Some(recovered_a.clone())
         );
 
@@ -361,13 +403,23 @@ mod tests {
             recovered_a,
             primary,
         ];
-        assert_eq!(executor.next_route(&ranking, admission), Some(recovered_b));
-        assert_eq!(executor.next_route(&ranking, admission), Some(stale));
         assert_eq!(
-            executor.next_route(&ranking, admission),
+            executor.next_route(|| ranking.to_vec(), admission),
+            Some(recovered_b)
+        );
+        assert_eq!(
+            executor.next_route(|| ranking.to_vec(), admission),
+            Some(stale)
+        );
+        assert_eq!(
+            executor.next_route(|| ranking.to_vec(), admission),
             Some(cooling.clone())
         );
-        assert!(executor.next_route(&ranking, admission).is_none());
+        assert!(
+            executor
+                .next_route(|| ranking.to_vec(), admission)
+                .is_none()
+        );
     }
 
     #[test]
@@ -381,11 +433,11 @@ mod tests {
         ]);
 
         assert_eq!(
-            executor.next_route(&[], |route_id| admission[route_id]),
+            executor.next_route(Vec::new, |route_id| admission[route_id]),
             Some(backup)
         );
         assert_eq!(
-            executor.next_route(&[], |route_id| admission[route_id]),
+            executor.next_route(Vec::new, |route_id| admission[route_id]),
             Some(primary)
         );
     }
@@ -397,7 +449,7 @@ mod tests {
         let mut executor = RequestExecutor::new(vec![removed, retained.clone()]);
 
         assert_eq!(
-            executor.next_route(&[], |route_id| {
+            executor.next_route(Vec::new, |route_id| {
                 if route_id == &retained {
                     RouteAdmission::Available
                 } else {
@@ -416,7 +468,7 @@ mod tests {
         let mut calls = HashMap::<RouteId, usize>::new();
 
         assert_eq!(
-            executor.next_route(&[], |route_id| {
+            executor.next_route(Vec::new, |route_id| {
                 *calls.entry(route_id.clone()).or_default() += 1;
                 if route_id == &primary {
                     RouteAdmission::CoolingUntil(42)

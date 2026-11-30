@@ -1046,7 +1046,7 @@ fn route_state_transitions_keep_validation_circuit_and_probe_orthogonal() {
 }
 
 #[test]
-fn stable_route_plan_survives_registry_reordering() {
+fn initial_route_preference_survives_registry_reordering() {
     let route_a = || BerryKeepClient::from_direct_base_url("http://127.0.0.1:18100/");
     let route_b = || BerryKeepClient::from_direct_base_url("http://127.0.0.1:18101/");
     let client =
@@ -1061,7 +1061,7 @@ fn stable_route_plan_survives_registry_reordering() {
     let mut executor = RequestExecutor::new(planned);
     let selected = executor
         .next_route(
-            &client.transport_router.foreground_route_ids(),
+            || client.transport_router.foreground_route_ids(),
             |route_id| client.transport_router.route_admission(route_id),
         )
         .expect("the stable primary should remain selectable");
@@ -1308,7 +1308,7 @@ fn concurrent_plan_avoids_route_after_another_request_reports_failure() {
 
     assert_eq!(
         first_request.next_route(
-            &client.transport_router.foreground_route_ids(),
+            || client.transport_router.foreground_route_ids(),
             |route_id| { client.transport_router.route_admission(route_id) }
         ),
         Some(primary.clone())
@@ -1323,7 +1323,7 @@ fn concurrent_plan_avoids_route_after_another_request_reports_failure() {
 
     assert_eq!(
         concurrent_request.next_route(
-            &client.transport_router.foreground_route_ids(),
+            || client.transport_router.foreground_route_ids(),
             |route_id| { client.transport_router.route_admission(route_id) }
         ),
         Some(backup),
