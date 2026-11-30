@@ -1,5 +1,376 @@
 use super::*;
 
+struct ResolutionUploader {
+    revision: Mutex<String>,
+    resolves: std::sync::atomic::AtomicUsize,
+    uploads: Mutex<Vec<String>>,
+}
+impl Uploader for ResolutionUploader {
+    fn upload_reader(
+        &self,
+        _: &str,
+        _: &mut dyn std::io::Read,
+        _: u64,
+    ) -> Result<crate::runtime::UploadReceipt> {
+        anyhow::bail!("unexpected unguarded upload")
+    }
+    fn resolve_remote_object(
+        &self,
+        id: &str,
+    ) -> Result<crate::placeholder_metadata::RemoteObjectResolution> {
+        self.resolves
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(
+            crate::placeholder_metadata::RemoteObjectResolution::Present(
+                crate::placeholder_metadata::ResolvedRemoteObject {
+                    object_id: id.into(),
+                    path: "a.txt".into(),
+                    revision: Some(self.revision.lock().unwrap().clone()),
+                },
+            ),
+        )
+    }
+    fn upload_reader_for_object(
+        &self,
+        _: &str,
+        id: Option<&str>,
+        expected: Option<&str>,
+        reader: &mut dyn std::io::Read,
+        _: u64,
+    ) -> Result<crate::runtime::UploadReceipt> {
+        assert_eq!(id, Some("object-a.txt"));
+        let mut revision = self.revision.lock().unwrap();
+        self.uploads
+            .lock()
+            .unwrap()
+            .push(expected.unwrap().to_owned());
+        if expected != Some(revision.as_str()) {
+            return Err(client_sdk::ObjectMutationConflict::new(
+                "upload",
+                format!("remote {revision}"),
+            )
+            .into());
+        }
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        *revision = "r3".into();
+        Ok(crate::runtime::UploadReceipt {
+            object_id: id.map(ToOwned::to_owned),
+            remote_version: Some("r3".into()),
+            in_sync_content_fingerprint: None,
+        })
+    }
+}
+
+fn seed_upload_conflict(work: &CfapiWork) {
+    work.store.enqueue(UPLOAD_SCOPE, &[PlannedWork::new("a.txt", "upload:object-a.txt", serde_json::json!({"path":"a.txt","object_id":"object-a.txt","revision":"r1","length":5}))]).unwrap();
+    let lease = work
+        .store
+        .claim_key(UPLOAD_SCOPE, "a.txt", now_ms(), 120_000)
+        .unwrap()
+        .unwrap();
+    work.store
+        .finish(
+            &lease,
+            WorkResult::Conflict("remote advanced to r2".into()),
+            now_ms(),
+        )
+        .unwrap();
+    work.persist_prior(
+        &HashMap::new(),
+        &HashMap::from([(
+            "a.txt".into(),
+            PriorPath {
+                is_dir: false,
+                object_id: Some("object-a.txt".into()),
+                revision: Some("r1".into()),
+            },
+        )]),
+    )
+    .unwrap();
+}
+
+#[test]
+fn explicit_upload_resolution_rejects_a_superseded_review() {
+    let work = CfapiWork::new(
+        root(),
+        uuid::Uuid::new_v4(),
+        WorkStore::open(":memory:").unwrap(),
+        RemoteAppliedTracker::default(),
+    )
+    .unwrap();
+    seed_upload_conflict(&work);
+    let reviewed = work
+        .store
+        .conflict_detail(UPLOAD_SCOPE, "a.txt")
+        .unwrap()
+        .unwrap()
+        .work;
+    let token = CfapiWork::conflicts_in(&work.store)
+        .unwrap()
+        .remove(0)
+        .review_token
+        .unwrap();
+    let mut newer = reviewed.clone();
+    newer.payload["revision"] = "r2".into();
+    work.store.enqueue(UPLOAD_SCOPE, &[newer]).unwrap();
+    let lease = work
+        .store
+        .claim_key(UPLOAD_SCOPE, "a.txt", now_ms(), 120_000)
+        .unwrap()
+        .unwrap();
+    work.store
+        .finish(
+            &lease,
+            WorkResult::Conflict("different reviewed state".into()),
+            now_ms(),
+        )
+        .unwrap();
+    assert!(
+        CfapiWork::request_resolution(
+            &work.store,
+            "a.txt",
+            ResolutionStrategy::KeepLocal,
+            &reviewed
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("changed since review")
+    );
+    assert!(
+        CfapiWork::request_reviewed_upload_resolution(
+            &work.store,
+            "a.txt",
+            ResolutionStrategy::KeepLocal,
+            &token
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("changed since review")
+    );
+    assert_eq!(work.store.status(RESOLUTION_SCOPE).unwrap().pending, 0);
+    assert_eq!(work.store.status(UPLOAD_SCOPE).unwrap().conflicts, 1);
+}
+
+#[test]
+fn explicit_bound_upload_keep_local_preserves_bytes_and_all_causal_fences() {
+    for partial in [false, true] {
+        let (sync_root, provider) =
+            super::super::tests::registered_monitor_test_sync_root("explicit-upload-resolution");
+        let full = sync_root.root_path.join("a.txt");
+        if partial {
+            crate::runtime::apply_action_plan(
+                &sync_root.root_path,
+                &CfapiActionPlan {
+                    actions: vec![file("a.txt")],
+                },
+                provider,
+                true,
+            )
+            .unwrap();
+        } else {
+            std::fs::write(&full, b"original").unwrap();
+            try_convert_materialized_file(&full, "a.txt", &std::fs::metadata(&full).unwrap());
+            record_uploaded_object_state(
+                &sync_root.root_path,
+                "a.txt",
+                provider,
+                "object-a.txt",
+                "r1",
+                None,
+            )
+            .unwrap();
+            std::fs::write(&full, b"local replacement").unwrap();
+        }
+        let work = CfapiWork::new(
+            sync_root.root_path.clone(),
+            provider,
+            WorkStore::open(root().join("work.sqlite")).unwrap(),
+            RemoteAppliedTracker::default(),
+        )
+        .unwrap();
+        seed_upload_conflict(&work);
+        let inner = Arc::new(ResolutionUploader {
+            revision: Mutex::new("r2".into()),
+            resolves: std::sync::atomic::AtomicUsize::new(0),
+            uploads: Mutex::default(),
+        });
+        let reviewed = work
+            .store
+            .conflict_detail(UPLOAD_SCOPE, "a.txt")
+            .unwrap()
+            .unwrap()
+            .work;
+        assert!(
+            CfapiWork::request_resolution(
+                &work.store,
+                "a.txt",
+                controls::ResolutionStrategy::KeepRemote,
+                &reviewed
+            )
+            .is_err(),
+            "unsupported strategies cannot silently clear a conflict"
+        );
+        CfapiWork::request_resolution(
+            &work.store,
+            "a.txt",
+            controls::ResolutionStrategy::KeepLocal,
+            &reviewed,
+        )
+        .unwrap();
+        work.drain_resolutions(inner.as_ref()).unwrap();
+        if partial {
+            assert_eq!(work.store.status(RESOLUTION_SCOPE).unwrap().conflicts, 1);
+            assert!(
+                work.store
+                    .conflict_detail(UPLOAD_SCOPE, "a.txt")
+                    .unwrap()
+                    .is_some()
+            );
+            let current = snapshot_entry(&sync_root.root_path, "a.txt", &full, false);
+            assert_eq!(current.placeholder_revision.as_deref(), Some("r1"));
+            assert_eq!(current.placeholder_state.unwrap().on_disk_data_size, 0);
+        } else {
+            assert!(
+                work.store
+                    .conflict_detail(UPLOAD_SCOPE, "a.txt")
+                    .unwrap()
+                    .is_none()
+            );
+            let current = snapshot_entry(&sync_root.root_path, "a.txt", &full, false);
+            assert_eq!(current.placeholder_revision.as_deref(), Some("r2"));
+            assert_eq!(std::fs::read(&full).unwrap(), b"local replacement");
+            let uploader = JournaledUploader {
+                inner: inner.clone(),
+                work: work.clone(),
+            };
+            uploader
+                .upload_reader_for_object(
+                    "a.txt",
+                    Some("object-a.txt"),
+                    Some("r2"),
+                    &mut std::io::Cursor::new(b"local replacement"),
+                    17,
+                )
+                .unwrap();
+            for revision in ["r1", "r2"] {
+                let mut old = file("a.txt");
+                if let CfapiAction::EnsurePlaceholder { remote_version, .. } = &mut old {
+                    *remote_version = revision.into();
+                }
+                work.schedule(&CfapiActionPlan { actions: vec![old] }, &BTreeMap::new())
+                    .unwrap();
+                assert_eq!(
+                    work.store.status(MATERIALIZATION_SCOPE).unwrap().pending,
+                    0,
+                    "frozen/reviewed revision {revision} must never revert accepted r3"
+                );
+            }
+            assert_eq!(*inner.uploads.lock().unwrap(), vec!["r2"]);
+        }
+    }
+}
+
+#[test]
+fn explicit_upload_resolution_replay_never_rebases_its_frozen_head() {
+    for metadata_already_repaired in [false, true] {
+        let (sync_root, provider) =
+            super::super::tests::registered_monitor_test_sync_root("frozen-upload-resolution");
+        let full = sync_root.root_path.join("a.txt");
+        std::fs::write(&full, b"local").unwrap();
+        try_convert_materialized_file(&full, "a.txt", &std::fs::metadata(&full).unwrap());
+        record_uploaded_object_state(
+            &sync_root.root_path,
+            "a.txt",
+            provider,
+            "object-a.txt",
+            "r1",
+            None,
+        )
+        .unwrap();
+        let journal = root().join("work.sqlite");
+        let work = CfapiWork::new(
+            sync_root.root_path.clone(),
+            provider,
+            WorkStore::open(&journal).unwrap(),
+            RemoteAppliedTracker::default(),
+        )
+        .unwrap();
+        seed_upload_conflict(&work);
+        let reviewed = work
+            .store
+            .conflict_detail(UPLOAD_SCOPE, "a.txt")
+            .unwrap()
+            .unwrap()
+            .work;
+        CfapiWork::request_resolution(
+            &work.store,
+            "a.txt",
+            controls::ResolutionStrategy::KeepLocal,
+            &reviewed,
+        )
+        .unwrap();
+        let lease = work
+            .store
+            .claim_key(RESOLUTION_SCOPE, "a.txt", now_ms(), 120_000)
+            .unwrap()
+            .unwrap();
+        work.store
+            .checkpoint(
+                &lease,
+                &serde_json::json!({"object_id":"object-a.txt","path":"a.txt","revision":"r2"}),
+            )
+            .unwrap();
+        // Restart on either side of metadata repair, before authorization. Neither
+        // boundary permits rebasing the same explicit decision to a newer head.
+        if metadata_already_repaired {
+            record_uploaded_object_state(
+                &sync_root.root_path,
+                "a.txt",
+                provider,
+                "object-a.txt",
+                "r2",
+                None,
+            )
+            .unwrap();
+        }
+        work.store
+            .finish(&lease, WorkResult::Retry("restart".into()), 0)
+            .unwrap();
+        drop(work);
+        let reopened = CfapiWork::new(
+            sync_root.root_path.clone(),
+            provider,
+            WorkStore::open(journal).unwrap(),
+            RemoteAppliedTracker::default(),
+        )
+        .unwrap();
+        let inner = Arc::new(ResolutionUploader {
+            revision: Mutex::new("r3".into()),
+            resolves: std::sync::atomic::AtomicUsize::new(0),
+            uploads: Mutex::default(),
+        });
+        reopened.drain_resolutions(inner.as_ref()).unwrap();
+        assert_eq!(inner.resolves.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let uploader = JournaledUploader {
+            inner: inner.clone(),
+            work: reopened.clone(),
+        };
+        let error = uploader
+            .upload_reader_for_object(
+                "a.txt",
+                Some("object-a.txt"),
+                Some("r2"),
+                &mut std::io::Cursor::new(b"local"),
+                5,
+            )
+            .unwrap_err();
+        assert!(is_remote_mutation_conflict(&error));
+        assert_eq!(*inner.uploads.lock().unwrap(), vec!["r2"]);
+        assert_eq!(std::fs::read(full).unwrap(), b"local");
+    }
+}
+
 #[test]
 fn queued_materialization_waits_for_later_local_intent_then_resumes_without_snapshot() {
     for changed_local_path in [false, true] {

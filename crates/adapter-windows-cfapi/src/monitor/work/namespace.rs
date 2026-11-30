@@ -464,6 +464,7 @@ impl CfapiWork {
                 }
                 baseline.remove(from);
                 baseline.insert(to.clone(), entry);
+                drop(baseline);
                 self.completed_mutation(intent)
             }
         }

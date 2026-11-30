@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod work;
-pub(crate) use work::CfapiWork;
+pub(crate) use work::{CfapiWork, ResolutionStrategy};
 
 use crate::adapter::{CfapiAction, CfapiActionPlan};
 use crate::auth::is_internal_client_identity_relative_path;
@@ -546,6 +546,7 @@ impl SyncRootMonitor {
     pub(crate) fn prepare_startup(&mut self) -> anyhow::Result<()> {
         self.work.recover_upload_observations()?;
         self.work.drain_upload_receipts()?;
+        self.work.drain_resolutions(self.uploader.as_ref())?;
         self.prior_paths.extend(self.work.prior());
         let snapshot = self.snapshot_entries();
         let mut current = snapshot.entries;
@@ -723,6 +724,7 @@ impl SyncRootMonitor {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.work.recover_upload_observations()?;
         self.work.drain_upload_receipts()?;
+        self.work.drain_resolutions(self.uploader.as_ref())?;
         self.prior_paths.extend(self.work.prior());
         let previous = self.prior_paths.clone();
         let SnapshotEntries {

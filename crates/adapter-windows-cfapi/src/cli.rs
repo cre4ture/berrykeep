@@ -289,6 +289,17 @@ enum ConflictCommands {
         #[arg(long)]
         root_path: PathBuf,
     },
+    /// Authorize a reviewed upload conflict using the token from `conflicts list`.
+    Resolve {
+        #[arg(long)]
+        root_path: PathBuf,
+        #[arg(long)]
+        path: String,
+        #[arg(long, value_enum)]
+        strategy: crate::monitor::ResolutionStrategy,
+        #[arg(long)]
+        review_token: String,
+    },
 }
 
 fn conflicts_command(args: ConflictsArgs) -> anyhow::Result<()> {
@@ -306,6 +317,33 @@ fn conflicts_command(args: ConflictsArgs) -> anyhow::Result<()> {
             let store = sync_agent_core::sync_work::WorkStore::open(path)?;
             let conflicts = crate::monitor::CfapiWork::conflicts_in(&store)?;
             println!("{}", serde_json::to_string_pretty(&conflicts)?);
+            Ok(())
+        }
+        ConflictCommands::Resolve {
+            root_path,
+            path,
+            strategy,
+            review_token,
+        } => {
+            let context = crate::sync_root_identity::load_registered_sync_root_context(&root_path)?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("the supplied root is not a registered BerryKeep sync root")
+                })?;
+            let journal = crate::monitor::journal_path(&root_path, &context.identity);
+            anyhow::ensure!(
+                journal.exists(),
+                "no persisted sync conflicts for this root"
+            );
+            let store = sync_agent_core::sync_work::WorkStore::open(journal)?;
+            crate::monitor::CfapiWork::request_reviewed_upload_resolution(
+                &store,
+                &path,
+                strategy,
+                &review_token,
+            )?;
+            println!(
+                "Queued explicit resolution for {path}; the provider will verify local availability before applying it."
+            );
             Ok(())
         }
     }
@@ -670,6 +708,7 @@ fn serve_sync_root(args: ServeArgs) -> anyhow::Result<()> {
         let monitor_gate = refresh_gate.clone();
         let monitor_work = work.clone();
         let worker_status = status_publisher.clone();
+        let resolution_uploader = uploader.clone();
         let work_thread = std::thread::spawn(move || {
             let mut previous_status = None;
             let mut next_scan = std::time::Instant::now();
@@ -686,6 +725,10 @@ fn serve_sync_root(args: ServeArgs) -> anyhow::Result<()> {
                     let _gate = monitor_gate.lock().unwrap_or_else(|err| err.into_inner());
                     if let Err(error) = monitor_work.drain_upload_receipts() {
                         tracing::error!("CFAPI accepted upload receipt worker: {error:#}");
+                    }
+                    if let Err(error) = monitor_work.drain_resolutions(resolution_uploader.as_ref())
+                    {
+                        tracing::error!("CFAPI explicit conflict resolution worker: {error:#}");
                     }
                     if let Err(error) = monitor_work.drain_materialization() {
                         tracing::error!("CFAPI materialization worker: {error:#}");
@@ -1076,6 +1119,30 @@ mod tests {
             .is_ok()
         );
         assert!(Cli::try_parse_from(["berrykeep-os-integration", "conflicts", "list"]).is_err());
+    }
+
+    #[test]
+    fn conflict_resolution_requires_the_review_token() {
+        let arguments = [
+            "berrykeep-os-integration",
+            "conflicts",
+            "resolve",
+            "--root-path",
+            "C:/sync",
+            "--path",
+            "a.txt",
+            "--strategy",
+            "keep-local",
+        ];
+        assert!(Cli::try_parse_from(arguments).is_err());
+        assert!(
+            Cli::try_parse_from(
+                arguments
+                    .into_iter()
+                    .chain(["--review-token", "reviewed-conflict"])
+            )
+            .is_ok()
+        );
     }
 
     #[test]

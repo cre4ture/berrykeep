@@ -149,6 +149,18 @@ It does not acquire executor ownership or execute sync effects. Materialization
 batches identify the actual conflicting paths; healthy siblings stay out of the
 list. Terminal upload conflicts retain their typed reason and require explicit
 resolution; changing the local file's length does not authorize a stale CAS retry.
+For a bound file upload, the list includes a review token. The initial explicit
+control is `berrykeep-os-integration conflicts resolve --root-path C:/path/to/root
+--path relative/file.txt --strategy keep-local --review-token TOKEN`. It queues a
+decision for the provider executor; the control connection never runs effects.
+A changed reviewed payload requires a fresh token. The executor requires the
+same object and fully available local bytes, freezes the current remote head in
+the durable job, then repairs only identity metadata before authorizing upload.
+Replay retains that frozen head, so a later remote edit still causes a CAS
+conflict. Both the reviewed revision and the accepted upload's source revision
+remain fenced against stale snapshots. Cold, missing, replaced, or moved targets
+remain explicit conflicts without hydration. Other operation kinds and
+`keep-remote` are rejected by this initial control rather than clearing work.
 This adds a metadata probe per visited entry intentionally: file size, timestamps
 and previous classification cannot prove that a zero-length file has not become
 a placeholder. Probe failures defer that entry with an observable diagnostic;

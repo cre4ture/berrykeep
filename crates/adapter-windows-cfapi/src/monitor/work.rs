@@ -6,6 +6,7 @@ mod namespace;
 mod tests;
 mod uploads;
 use anyhow::Result;
+pub(crate) use controls::ResolutionStrategy;
 #[cfg(test)]
 use materialization::materialization_plan;
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,7 @@ const BASELINE_SCOPE: &str = "cfapi-namespace";
 const FENCE_SCOPE: &str = "cfapi-completed-mutations";
 const UPLOAD_SCOPE: &str = "cfapi-upload";
 const RECEIPT_SCOPE: &str = "cfapi-upload-receipt";
+const RESOLUTION_SCOPE: &str = "cfapi-conflict-resolution";
 const LOCAL_NAMESPACE_WAIT_PREFIX: &str = "awaiting local namespace operation";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -111,7 +113,7 @@ impl CfapiWork {
     }
 
     pub(crate) fn next_execution_at(&self) -> Result<Option<i64>> {
-        Ok([RECEIPT_SCOPE, MATERIALIZATION_SCOPE]
+        Ok([RECEIPT_SCOPE, RESOLUTION_SCOPE, MATERIALIZATION_SCOPE]
             .into_iter()
             .map(|scope| self.store.next_ready_at(scope))
             .collect::<Result<Vec<_>>>()?
@@ -127,6 +129,7 @@ impl CfapiWork {
             LOCAL_SCOPE,
             UPLOAD_SCOPE,
             RECEIPT_SCOPE,
+            RESOLUTION_SCOPE,
         ] {
             let status = self.store.status(scope)?;
             result.pending += status.pending;
