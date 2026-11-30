@@ -437,6 +437,10 @@ The OS integration binary artifact is built only on Linux and Windows, matching
 its platform-specific tests. Portable tests can therefore be reproduced on macOS
 without building the Linux FUSE adapter.
 
+Server-child shutdown failures include bounded stdout/stderr log tails. Use the
+last shutdown phase marker to distinguish listener or network cleanup from the
+server binary's final runtime drain.
+
 For a single test:
 
 ```bash
