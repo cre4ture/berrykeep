@@ -1125,7 +1125,15 @@ impl ReplicationPlanSnapshot {
 
     pub fn into_plan_and_nodes(self) -> (ReplicationPlan, Vec<NodeDescriptor>) {
         let plan = self.plan();
-        let mut nodes: Vec<_> = self.nodes.into_values().collect();
+        let retired = self
+            .retired_nodes
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        let mut nodes: Vec<_> = self
+            .nodes
+            .into_values()
+            .filter(|node| !retired.contains(&node.node_id))
+            .collect();
         nodes.sort_by_key(|node| node.node_id);
         (plan, nodes)
     }
@@ -2308,6 +2316,13 @@ mod tests {
             !old_plan.plan().items.iter().any(
                 |item| item.current_nodes.contains(&dead) || item.desired_nodes.contains(&dead)
             )
+        );
+        assert!(
+            old_plan
+                .into_plan_and_nodes()
+                .1
+                .iter()
+                .all(|node| node.node_id != dead)
         );
     }
 
