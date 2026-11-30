@@ -5,6 +5,7 @@
 //! concerns separate lets Rendezvous reconciliation replace/reorder the registry without changing
 //! the route represented by an in-flight plan.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -222,18 +223,22 @@ impl RouteSupervisor {
 
 /// Per-request failover cursor over stable route identities.
 ///
-/// The ordering is captured at planning time, but admission is evaluated each time a candidate is
-/// taken. A failure reported by another concurrent request therefore prevents a newly selected
-/// attempt from entering the route's fresh circuit-breaker window. Already-running attempts are
-/// deliberately unaffected.
+/// The first selection preserves the caller's order, including explicit route preferences.
+/// Retries re-rank only the remaining planned routes using current shared measurements. Admission
+/// is evaluated on every selection, so concurrent successes and circuit changes affect the next
+/// attempt without widening node affinity, repeating routes, or changing an attempt already running.
 #[derive(Clone, Debug)]
 pub(crate) struct RequestExecutor {
     pending: Vec<RouteId>,
+    has_selected_route: bool,
 }
 
 impl RequestExecutor {
     pub(crate) fn new(pending: Vec<RouteId>) -> Self {
-        Self { pending }
+        Self {
+            pending,
+            has_selected_route: false,
+        }
     }
 
     pub(crate) fn classify_http_status(retryable_transport_status: bool) -> AttemptDisposition {
@@ -257,8 +262,18 @@ impl RequestExecutor {
 
     pub(crate) fn next_route(
         &mut self,
+        ranked_routes: &[RouteId],
         mut admission: impl FnMut(&RouteId) -> RouteAdmission,
     ) -> Option<RouteId> {
+        if self.has_selected_route {
+            let ranks = ranked_routes
+                .iter()
+                .enumerate()
+                .map(|(index, route_id)| (route_id, index))
+                .collect::<HashMap<_, _>>();
+            self.pending
+                .sort_by_key(|route_id| ranks.get(route_id).copied().unwrap_or(usize::MAX));
+        }
         // Resolve admission exactly once per route. Apart from avoiding repeated registry
         // lookups, this prevents one selection pass from observing mutually inconsistent circuit
         // states while concurrent requests report outcomes.
@@ -284,6 +299,7 @@ impl RequestExecutor {
                     .map(|(index, _)| index)
             });
         let selected = selected.map(|index| candidates.remove(index).0);
+        self.has_selected_route |= selected.is_some();
         self.pending = candidates
             .into_iter()
             .map(|(route_id, _)| route_id)
@@ -295,7 +311,64 @@ impl RequestExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+
+    #[test]
+    fn executor_rechecks_rank_and_admission_on_every_retry() {
+        let primary = RouteId::new("primary");
+        let stale = RouteId::new("stale");
+        let recovered_a = RouteId::new("recovered-a");
+        let recovered_b = RouteId::new("recovered-b");
+        let cooling = RouteId::new("cooling");
+        let outside_plan = RouteId::new("outside-plan");
+        let plan = vec![
+            primary.clone(),
+            stale.clone(),
+            recovered_a.clone(),
+            recovered_b.clone(),
+            cooling.clone(),
+        ];
+        let mut executor = RequestExecutor::new(plan);
+        let admission = |route_id: &RouteId| {
+            if route_id == &cooling {
+                RouteAdmission::CoolingUntil(42)
+            } else {
+                RouteAdmission::Available
+            }
+        };
+
+        let ranking = [
+            outside_plan.clone(),
+            cooling.clone(),
+            recovered_a.clone(),
+            recovered_b.clone(),
+            stale.clone(),
+            primary.clone(),
+        ];
+        assert_eq!(
+            executor.next_route(&ranking, admission),
+            Some(primary.clone())
+        );
+        assert_eq!(
+            executor.next_route(&ranking, admission),
+            Some(recovered_a.clone())
+        );
+
+        let ranking = [
+            outside_plan,
+            cooling.clone(),
+            recovered_b.clone(),
+            stale.clone(),
+            recovered_a,
+            primary,
+        ];
+        assert_eq!(executor.next_route(&ranking, admission), Some(recovered_b));
+        assert_eq!(executor.next_route(&ranking, admission), Some(stale));
+        assert_eq!(
+            executor.next_route(&ranking, admission),
+            Some(cooling.clone())
+        );
+        assert!(executor.next_route(&ranking, admission).is_none());
+    }
 
     #[test]
     fn executor_observes_admission_changes_after_plan_creation() {
@@ -308,11 +381,11 @@ mod tests {
         ]);
 
         assert_eq!(
-            executor.next_route(|route_id| admission[route_id]),
+            executor.next_route(&[], |route_id| admission[route_id]),
             Some(backup)
         );
         assert_eq!(
-            executor.next_route(|route_id| admission[route_id]),
+            executor.next_route(&[], |route_id| admission[route_id]),
             Some(primary)
         );
     }
@@ -324,7 +397,7 @@ mod tests {
         let mut executor = RequestExecutor::new(vec![removed, retained.clone()]);
 
         assert_eq!(
-            executor.next_route(|route_id| {
+            executor.next_route(&[], |route_id| {
                 if route_id == &retained {
                     RouteAdmission::Available
                 } else {
@@ -343,7 +416,7 @@ mod tests {
         let mut calls = HashMap::<RouteId, usize>::new();
 
         assert_eq!(
-            executor.next_route(|route_id| {
+            executor.next_route(&[], |route_id| {
                 *calls.entry(route_id.clone()).or_default() += 1;
                 if route_id == &primary {
                     RouteAdmission::CoolingUntil(42)

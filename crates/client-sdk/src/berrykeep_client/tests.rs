@@ -1060,7 +1060,10 @@ fn stable_route_plan_survives_registry_reordering() {
 
     let mut executor = RequestExecutor::new(planned);
     let selected = executor
-        .next_route(|route_id| client.transport_router.route_admission(route_id))
+        .next_route(
+            &client.transport_router.foreground_route_ids(),
+            |route_id| client.transport_router.route_admission(route_id),
+        )
         .expect("the stable primary should remain selectable");
     assert_eq!(selected, planned_primary);
     let (current_index, endpoint) = client
@@ -1117,6 +1120,117 @@ fn route_affinity_keeps_exact_route_ahead_of_ranked_same_node_fallbacks() {
 
     assert_eq!(with_affinity[0], preferred.descriptor.route_id);
     assert_eq!(with_affinity[1], fallback.descriptor.route_id);
+
+    let mut execution = ForegroundRequestExecutor::new(&client, with_affinity);
+    assert_eq!(
+        execution.next().expect("preferred route should resolve").0,
+        0,
+        "the first attempt must preserve the explicit route preference"
+    );
+}
+
+#[test]
+fn foreground_retry_uses_route_validated_while_another_attempt_is_running() {
+    for tracking in [
+        RouteDiagnosticsTracking::Enabled,
+        RouteDiagnosticsTracking::Disabled,
+    ] {
+        let client = BerryKeepClient::combine(vec![
+            BerryKeepClient::from_direct_base_url("http://127.0.0.1:18120/"),
+            BerryKeepClient::from_direct_base_url("http://127.0.0.1:18121/"),
+            BerryKeepClient::from_direct_base_url("http://127.0.0.1:18122/"),
+        ])
+        .expect("routes should combine");
+        let mut execution = ForegroundRequestExecutor::new_with_route_diagnostics_tracking(
+            &client,
+            client.transport_router.foreground_route_ids(),
+            tracking,
+        );
+        assert_eq!(execution.next().expect("first route should resolve").0, 0);
+
+        let recovered = client
+            .transport_router
+            .endpoint(2)
+            .expect("route should exist");
+        record_endpoint_success_sample(&mut lock_endpoint_state(&recovered.state), 1.0, 0, false);
+        assert_eq!(client.transport_router.foreground_route_indices()[0], 2);
+
+        assert_eq!(
+            execution.next().expect("retry route should resolve").0,
+            2,
+            "a concurrent success must move the recovered route ahead of stale fallbacks"
+        );
+        assert_eq!(execution.next().expect("last fallback should resolve").0, 1);
+        assert!(
+            execution.next().is_none(),
+            "each route is attempted at most once"
+        );
+    }
+}
+
+#[test]
+fn foreground_retry_preserves_snapshot_owner_scope_when_rankings_change() {
+    let owner = NodeId::new_v4();
+    let other = NodeId::new_v4();
+    let client = BerryKeepClient::combine(
+        [owner, owner, owner, other]
+            .into_iter()
+            .enumerate()
+            .map(|(index, node)| {
+                BerryKeepClient::from_direct_http_client_with_target_node_id_and_ca_pem(
+                    format!("http://127.0.0.1:{}/", 18130 + index),
+                    HttpClient::new(),
+                    Some(node),
+                    None,
+                    None,
+                )
+            })
+            .collect(),
+    )
+    .expect("routes should combine");
+    let mut execution = ForegroundRequestExecutor::new(
+        &client,
+        client
+            .route_ids_for_target_node(owner)
+            .expect("owner routes should exist"),
+    );
+    assert_eq!(
+        execution
+            .next()
+            .expect("first owner route should resolve")
+            .0,
+        0
+    );
+    for (index, latency) in [(2, 10.0), (3, 1.0)] {
+        let endpoint = client
+            .transport_router
+            .endpoint(index)
+            .expect("route should exist");
+        record_endpoint_success_sample(
+            &mut lock_endpoint_state(&endpoint.state),
+            latency,
+            0,
+            false,
+        );
+    }
+    assert_eq!(client.transport_router.foreground_route_indices()[0], 3);
+
+    assert_eq!(
+        execution
+            .next()
+            .expect("recovered owner route should resolve")
+            .0,
+        2,
+        "retry ranking must stay within the snapshot owner's eligible routes"
+    );
+    assert_eq!(
+        execution.next().expect("last owner route should resolve").0,
+        1
+    );
+    assert!(
+        execution.next().is_none(),
+        "another node must never enter the plan"
+    );
 }
 
 #[test]
@@ -1193,7 +1307,10 @@ fn concurrent_plan_avoids_route_after_another_request_reports_failure() {
     let mut concurrent_request = RequestExecutor::new(plan);
 
     assert_eq!(
-        first_request.next_route(|route_id| client.transport_router.route_admission(route_id)),
+        first_request.next_route(
+            &client.transport_router.foreground_route_ids(),
+            |route_id| { client.transport_router.route_admission(route_id) }
+        ),
         Some(primary.clone())
     );
     let (primary_index, _) = client
@@ -1205,7 +1322,10 @@ fn concurrent_plan_avoids_route_after_another_request_reports_failure() {
         .record_failure(primary_index, "concurrent timeout");
 
     assert_eq!(
-        concurrent_request.next_route(|route_id| client.transport_router.route_admission(route_id)),
+        concurrent_request.next_route(
+            &client.transport_router.foreground_route_ids(),
+            |route_id| { client.transport_router.route_admission(route_id) }
+        ),
         Some(backup),
         "admission is resolved lazily, so the fresh circuit state must win"
     );
@@ -7158,6 +7278,98 @@ async fn mutating_request_reuses_operation_id_across_direct_timeout_and_relay_fa
     let _ = relay_server.await;
 
     test_result.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn buffered_foreground_retry_uses_route_recovered_during_pending_request() {
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("primary listener should bind");
+    let primary_url = format!(
+        "http://{}",
+        listener.local_addr().expect("listener should have addr")
+    );
+    let primary_router = Router::new().route(
+        "/api/v1/cluster/status",
+        get({
+            let entered = entered.clone();
+            let release = release.clone();
+            move || {
+                let entered = entered.clone();
+                let release = release.clone();
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }
+        }),
+    );
+    let primary_server = tokio::spawn(async move {
+        axum::serve(listener, primary_router)
+            .await
+            .expect("primary server should run");
+    });
+    let (stale_url, stale_state, stale_server) = spawn_direct_http_route_server(0, "stale").await;
+    let (recovered_url, recovered_state, recovered_server) =
+        spawn_direct_http_route_server(0, "recovered").await;
+    let client = BerryKeepClient::combine(vec![
+        BerryKeepClient::from_direct_base_url(primary_url),
+        BerryKeepClient::from_direct_base_url(stale_url),
+        BerryKeepClient::from_direct_base_url(recovered_url),
+    ])
+    .expect("routes should combine")
+    .with_route_maintenance_policy(ClientRouteMaintenancePolicy {
+        max_background_probe_candidates: 0,
+        ..ClientRouteMaintenancePolicy::default()
+    });
+    let pending_request = tokio::spawn({
+        let client = client.clone();
+        async move { client.get_json_path("/cluster/status").await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("request should be waiting on the primary route");
+
+    let recovered = client
+        .transport_router
+        .endpoint(2)
+        .expect("recovered route should exist");
+    client
+        .execute_buffered_request_on_routes(
+            Method::GET,
+            Url::parse(&format!(
+                "{}/api/v1/cluster/status",
+                client.server_base_url().trim_end_matches('/')
+            ))
+            .expect("request URL should parse"),
+            Vec::new(),
+            None,
+            std::slice::from_ref(&recovered.descriptor.route_id),
+        )
+        .await
+        .expect("concurrent request should validate the recovered route");
+    assert_eq!(client.transport_router.foreground_route_indices()[0], 2);
+    release.notify_one();
+
+    let response = tokio::time::timeout(Duration::from_secs(5), pending_request)
+        .await
+        .expect("pending request should complete promptly")
+        .expect("pending task should complete")
+        .expect("pending request should succeed");
+    assert_eq!(response["route"], "recovered");
+    assert_eq!(stale_state.cluster_status_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        recovered_state.cluster_status_hits.load(Ordering::SeqCst),
+        2
+    );
+
+    for server in [primary_server, stale_server, recovered_server] {
+        server.abort();
+        let _ = server.await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
