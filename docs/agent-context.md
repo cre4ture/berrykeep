@@ -72,18 +72,22 @@ after updating this document.
 - `berrykeep-server-node-map-tools` carries the optional GDAL and unzip
   dependencies, keeping them out of the core Server Node package.
 
-### Proposed cluster host retirement
+### Cluster host retirement
 
-- `docs/cluster-host-retirement-proposal.md` proposes an admin action on any
-  surviving node that distributes permanent retirement records across peers.
-- Retirement would override discovery, heartbeats, replica claims, and startup
-  backfill, with durable retry and reconnect catch-up. This is a proposal only;
-  the current delete API still removes the host from local state only.
-- Source of truth: the proposal and Decision 8 in `docs/multi-node-strategy.md`;
-  current behavior lives in `server-node-sdk`'s `cluster.rs`, `lib.rs`, and
-  `storage/` modules. Documentation validation: `git diff --check` and relative
-  link checks; runtime implementation will require the acceptance tests in the
-  proposal.
+- Admins can permanently remove an offline host on one surviving node. The admin
+  UI confirms the full ID, reason, and potential data loss and displays propagation.
+- Immutable retirement records and receipts persist through SQLite/Turso and merge
+  by union over authenticated bounded peer exchange. Retirement overrides discovery,
+  claims, snapshots, cleanup, enrollment, and still-valid peer certificates.
+- Startup/reconnecting peers catch up before distribution. Retired local identities
+  quarantine while preserving stored data and authenticated admin recovery reads.
+  Unknown online software blocks creation; unknown offline peers warn and require
+  upgrade/catch-up before admission. Self/online removal is rejected.
+- Sources: `membership.rs`, `membership_service.rs`, `membership_sync.rs`, `cluster.rs`
+  in `server-node-sdk`, and `docs/cluster-host-retirement-proposal.md`. Tests include
+  model/persistence/API/transport regressions, four-process retirement, and UI smoke.
+  Quick checks: `cargo test --locked -p server-node-sdk --lib retirement`,
+  `pnpm --dir web typecheck`, and `just context-check`.
 
 ### Android
 

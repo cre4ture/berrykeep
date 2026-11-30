@@ -281,13 +281,14 @@ Recommended default:
 - Start with a control-plane authority for membership and policy.
 - Keep node descriptors generic so migration to distributed membership remains possible.
 
-Proposed extension:
+Implemented extension:
 
 - [Permanent Cluster Host Removal](cluster-host-retirement-proposal.md) defines an
   admin-triggered retirement that can originate on any surviving node and converge
   across connected peers. Durable retirement records override discovery,
-  heartbeats, replica claims, and restart backfill. This extension is proposed;
-  the current delete endpoint still removes membership only on the receiving node.
+  heartbeats, replica claims, and restart backfill. The delete endpoint uses the
+  same durable retirement service, with asynchronous propagation and reconnect
+  catch-up before distribution. Retired identities cannot rejoin.
 
 ### Decision 9: Security model
 

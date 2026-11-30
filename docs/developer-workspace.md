@@ -307,7 +307,19 @@ The env vars referenced in the tuning subsections below are current operational 
 - Cluster node membership endpoints:
 	- `GET /cluster/nodes`
 	- `PUT /cluster/nodes/{node_id}` with nested `reachability` and optional `capabilities`
-	- `DELETE /cluster/nodes/{node_id}` (rejects local node id)
+	- `DELETE /cluster/nodes/{node_id}` permanently retires an offline identity;
+      `204` means durable local application, followed by asynchronous peer propagation.
+      Repeated removal succeeds; self/online removal returns `409`.
+- Rich admin API (also available under `/api/v1`):
+    - `GET /auth/cluster/nodes/{node_id}/retirement-preflight`
+    - `POST /auth/cluster/nodes/{node_id}/retire` with `reason`, `confirm_node_id`,
+      and UUID `idempotency_key`; returns `202` and propagation status.
+    - `GET /auth/cluster/retirements` and `GET /auth/cluster/retirements/{retirement_id}`.
+- Retirement persists independently of topology, propagates through authenticated
+  peers, and overrides all distribution/replica/authorization paths. Startup peers
+  synchronize membership before cluster activity; retired nodes keep local admin
+  recovery access but cannot serve client data or rejoin with the same ID.
+  See [Permanent Cluster Host Removal](cluster-host-retirement-proposal.md).
 
 ### Autonomous peer heartbeats
 

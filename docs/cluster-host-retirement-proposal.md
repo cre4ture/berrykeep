@@ -1,10 +1,10 @@
 # Permanent Cluster Host Removal
 
-## Status and recommendation
+## Status
 
-Proposed; this document does not change runtime behavior.
+Implemented. This document records the design, operator contract, and recovery limits.
 
-Add an admin action, **Permanently remove host**, that can be submitted to any
+The admin action, **Permanently remove host**, can be submitted to any
 surviving node. It creates a durable cluster membership retirement record for the
 target `node_id`. Every node that receives the record excludes that identity from
 distribution, replica accounting, discovery, and peer authorization. Connected
@@ -17,9 +17,9 @@ never undo an administrator's removal.
 Here, a host means a BerryKeep server-node identity. If an operating-system host
 runs several server nodes, each identity is retired separately.
 
-## Existing behavior and the gap
+## Previous behavior and the gap
 
-The current implementation already has some useful building blocks:
+Before this feature, the implementation had these building blocks:
 
 - `NodeStatus` distinguishes `Online` and `Offline`.
 - Admin-authorized `DELETE /api/v1/cluster/nodes/{node_id}` calls
@@ -32,7 +32,7 @@ The current implementation already has some useful building blocks:
   synchronize availability, object metadata, and other control-plane state.
 - Startup can reconstruct missing node descriptors from persisted replica rows.
 
-The delete handler neither distributes a removal decision nor keeps a durable
+The old delete handler neither distributed a removal decision nor kept a durable
 record that the identity must stay absent. Discovery, enrollment, stale state,
 or startup backfill can reintroduce it. Also, remembered availability claims
 can continue affecting replica counts until explicitly removed.
@@ -68,6 +68,18 @@ an administrator in a partition to make a permanent decision; reciprocal removal
 in separate partitions remain permanent on reconciliation. There is no automatic
 undo or majority election to resolve them.
 
+If reciprocal decisions reach all surviving identities, every identity may become
+quarantined. This is an accepted consequence of allowing unilateral removal during
+a partition, not a recoverable membership election. Keep the original data
+directories and backups. Use each quarantined node's authenticated admin file or
+version download endpoints (`GET /api/v1/auth/store/{key}` and version selectors)
+to export available bytes. Establish fresh trusted membership with new node IDs
+and import/re-upload the recovered files, verifying copies before discarding the
+old directories. Unavailable bytes require an independent backup or the returned
+machine's preserved data. Do not erase retirement records or reuse retired IDs;
+there is no automatic cluster reconstruction or history-preserving bulk importer.
+The recovery read remains local when no authorized peers survive.
+
 ## Durable membership model
 
 Introduce a small membership module in `server-node-sdk`, separate from HTTP
@@ -80,7 +92,10 @@ NodeRetirement {
     cluster_id,
     target_node_id,
     initiated_by_node_id,
-    actor_audit_reference,
+    request_id,             // local-origin idempotency key
+    hostname,               // retained display identity
+    quic_endpoint_ids,      // restricted reconnect authentication
+    actor,
     reason,
     created_at_unix         // display/audit only
 }
@@ -93,7 +108,8 @@ harmless and retain their audit records. Neither clock ordering nor a global
 revision counter decides whether a node is retired.
 
 Persist records through the metadata-store abstraction in both SQLite and Turso,
-with a target-ID index and durable per-peer delivery receipts. Bound record size
+in the append-only `cluster_membership_records` table, with a runtime HashSet of
+retired target IDs and durable per-peer delivery receipts. Bound record size
 and reason length. Keep records indefinitely in the first version; ordinary
 object tombstone retention must not remove membership retirements. A future
 compaction must retain the effective retired-ID set and its audit provenance.
@@ -115,7 +131,7 @@ not a cluster-wide ordering authority.
 
 Extend the existing authenticated peer control plane with a bounded membership
 exchange. Use `execute_peer_request` so direct and relayed transports follow the
-same behavior. An initial wire contract can be:
+same behavior. The wire contract is:
 
 ```text
 POST /cluster/membership/retirements       # bounded batch; persist, apply, receipt
@@ -172,11 +188,22 @@ sequenceDiagram
     C->>C: Persist retirement; exclude D before distribution
 ```
 
+Unchanged exchanges use a cached canonical digest; changed snapshots use bounded
+pages and reject a digest change during pagination. Only a complete final push or
+a complete pull/push exchange admits a peer; imported receipts alone do not.
+The worker has four concurrent exchanges, a five-second reconciliation interval,
+and bounded exponential retry. New retirement records wake it immediately.
+
 Run catch-up on peer connection/reconnection and enrollment before making the
 peer eligible for normal distribution. A previously unseen peer may use a
 restricted authenticated bootstrap exchange to obtain membership state; ordinary
 peer operations still require admission. Keep connection candidates separate
 from active membership so discovery alone cannot bypass this gate.
+
+At startup, a node with remembered peers stays pending until membership exchange
+completes. Cluster placement, peer transfers, repair, cleanup, and metadata commit
+quorum wait; local offline-first access and administrative recovery remain available.
+Retiring the last failed peers also admits a sole surviving local identity.
 
 At startup, apply locally persisted retirements before registering the local
 descriptor or starting workers. A node that learns its own identity is retired
@@ -213,7 +240,7 @@ Retirement always overrides health and offline grace. Apply the predicate to:
 | Replica and availability views | Remove claims for base keys and historical version subjects; reject late claims for that ID. |
 | Repair and cleanup workers | Exclude the ID as source, destination, current copy, and cleanup target; recheck membership when executing queued work. |
 | Reads and chunk recovery | Remove the ID from source selection and stop retrying it. |
-| Cluster summaries and metadata quorum calculation | Count admitted, non-retired identities only; keep retirement history in a separate admin view. |
+| Cluster summaries and metadata quorum calculation | Exclude retired identities. Pending peers remain in the quorum denominator so synchronization cannot shrink quorum; pending claims do not count as current replicas. Keep retirement history separately. |
 | Peer requests and certificate renewal | Reject the retired identity despite a still-valid certificate, including requests over an already-open session. |
 | Client node discovery | Exclude it from server-provided node lists; client refresh removes obsolete candidates. |
 
@@ -239,20 +266,21 @@ an explicit recovery/import flow or after fresh enrollment under a new identity.
 Server membership propagation does not instantly revoke cached client addresses
 or shut down a physically isolated machine. Clients converge on their next
 discovery refresh; forced remote shutdown and global rendezvous/client revocation
-are outside this proposal.
+are outside this feature.
 
 ## API and compatibility
 
-Suggested admin endpoints:
+Admin endpoints:
 
 ```text
+GET  /api/v1/auth/cluster/nodes/{node_id}/retirement-preflight
 POST /api/v1/auth/cluster/nodes/{node_id}/retire
 GET  /api/v1/auth/cluster/retirements/{retirement_id}
 GET  /api/v1/auth/cluster/retirements
 ```
 
-Creation accepts a required reason, explicit target confirmation, and an
-idempotency key. Return `202 Accepted` with the stable operation ID, local
+Creation accepts `reason` (required, at most 2048 bytes; the UI limits input to 512 characters), `confirm_node_id`, and an
+`idempotency_key` UUID. Return `202 Accepted` with the stable operation ID, local
 application status, and propagation status. An identical retry returns the same
 operation; a reused idempotency key with different parameters is a conflict.
 Store the idempotency mapping atomically with the record. A request through a
@@ -273,15 +301,16 @@ cluster propagation; the new endpoint supplies richer progress information.
 Repeated deletion of an already-retired ID succeeds. Self/online removal returns
 `409`; a never-known, non-retired ID returns `404`.
 
-Add a peer capability such as `membership_retirement_v1`. Roll the reader and
-enforcement support to all participating nodes before enabling creation. Refuse
-creation while a known non-retired member has unknown or unsupported capability,
-including an offline member; the dead target is exempt. After the first
-retirement, prevent unsupported nodes from joining. Downgrading a node or
-restoring an old backup requires the same membership catch-up gate before normal
-cluster service; an obsolete binary cannot be assumed to honor that gate.
+Peers advertise a durable `supports` record with membership protocol version 1.
+Creation refuses an online surviving peer with unknown or unsupported capability.
+An offline unknown peer produces a preflight warning instead of blocking removal;
+otherwise several permanently dead hosts could prevent each other from being
+retired. The target is exempt. After retirement, unsupported peers remain pending
+and cannot perform normal peer operations. They must upgrade and complete catch-up
+before admission. Downgrading a node or restoring an old backup requires the same
+gate; an obsolete isolated binary cannot be assumed to honor it.
 
-This proposal extends the historical centralized membership-authority direction
+This feature extends the historical centralized membership-authority direction
 in [Multi-Node Strategy](multi-node-strategy.md): authenticated administrators may
 create permanent removals at any node, and those removals merge monotonically.
 It does not decentralize policy changes or define general concurrent re-admission.
@@ -318,6 +347,16 @@ data deficits visible.
 
 ## Source-of-truth implementation files
 
+- [`membership.rs`](../crates/server-node-sdk/src/membership.rs): immutable record
+  validation, canonical digest, set union, capability and receipt queries.
+- [`membership_service.rs`](../crates/server-node-sdk/src/membership_service.rs):
+  persistence before publication, admin operations, preflight, and audit.
+- [`membership_sync.rs`](../crates/server-node-sdk/src/membership_sync.rs): bounded
+  authenticated exchange, reconnect admission, retry, and quarantine fencing.
+- [`HostRetirement.tsx`](../web/apps/server-admin/src/components/HostRetirement.tsx):
+  confirmation, preflight warnings, retries, and propagation history.
+- [`host_retirement_test.rs`](../tests/system-tests/src/host_retirement_test.rs):
+  four-process origin-loss, restart, and returning-identity regression.
 - [`cluster.rs`](../crates/server-node-sdk/src/cluster.rs): membership, replica
   views, placement snapshots, grace rules, and metadata quorum calculations.
 - [`lib.rs`](../crates/server-node-sdk/src/lib.rs): startup/backfill, removal and
