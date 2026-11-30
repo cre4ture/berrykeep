@@ -323,3 +323,159 @@ fn a_new_explicit_parent_cannot_authorize_an_existing_child_conflict() {
     assert_eq!(retained.work, reviewed.work);
     assert_eq!(retained.reason, reviewed.reason);
 }
+
+fn queue_parent_absence(f: &mut Fixture, conflicted: bool) -> crate::sync_work::PlannedWork {
+    let directory = LocalEntryState {
+        kind: LocalEntryKind::Directory,
+        size_bytes: 0,
+        modified_unix_ms: 1,
+    };
+    f.backend
+        .local_entries
+        .insert("parent".into(), directory.clone());
+    f.state.upsert_baseline_entry("parent", &directory).unwrap();
+    f.index.directories.insert("parent".into());
+    if conflicted {
+        f.backend.local_entries.insert(
+            "parent/local-user".into(),
+            LocalEntryState {
+                kind: LocalEntryKind::File,
+                size_bytes: 7,
+                modified_unix_ms: 1,
+            },
+        );
+    } else {
+        f.backend.fail_remove = true;
+    }
+    f.apply(vec![], &["parent".into()]).unwrap();
+    f.backend.fail_remove = false;
+    f.journal
+        .work_for_resources(SCOPE, &["parent".into()])
+        .unwrap()
+        .remove(0)
+}
+
+fn fresh_child() -> sync_core::NamespaceEntry {
+    sync_core::NamespaceEntry::file("parent/new-child", "r2", "remote-new-child")
+}
+
+#[test]
+fn a_fresh_implicit_parent_supersedes_pending_and_conflicted_ancestor_absence() {
+    for conflicted in [false, true] {
+        let mut f = Fixture::new();
+        let old = queue_parent_absence(&mut f, conflicted);
+        assert_eq!(old.key, "2:parent");
+        if conflicted {
+            assert!(f.state.load_conflict("parent").unwrap().is_some());
+        }
+        f.apply(vec![fresh_child()], &["parent/new-child".into()])
+            .unwrap();
+        assert!(f.backend.local_entries.contains_key("parent/new-child"));
+        assert_eq!(f.journal.status(SCOPE).unwrap().pending, 0);
+        assert_eq!(f.journal.status(SCOPE).unwrap().conflicts, 0);
+        assert!(f.state.load_conflict("parent").unwrap().is_none());
+        let mut old_choice = old.payload.clone();
+        old_choice["resolution"] =
+            serde_json::to_value(crate::ConflictResolutionStrategy::KeepRemote).unwrap();
+        assert!(
+            !f.journal
+                .authorize_conflict(SCOPE, &old, &old_choice)
+                .unwrap(),
+            "a superseded absence cannot authorize removal of new remote children"
+        );
+        f.journal = WorkStore::open(f.journal.path()).unwrap();
+        f.apply(vec![fresh_child()], &[]).unwrap();
+        assert!(f.backend.local_entries.contains_key("parent/new-child"));
+        if conflicted {
+            assert!(f.backend.local_entries.contains_key("parent/local-user"));
+        }
+    }
+}
+
+#[test]
+fn an_old_running_parent_deletion_blocks_the_new_parent_and_child_until_release() {
+    let mut f = Fixture::new();
+    queue_parent_absence(&mut f, false);
+    let future = now_ms() + 10_000;
+    let old = f
+        .journal
+        .claim_key(SCOPE, "2:parent", future, 120_000)
+        .unwrap()
+        .unwrap();
+    f.apply(vec![fresh_child()], &["parent/new-child".into()])
+        .unwrap();
+    assert!(
+        !f.backend.local_entries.contains_key("parent/new-child"),
+        "child must await the old parent's stopped effect"
+    );
+    assert!(
+        f.journal
+            .claim_key(SCOPE, "0:parent", now_ms(), 120_000)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !f.journal
+            .finish(&old, WorkResult::Complete, future + 1)
+            .unwrap()
+    );
+    f.apply(vec![fresh_child()], &[]).unwrap();
+    assert!(f.backend.local_entries.contains_key("parent/new-child"));
+    assert_eq!(f.journal.status(SCOPE).unwrap().pending, 0);
+}
+
+#[test]
+fn positive_ancestor_evidence_does_not_restore_a_baseline_known_missing_parent() {
+    let mut f = Fixture::new();
+    queue_parent_absence(&mut f, false);
+    f.backend.local_entries.remove("parent");
+    f.apply(vec![fresh_child()], &["parent/new-child".into()])
+        .unwrap();
+    assert!(!f.backend.local_entries.contains_key("parent"));
+    assert!(!f.backend.local_entries.contains_key("parent/new-child"));
+    assert!(
+        f.journal
+            .conflict_detail(SCOPE, "1:parent/new-child")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        f.journal
+            .work_for_resources(SCOPE, &["parent".into()])
+            .unwrap()
+            .iter()
+            .all(|job| job.key != "2:parent")
+    );
+}
+
+#[test]
+fn child_only_absence_does_not_authorize_deleting_an_ancestor_or_local_sibling() {
+    let mut f = Fixture::new();
+    f.synced_file("parent/child");
+    f.backend.local_entries.insert(
+        "parent".into(),
+        LocalEntryState {
+            kind: LocalEntryKind::Directory,
+            size_bytes: 0,
+            modified_unix_ms: 1,
+        },
+    );
+    f.backend.local_entries.insert(
+        "parent/local-sibling".into(),
+        LocalEntryState {
+            kind: LocalEntryKind::File,
+            size_bytes: 7,
+            modified_unix_ms: 1,
+        },
+    );
+    f.apply(vec![], &["parent/child".into()]).unwrap();
+    assert!(!f.backend.local_entries.contains_key("parent/child"));
+    assert!(f.backend.local_entries.contains_key("parent"));
+    assert!(f.backend.local_entries.contains_key("parent/local-sibling"));
+    assert!(
+        f.journal
+            .work_for_resources(SCOPE, &["parent".into()])
+            .unwrap()
+            .is_empty()
+    );
+}

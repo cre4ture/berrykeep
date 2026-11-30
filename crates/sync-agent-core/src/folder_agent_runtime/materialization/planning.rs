@@ -1,6 +1,22 @@
 //! Build and persist desired remote work with explicit reconciliation authority.
 use super::*;
 
+fn snapshot_proves_directory(
+    entries: &BTreeMap<String, sync_core::NamespaceEntry>,
+    path: &str,
+) -> bool {
+    entries.get(path).map_or_else(
+        || {
+            let prefix = format!("{path}/");
+            entries
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|(candidate, _)| candidate.starts_with(&prefix))
+        },
+        |entry| entry.kind == EntryKind::Directory,
+    )
+}
+
 pub(in crate::folder_agent_runtime) fn folder_materialization_plan(
     snapshot: &SyncSnapshot,
     scope: &PathScope,
@@ -27,11 +43,23 @@ pub(in crate::folder_agent_runtime) fn folder_materialization_plan(
     });
     for work in pending {
         let work: FolderWork = serde_json::from_value(work.payload.clone())?;
-        if changed_local
-            .as_ref()
-            .is_some_and(|paths| !paths.contains(&work.path))
+        if let Some(paths) = changed_local.as_ref()
+            && !paths.contains(&work.path)
         {
-            continue;
+            let prefix = format!("{}/", work.path);
+            let changed_descendant = paths
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|path| path.starts_with(&prefix));
+            // Fresh positive evidence supersedes an older ancestor absence.
+            // Selecting this resource can only produce a directory job, never
+            // infer deletion authority from an unrelated child notification.
+            if work.entry.is_some()
+                || !changed_descendant
+                || !snapshot_proves_directory(&entries, &work.path)
+            {
+                continue;
+            }
         }
         if entries.contains_key(&work.path) || work.entry.is_none() {
             selected.insert(work.path, work.startup);
@@ -50,16 +78,11 @@ pub(in crate::folder_agent_runtime) fn folder_materialization_plan(
     let mut work_by_path = BTreeMap::new();
     for (path, startup) in selected {
         let entry = entries.get(&path).cloned().or_else(|| {
-            let prefix = format!("{path}/");
-            entries
-                .range(prefix.clone()..)
-                .next()
-                .is_some_and(|(candidate, _)| candidate.starts_with(&prefix))
-                .then(|| {
-                    sync_core::NamespaceEntry::directory(
-                        scope.local_to_remote(&path).unwrap_or_else(|| path.clone()),
-                    )
-                })
+            snapshot_proves_directory(&entries, &path).then(|| {
+                sync_core::NamespaceEntry::directory(
+                    scope.local_to_remote(&path).unwrap_or_else(|| path.clone()),
+                )
+            })
         });
         let prefix = match entry.as_ref().map(|entry| entry.kind) {
             Some(EntryKind::Directory) => "0",
@@ -97,7 +120,7 @@ pub(in crate::folder_agent_runtime) fn folder_materialization_plan(
         .map(|(path, work)| (path.clone(), work.key.clone()))
         .collect::<BTreeMap<_, _>>();
     if changed.is_some() {
-        // Ancestors provide dependency context, never partial write authority.
+        // Existing directory prerequisites can remain outside write authority.
         // An explicit file wins over descendants in an inconsistent snapshot.
         for prior in pending {
             let work: FolderWork = serde_json::from_value(prior.payload.clone())?;
@@ -108,17 +131,7 @@ pub(in crate::folder_agent_runtime) fn folder_materialization_plan(
             {
                 continue;
             }
-            let prefix = format!("{}/", work.path);
-            let directory = entries.get(&work.path).map_or_else(
-                || {
-                    entries
-                        .range(prefix.clone()..)
-                        .next()
-                        .is_some_and(|(path, _)| path.starts_with(&prefix))
-                },
-                |entry| entry.kind == EntryKind::Directory,
-            );
-            if directory {
+            if snapshot_proves_directory(&entries, &work.path) {
                 keys.entry(work.path).or_insert_with(|| prior.key.clone());
             }
         }
@@ -351,7 +364,15 @@ pub(super) fn schedule_remote_snapshot<B: FolderAgentLocalBackend>(
         item.payload = serde_json::to_value(payload)?;
     }
     match changed_resources.as_ref() {
-        Some(resources) => journal.reconcile_resources(SCOPE, resources, &work)?,
+        Some(resources) => {
+            let mut authority = resources.clone();
+            // Additional resources are positive ancestor supersessions proved
+            // by the planner, so stale absences cancel atomically with children.
+            authority.extend(work.iter().map(|job| job.resource.clone()));
+            authority.sort();
+            authority.dedup();
+            journal.reconcile_resources(SCOPE, &authority, &work)?;
+        }
         None => journal.reconcile(SCOPE, &work)?,
     }
     if let Some(state) = state_store {
