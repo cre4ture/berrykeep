@@ -2,6 +2,13 @@
 
 Purpose: fast bootstrap for coding sessions without replaying full tool/chat history.
 
+## Update Protocol
+
+For non-trivial changes, run `just context-refresh` and update the relevant
+section with what changed, why, quick validation, and source-of-truth files.
+Distinguish proposed behavior from implemented behavior. Run `just context-check`
+after updating this document.
+
 ## Repository snapshot
 
 - Project: `berrykeep` (Rust workspace)
@@ -64,6 +71,19 @@ Purpose: fast bootstrap for coding sessions without replaying full tool/chat his
   and rendezvous packaging remains distribution-specific.
 - `berrykeep-server-node-map-tools` carries the optional GDAL and unzip
   dependencies, keeping them out of the core Server Node package.
+
+### Proposed cluster host retirement
+
+- `docs/cluster-host-retirement-proposal.md` proposes an admin action on any
+  surviving node that distributes permanent retirement records across peers.
+- Retirement would override discovery, heartbeats, replica claims, and startup
+  backfill, with durable retry and reconnect catch-up. This is a proposal only;
+  the current delete API still removes the host from local state only.
+- Source of truth: the proposal and Decision 8 in `docs/multi-node-strategy.md`;
+  current behavior lives in `server-node-sdk`'s `cluster.rs`, `lib.rs`, and
+  `storage/` modules. Documentation validation: `git diff --check` and relative
+  link checks; runtime implementation will require the acceptance tests in the
+  proposal.
 
 ### Android
 
