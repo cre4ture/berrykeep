@@ -8,6 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod selection;
+
+enum PlanAuthority {
+    Append,
+    All,
+    Resources(std::collections::BTreeSet<String>),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlannedWork {
     pub key: String,
@@ -207,20 +215,73 @@ impl WorkStore {
         &self.path
     }
     pub fn enqueue(&self, scope: &str, work: &[PlannedWork]) -> Result<()> {
-        self.write_plan(scope, work, false)?;
+        self.write_plan(scope, work, PlanAuthority::Append)?;
         self.maintain(now_ms())
     }
     /// Supply a complete authoritative plan, never a partial filesystem scan.
     pub fn reconcile(&self, scope: &str, work: &[PlannedWork]) -> Result<()> {
-        self.write_plan(scope, work, true)?;
+        self.write_plan(scope, work, PlanAuthority::All)?;
         self.maintain(now_ms())
     }
-    fn write_plan(&self, scope: &str, work: &[PlannedWork], replace: bool) -> Result<()> {
+    /// Replace desired work only for the explicitly authoritative resources.
+    /// Moving a key requires authority over both its old and new resources.
+    pub fn reconcile_resources(
+        &self,
+        scope: &str,
+        resources: &[String],
+        work: &[PlannedWork],
+    ) -> Result<()> {
+        self.write_plan(
+            scope,
+            work,
+            PlanAuthority::Resources(resources.iter().cloned().collect()),
+        )?;
+        self.maintain(now_ms())
+    }
+    fn write_plan(
+        &self,
+        scope: &str,
+        work: &[PlannedWork],
+        authority: PlanAuthority,
+    ) -> Result<()> {
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if replace {
-            tx.execute("DELETE FROM sync_work_desired WHERE scope=?1", [scope])?;
-        }
+        let replace = !matches!(authority, PlanAuthority::Append);
+        let selected = match &authority {
+            PlanAuthority::Resources(resources) => {
+                for item in work {
+                    if !resources.contains(&item.resource) {
+                        bail!(
+                            "sync work resource is outside reconciliation authority: {}",
+                            item.resource
+                        );
+                    }
+                    let old: Option<String> = tx
+                        .query_row(
+                            "SELECT resource FROM sync_work WHERE scope=?1 AND key=?2",
+                            params![scope, item.key],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if old
+                        .as_ref()
+                        .is_some_and(|resource| !resources.contains(resource))
+                    {
+                        bail!("moving sync work requires authority over its previous resource");
+                    }
+                }
+                let selected = serde_json::to_string(resources)?;
+                tx.execute("DELETE FROM sync_work_desired WHERE scope=?1 AND key IN (
+                    SELECT w.key FROM json_each(?2) requested CROSS JOIN sync_work w INDEXED BY sync_work_resource
+                    WHERE w.resource=requested.value AND w.scope=?1)", params![scope,selected])?;
+                Some(selected)
+            }
+            PlanAuthority::All => {
+                tx.execute("DELETE FROM sync_work_desired WHERE scope=?1", [scope])?;
+                None
+            }
+            PlanAuthority::Append => None,
+        };
         for item in work {
             if item.key.is_empty()
                 || item.resource.is_empty()
@@ -251,7 +312,18 @@ impl WorkStore {
                 )?;
             }
         }
-        if replace {
+        if let Some(selected) = selected {
+            let obsolete = tx.prepare("SELECT w.key FROM json_each(?2) requested CROSS JOIN sync_work w INDEXED BY sync_work_resource
+                WHERE w.resource=requested.value AND w.scope=?1 AND w.state<>'cancelled'
+                AND NOT EXISTS(SELECT 1 FROM sync_work_desired d WHERE d.scope=w.scope AND d.key=w.key)")?
+                .query_map(params![scope,selected], |row| row.get::<_,String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for key in obsolete {
+                tx.execute("UPDATE sync_work SET state='cancelled',token=token+1,finished_at=?3 WHERE scope=?1 AND key=?2",params![scope,key,now_ms()])?;
+                refresh_ready(&tx, scope, &key)?;
+                refresh_dependents(&tx, scope, &key)?;
+            }
+        } else if replace {
             tx.execute("UPDATE sync_work SET state='cancelled',token=token+1,finished_at=?2 WHERE scope=?1 AND state<>'cancelled' AND NOT EXISTS(SELECT 1 FROM sync_work_desired d WHERE d.scope=sync_work.scope AND d.key=sync_work.key)",params![scope,now_ms()])?;
             tx.execute("DELETE FROM sync_work_ready WHERE scope=?1 AND (EXISTS(SELECT 1 FROM sync_work w WHERE w.scope=sync_work_ready.scope AND w.key=sync_work_ready.key AND w.state NOT IN ('pending','running')) OR EXISTS(SELECT 1 FROM sync_work_dependencies d LEFT JOIN sync_work p ON p.scope=d.scope AND p.key=d.dependency WHERE d.scope=sync_work_ready.scope AND d.key=sync_work_ready.key AND (p.state IS NULL OR p.state<>'complete')))",[scope])?;
         }
@@ -534,25 +606,7 @@ impl WorkStore {
     fn read_work(&self, scope: &str, selection: &str) -> Result<Vec<PlannedWork>> {
         let connection = self.lock()?;
         let mut query=connection.prepare("SELECT key,resource,payload,dependencies FROM sync_work WHERE scope=?1 AND ((?2='active' AND state IN ('pending','running','conflict')) OR (?2='all' AND state<>'cancelled') OR (?2='conflict' AND state='conflict')) ORDER BY key")?;
-        query
-            .query_map(params![scope, selection], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })?
-            .map(|row| {
-                let (key, resource, payload, dependencies) = row?;
-                Ok(PlannedWork {
-                    key,
-                    resource,
-                    payload: serde_json::from_str(&payload)?,
-                    depends_on: serde_json::from_str(&dependencies)?,
-                })
-            })
-            .collect()
+        selection::read_work_rows(&mut query, params![scope, selection])
     }
     pub fn observation<T: serde::de::DeserializeOwned>(&self, scope: &str) -> Result<Option<T>> {
         let payload: Option<String> = self

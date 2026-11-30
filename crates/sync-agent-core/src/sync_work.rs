@@ -3,6 +3,7 @@ pub use store::*;
 
 #[cfg(test)]
 mod tests {
+    mod selection;
     use super::*;
     use serde_json::json;
 

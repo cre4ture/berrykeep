@@ -86,6 +86,11 @@ and completed rows are absent from the claim index. Terminal history outside the
 current desired plan can be pruned while retaining active prerequisites and current
 desired completions. Directory preconditions share one tree capture per planning
 or execution batch rather than walking the entire root for every directory.
+The shared journal also supports indexed reads for exact resources and observation
+keys, and reconciliation scoped to explicitly authoritative resources. Such a
+partial plan preserves unrelated desired work, conflicts and leases. Moving a job
+between resources requires authority over both; cancelling a prerequisite updates
+dependent readiness without cancelling those dependent jobs.
 
 Folder queue conflicts appear in the existing conflict list and resolution API.
 An explicit keep-remote choice preserves the local file or directory before the
