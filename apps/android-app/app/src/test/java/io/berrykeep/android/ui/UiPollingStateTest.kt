@@ -11,6 +11,14 @@ import org.junit.Test
 
 class UiPollingStateTest {
     @Test
+    fun pollCapturedBeforeFolderRegrantCannotRestoreTheOldAccessWarning() {
+        val before = MainUiState(folderAccessRequiredProfileIds = setOf("camera"))
+        val restored = before.copy(folderAccessRequiredProfileIds = emptySet())
+        org.junit.Assert.assertFalse(canApplyFolderSyncPollResult(before, restored))
+        org.junit.Assert.assertTrue(canApplyFolderSyncPollResult(restored, restored))
+    }
+
+    @Test
     fun folderGrantChangesAreDisplayedEvenWhenNativeStatusHasNotChanged() {
         val state = MainUiState()
         val paused = state.withFolderSyncPollResult(FolderSyncPollResult(

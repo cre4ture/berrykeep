@@ -18,7 +18,8 @@ internal fun canApplyFolderSyncPollResult(
 ): Boolean {
     return currentState.syncProfiles == stateSnapshot.syncProfiles &&
         currentState.deviceIdentity == stateSnapshot.deviceIdentity &&
-        currentState.globalFolderSyncStatus == stateSnapshot.globalFolderSyncStatus
+        currentState.globalFolderSyncStatus == stateSnapshot.globalFolderSyncStatus &&
+        currentState.folderAccessRequiredProfileIds == stateSnapshot.folderAccessRequiredProfileIds
 }
 
 internal fun MainUiState.withFolderSyncPollResult(result: FolderSyncPollResult): MainUiState {
