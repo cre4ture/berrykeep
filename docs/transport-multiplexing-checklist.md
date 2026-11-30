@@ -153,6 +153,16 @@ Current slice landed:
 - [x] Add a direct mixed-workload transport test proving small RPCs stay responsive during a concurrent streamed download on the same warm session.
 - [x] Add explicit cancellation and partial-failure coverage for dedicated bulk-transfer substreams.
 
+Ranged object reads buffer one segment (at most 1 MiB) before committing it to
+the destination writer. A short body or stream read failure discards that attempt
+and records a transport failure, then tries the same range through the remaining
+routes. If necessary, up to two further passes use the current route ranking with
+250 ms and 500 ms backoff. The range and `If-Range` validator remain unchanged;
+completed segments and resumable download state are preserved. Destination write
+or flush failures stop immediately. Full-object responses still stream and cannot
+be replayed after bytes have reached the destination. Progress and success
+diagnostics are emitted only after a complete segment is committed.
+
 Primary files:
 
 - [x] [crates/client-sdk/src/berrykeep_client.rs](/home/uli/rust-dev/berrykeep/crates/client-sdk/src/berrykeep_client.rs)

@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "tests/downloads.rs"]
+mod downloads;
 use axum::{
     Json, Router,
     body::Body,

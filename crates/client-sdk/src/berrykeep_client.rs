@@ -52,9 +52,14 @@ use crate::session_pool::{
 };
 use crate::staged_download_coordination::coordinate_staged_download;
 
+mod object_read;
+use object_read::{ObjectReadFailure, read_object_response_to_writer};
+
 const LARGE_UPLOAD_THRESHOLD_BYTES: usize = 1024 * 1024;
 const CHUNK_UPLOAD_SIZE_BYTES: usize = 1024 * 1024;
 const DOWNLOAD_SEGMENT_SIZE_BYTES: usize = 1024 * 1024;
+const DOWNLOAD_INTERRUPTED_RANGE_RETRIES: u32 = 2;
+const DOWNLOAD_RANGE_RETRY_DELAY: Duration = Duration::from_millis(250);
 const STAGED_DOWNLOAD_COPY_BUFFER_SIZE_BYTES: usize = 64 * 1024;
 const TRANSPORT_STREAM_COPY_BUFFER_SIZE_BYTES: usize = 64 * 1024;
 const CLIENT_ROUTE_UNKNOWN_LATENCY_MS: f64 = 75.0;
@@ -3047,9 +3052,10 @@ async fn execute_streaming_object_read_request_for_transport(
     connection_name: Option<&str>,
     url: &Url,
     headers: &[RelayHttpHeader],
+    range: Option<(u64, u64)>,
     writer: &mut dyn Write,
-) -> Result<StreamedTransportResponseMeta> {
-    let mut response = execute_streaming_read_request_for_transport(
+) -> std::result::Result<StreamedTransportResponseMeta, ObjectReadFailure> {
+    let response = execute_streaming_read_request_for_transport(
         transport,
         auth,
         connection_name,
@@ -3058,26 +3064,12 @@ async fn execute_streaming_object_read_request_for_transport(
         url,
         headers,
     )
-    .await?;
-    let mut bytes_written = 0_u64;
-    while let Some(chunk) = response.body.next().await {
-        let chunk = chunk.context("failed reading streamed transport response body")?;
-        if !chunk.is_empty() {
-            writer
-                .write_all(chunk.as_ref())
-                .context("failed writing streamed transport response body")?;
-            bytes_written += chunk.len() as u64;
-        }
-    }
-    writer
-        .flush()
-        .context("failed flushing streamed transport response body")?;
-
-    Ok(StreamedTransportResponseMeta {
-        status: response.status,
-        headers: response.headers,
-        bytes_written,
-    })
+    .await
+    .map_err(|error| ObjectReadFailure::Transport {
+        error,
+        output_reusable: true,
+    })?;
+    read_object_response_to_writer(response, range, writer).await
 }
 
 async fn execute_streaming_object_write_request_for_transport(
@@ -7281,7 +7273,31 @@ impl BerryKeepClient {
 
         let mut response = None;
         let mut execution = ForegroundRequestExecutor::new(self, route_ids);
-        while let Some((index, endpoint)) = execution.next() {
+        let mut interrupted_range = false;
+        let mut range_retries = 0;
+        loop {
+            let Some((index, endpoint)) = execution.next() else {
+                if !interrupted_range || range_retries == DOWNLOAD_INTERRUPTED_RANGE_RETRIES {
+                    break;
+                }
+                tokio::time::sleep(DOWNLOAD_RANGE_RETRY_DELAY * (1 << range_retries)).await;
+                range_retries += 1;
+                interrupted_range = false;
+                // Discovery may have changed membership or ranking during the failed read.
+                // Keep qualified snapshots restricted to their owner when replanning.
+                let route_ids = match snapshot_owner_node_id {
+                    Some(node_id) => self.route_ids_for_target_node(node_id)?,
+                    None => self.transport_router.foreground_route_ids(),
+                };
+                execution.routes = RequestExecutor::new(route_ids);
+                tracing::info!(
+                    key,
+                    ?range,
+                    range_retries,
+                    "retrying interrupted object range after route failover was exhausted"
+                );
+                continue;
+            };
             let endpoint_url = endpoint
                 .rewrite_url(&url)
                 .with_context(|| format!("failed to rewrite streamed GET {}", url));
@@ -7309,6 +7325,7 @@ impl BerryKeepClient {
                 self.connection_name.as_deref(),
                 &endpoint_url,
                 &attempt_headers,
+                range,
                 writer,
             )
             .await
@@ -7336,7 +7353,18 @@ impl BerryKeepClient {
                     response = Some(candidate_response);
                     break;
                 }
-                Err(error) => {
+                Err(failure) => {
+                    let (error, output_reusable) = match failure {
+                        ObjectReadFailure::Output(error) => return Err(error),
+                        ObjectReadFailure::InterruptedRange(error) => {
+                            interrupted_range = true;
+                            (error, true)
+                        }
+                        ObjectReadFailure::Transport {
+                            error,
+                            output_reusable,
+                        } => (error, output_reusable),
+                    };
                     let disposition = execution.record_transport_failure(
                         index,
                         &endpoint,
@@ -7348,7 +7376,7 @@ impl BerryKeepClient {
                             session_pool_before,
                         },
                         error,
-                        true,
+                        output_reusable,
                     );
                     if disposition == AttemptDisposition::Stop {
                         break;
