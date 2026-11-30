@@ -11,6 +11,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::process::{Child, Command};
@@ -197,6 +198,40 @@ fn internal_bind_from_public_bind(public_bind: &str) -> Result<String> {
         .checked_add(10_000)
         .context("bind port too high to derive internal port")?;
     Ok(format!("{host}:{internal_port}"))
+}
+
+static NEXT_CLUSTER_TEST_BIND_PORT: AtomicU16 = AtomicU16::new(20_000);
+
+pub fn find_available_bind_addr() -> Result<String> {
+    const PUBLIC_PORT_START: u16 = 20_000;
+    const PUBLIC_PORT_END_EXCLUSIVE: u16 = 45_000;
+    const INTERNAL_PORT_OFFSET: u16 = 10_000;
+
+    let candidate_count = usize::from(PUBLIC_PORT_END_EXCLUSIVE - PUBLIC_PORT_START);
+    let start_port = NEXT_CLUSTER_TEST_BIND_PORT.fetch_add(1, Ordering::Relaxed);
+
+    for offset in 0..candidate_count {
+        let public_port = PUBLIC_PORT_START
+            + ((start_port.wrapping_sub(PUBLIC_PORT_START) as usize + offset) % candidate_count)
+                as u16;
+        let internal_port = public_port + INTERNAL_PORT_OFFSET;
+        let public_addr = format!("127.0.0.1:{public_port}");
+        let internal_addr = format!("127.0.0.1:{internal_port}");
+
+        let Ok(public_listener) = std::net::TcpListener::bind(&public_addr) else {
+            continue;
+        };
+        let Ok(internal_listener) = std::net::TcpListener::bind(&internal_addr) else {
+            drop(public_listener);
+            continue;
+        };
+
+        drop(internal_listener);
+        drop(public_listener);
+        return Ok(public_addr);
+    }
+
+    bail!("failed to allocate an available bind address")
 }
 
 pub fn internal_base_url_from_public_bind(public_bind: &str) -> Result<String> {
