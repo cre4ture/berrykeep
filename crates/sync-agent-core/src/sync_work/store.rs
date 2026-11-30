@@ -66,6 +66,13 @@ pub struct WorkStatus {
     pub conflicts: u64,
     pub completed: u64,
 }
+/// Opaque change detector for this store's connection (including its clones).
+/// Compare only stamps from the same store; this is not a durable journal revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkChangeStamp {
+    external_version: i64,
+    local_changes: u64,
+}
 #[derive(Clone, Debug)]
 pub struct WorkConflict {
     pub work: PlannedWork,
@@ -219,6 +226,15 @@ impl WorkStore {
     }
     pub fn path(&self) -> &Path {
         &self.path
+    }
+    /// Detect local writes and commits made through other connections without
+    /// reading work rows. Capture before a dependent query to avoid lost changes.
+    pub fn change_stamp(&self) -> Result<WorkChangeStamp> {
+        let connection = self.lock()?;
+        Ok(WorkChangeStamp {
+            external_version: connection.query_row("PRAGMA data_version", [], |row| row.get(0))?,
+            local_changes: connection.total_changes(),
+        })
     }
     pub fn enqueue(&self, scope: &str, work: &[PlannedWork]) -> Result<()> {
         self.write_plan(scope, work, PlanAuthority::Append)?;

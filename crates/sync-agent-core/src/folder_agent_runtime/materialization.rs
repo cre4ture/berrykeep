@@ -3,10 +3,12 @@ use crate::sync_work::{ContentAvailability, PlannedWork, WorkResult, WorkStore, 
 use serde::{Deserialize, Serialize};
 mod planning;
 mod resolution;
+mod scheduling;
 #[cfg(test)]
 pub(super) use planning::folder_materialization_plan;
 use planning::schedule_remote_snapshot;
 pub(crate) use resolution::authorize_queued_conflict;
+pub(super) use scheduling::Schedule;
 
 const SCOPE: &str = "folder-materialization";
 const BATCH_LIMIT: usize = 64;
@@ -52,17 +54,6 @@ pub(super) fn open(state: &StartupStateStore) -> Result<WorkStore> {
     let journal = WorkStore::open_for_executor(state.path.with_file_name("sync-work.sqlite"))?;
     journal.maintain(now_ms())?;
     Ok(journal)
-}
-
-pub(super) fn next_deadline(journal: &WorkStore) -> Result<Option<Instant>> {
-    if let Some(at) = journal.next_ready_at(SCOPE)? {
-        return Ok(Some(
-            Instant::now() + Duration::from_millis(at.saturating_sub(now_ms()).max(0) as u64),
-        ));
-    }
-    // Existing shutdown polling supplies a bounded wake while conflicts await an
-    // explicit resolution from another connection; empty journals have no timer.
-    Ok((journal.status(SCOPE)?.conflicts > 0).then(|| Instant::now() + Duration::from_secs(1)))
 }
 
 pub(super) fn status_message(journal: &WorkStore, fallback: String) -> Result<String> {
@@ -514,13 +505,6 @@ pub(super) fn drain_remote_work<B: FolderAgentLocalBackend>(
             status.pending,
             status.running,
             status.conflicts
-        );
-    }
-    if status.pending != 0 || status.conflicts != 0 {
-        tracing::info!(
-            pending = status.pending,
-            conflicts = status.conflicts,
-            "folder materialization work remaining"
         );
     }
     Ok(outcome)

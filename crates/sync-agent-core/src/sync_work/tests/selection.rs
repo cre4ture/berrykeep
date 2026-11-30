@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn journal_change_stamp_tracks_local_and_external_writes_without_changing_on_reads() {
+    let (root, store) = store();
+    let first = store.change_stamp().unwrap();
+    assert_eq!(store.clone().change_stamp().unwrap(), first);
+    store.status("scope").unwrap();
+    assert_eq!(store.change_stamp().unwrap(), first);
+    store.observe("control", &1).unwrap();
+    let own = store.change_stamp().unwrap();
+    assert_ne!(own, first);
+    store.observe("control", &1).unwrap();
+    assert_eq!(store.change_stamp().unwrap(), own);
+    let control = WorkStore::open(root.join("work.sqlite")).unwrap();
+    control.observe("control", &2).unwrap();
+    assert_ne!(store.change_stamp().unwrap(), own);
+}
+
+#[test]
 fn successful_one_time_work_retires_atomically_and_can_be_planned_again() {
     let (root, store) = store();
     store

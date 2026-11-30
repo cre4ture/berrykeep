@@ -109,6 +109,11 @@ timer when idle and renews through execution and finalization, including the exa
 resource still held by superseded work. Registration cleanup runs on errors and
 panics. The worker holds a weak journal connection and never retains executor
 ownership; command traffic cannot postpone an overdue renewal.
+Folder scheduling caches the indexed due timestamp behind a connection change
+stamp. Existing shutdown polling detects external choices without decoding work
+or querying conflict counts every second. The stamp is captured before the due
+query so a concurrent choice cannot be lost; cached timestamps are rebased against
+the current clock. Terminal conflicts have no work timer or repeated summary log.
 The shared journal also supports indexed reads for exact resources and observation
 keys, and reconciliation scoped to explicitly authoritative resources. Such a
 partial plan preserves unrelated desired work, conflicts and leases. Moving a job

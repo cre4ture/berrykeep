@@ -1306,7 +1306,7 @@ fn run_folder_agent_inner<B: FolderAgentLocalBackend>(
     let mut pending_local_scan_hint = false;
     let mut pending_remote_updates = Vec::new();
     let mut deferred_remote_paths = BTreeSet::new();
-    let mut next_materialization_retry = materialization::next_deadline(&materialization_journal)?;
+    let mut materialization_schedule = materialization::Schedule::new(&materialization_journal);
 
     while running.load(Ordering::SeqCst) {
         if !drain_runtime_events(
@@ -1317,6 +1317,7 @@ fn run_folder_agent_inner<B: FolderAgentLocalBackend>(
             break;
         }
 
+        let mut next_materialization_retry = materialization_schedule.refresh()?;
         let mut baseline_dirty = false;
         let mut remote_updates_applied = false;
         let mut remote_plan_changed = false;
@@ -1394,7 +1395,7 @@ fn run_folder_agent_inner<B: FolderAgentLocalBackend>(
                 || remote_updates_applied
                 || next_materialization_retry.is_some_and(|deadline| Instant::now() >= deadline))
         {
-            next_materialization_retry = materialization::next_deadline(&materialization_journal)?;
+            next_materialization_retry = materialization_schedule.refresh()?;
         }
 
         if remote_updates_applied {
