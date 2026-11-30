@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(test)]
+mod tests;
 
 impl CfapiWork {
     pub(in crate::monitor) fn pending_uploads(&self) -> Result<HashSet<String>> {
@@ -28,8 +30,21 @@ impl CfapiWork {
         current: &HashMap<String, ObservedEntry>,
     ) -> Result<()> {
         for job in self.store.work(UPLOAD_SCOPE)? {
-            if !current.contains_key(job.key.trim_end_matches('/')) {
-                self.store.cancel(UPLOAD_SCOPE, &job.key)?;
+            let path = job.key.trim_end_matches('/');
+            if !current.contains_key(path) {
+                // A close callback can enqueue/claim an upload after the scan.
+                // Reconfirm absence after its entire finalizer, using the same
+                // canonical gate as every other provider operation on this path.
+                let full = self.root.join(path.replace('/', "\\"));
+                let gate = crate::path_operations::gate(&full);
+                let _path_operation = gate.lock().unwrap_or_else(|e| e.into_inner());
+                match sync_agent_core::local_entry_state_for_path(&self.root, path) {
+                    Ok(None) => self.store.cancel(UPLOAD_SCOPE, &job.key)?,
+                    Ok(Some(_)) => {}
+                    Err(error) => {
+                        tracing::warn!(path, error = %error, "retaining upload because current absence could not be confirmed")
+                    }
+                }
             }
         }
         Ok(())

@@ -148,6 +148,11 @@ including its receipt, snapshot and USN checks. Receipt repair waits for that
 boundary and re-inspects identity before writing; it cannot invalidate a USN
 captured by the callback. These gates do not block user writes, which remain
 protected by the snapshot/USN checks.
+Upload cancellation treats a completed topology scan as a candidate list only:
+it rechecks absence under that same path gate before changing the journal.
+Files or markers created after the scan retain their queued/running upload, and
+unknown metadata errors retain the intent. Missing paths and old descendants
+whose parent became a file remain cancellable.
 
 CFAPI persists observation deltas rather than rewriting the whole tree. Negative
 directory attribute hints are verified with metadata-only placeholder inspection;
