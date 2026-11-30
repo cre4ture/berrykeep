@@ -75,6 +75,19 @@ class RustSafBridgeInstrumentationTest {
     }
 
     @Test
+    fun nativeInputFailureClearsPendingExceptionBeforeReaderCleanup() {
+        val input = object : java.io.InputStream() {
+            override fun read(): Int = throw SecurityException("primary read failure")
+        }
+        val error = assertThrows(RuntimeException::class.java) {
+            RustClientTestBridge.readSafInputStream(input)
+        }
+        assertTrue(error.message.orEmpty(), error.message.orEmpty().contains("SecurityException"))
+        assertTrue(error.message.orEmpty().contains("primary read failure"))
+        assertFalse(error.message.orEmpty(), error.message.orEmpty().contains("pending Java exception"))
+    }
+
+    @Test
     fun nativeInputCleanupPreservesPrimaryReadErrorAndStillClosesStream() {
         val closeCount = java.util.concurrent.atomic.AtomicInteger()
         val input = object : java.io.InputStream() {

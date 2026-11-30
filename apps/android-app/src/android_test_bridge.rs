@@ -855,6 +855,27 @@ pub unsafe extern "system" fn Java_io_berrykeep_android_data_RustClientTestBridg
 /// This function is intended to be called from Java via JNI during instrumentation tests.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_io_berrykeep_android_data_RustClientTestBridge_readSafInputStream(
+    mut env: JNIEnv,
+    _class: JClass,
+    input_stream: JObject,
+) {
+    let result = (|| -> Result<()> {
+        super::android_saf_backend::initialize_backend_bridge(&mut env)?;
+        let input_stream = env.new_global_ref(input_stream)?;
+        std::thread::spawn(move || super::android_saf_backend::test_read_input_stream(input_stream))
+            .join()
+            .map_err(|_| anyhow::anyhow!("SAF input stream test thread panicked"))?
+    })();
+    if let Err(error) = result {
+        throw_java_error(&mut env, format!("SAF input stream test failed: {error:#}"));
+    }
+}
+
+/// # Safety
+/// This function is intended to be called from Java via JNI during instrumentation tests.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_io_berrykeep_android_data_RustClientTestBridge_exerciseSafOutputStream(
     mut env: JNIEnv,
     _class: JClass,

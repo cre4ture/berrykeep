@@ -772,7 +772,7 @@ impl Read for JavaInputStreamReader<'_, '_> {
                 ],
             )
             .and_then(|value| value.i())
-            .map_err(|err| std::io::Error::other(err.to_string()))?;
+            .map_err(|err| java_io_error(self.env, err))?;
 
         if read < 0 {
             return Ok(0);
@@ -784,7 +784,7 @@ impl Read for JavaInputStreamReader<'_, '_> {
         };
         self.env
             .get_byte_array_region(&self.java_buffer, 0, byte_slice)
-            .map_err(|err| std::io::Error::other(err.to_string()))?;
+            .map_err(|err| java_io_error(self.env, err))?;
         Ok(read)
     }
 }
@@ -976,6 +976,23 @@ pub(super) fn test_output_stream(stream: GlobalRef, operation: String) -> Result
             _ => anyhow::bail!("unknown output stream test operation: {operation}"),
         }
         .context("SAF output stream operation failed")
+    })
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn test_read_input_stream(stream: GlobalRef) -> Result<()> {
+    with_bridge_env(|env, _class| {
+        let input_stream = env.new_local_ref(stream.as_obj())?;
+        let mut reader = JavaInputStreamReader::new(env, input_stream)?;
+        let result = reader.read(&mut [0_u8; 1]);
+        anyhow::ensure!(
+            !reader.env.exception_check()?,
+            "SAF read left a pending Java exception before reader cleanup"
+        );
+        // A caller may need JNI again while unwinding a failed upload.
+        reader.env.new_string("JNI remains usable after read")?;
+        result.context("SAF input stream read failed")?;
+        Ok(())
     })
 }
 
