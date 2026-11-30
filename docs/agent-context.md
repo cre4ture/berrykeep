@@ -23,6 +23,10 @@ Purpose: fast bootstrap for coding sessions without replaying full tool/chat his
   - Linux FUSE mount binary build + artifact (`linux-fuse-mount-binary-ubuntu`)
   - Windows CFAPI compile check lane
 - Coverage gate excludes `crates/adapter-linux-fuse/` for current MVP stage.
+- The system-test harness builds its OS integration artifact only on Linux and
+  Windows, so portable cluster/client tests also build on macOS. Reproduce with
+  `cargo +nightly -Z bindeps test --manifest-path tests/system-tests/Cargo.toml --lib`.
+  Source of truth: `tests/system-tests/Cargo.toml` and `docs/ci-runbook.md`.
 
 ## Rust dependency security
 

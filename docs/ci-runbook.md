@@ -433,6 +433,10 @@ This usually means the failure is isolated to `tests/system-tests` and/or nightl
 cargo +nightly -Z bindeps test --manifest-path tests/system-tests/Cargo.toml --lib
 ```
 
+The OS integration binary artifact is built only on Linux and Windows, matching
+its platform-specific tests. Portable tests can therefore be reproduced on macOS
+without building the Linux FUSE adapter.
+
 For a single test:
 
 ```bash

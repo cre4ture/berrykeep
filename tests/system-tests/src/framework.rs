@@ -414,6 +414,7 @@ impl ChildGuard {
         self
     }
 
+    #[cfg(windows)]
     pub fn id(&self) -> Option<u32> {
         self.child.as_ref().and_then(Child::id)
     }
