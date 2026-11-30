@@ -1939,7 +1939,7 @@ fn snapshot_entry_with_placeholder_state(
     }
 }
 
-fn ordinary_probe_failure_for_root(
+pub(crate) fn ordinary_probe_failure_for_root(
     error: &anyhow::Error,
     attribute_placeholder: bool,
     root: &std::path::Path,

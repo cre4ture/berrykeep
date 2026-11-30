@@ -240,3 +240,20 @@ and previous classification cannot prove that a zero-length file has not become
 a placeholder. Probe failures defer that entry with an observable diagnostic;
 only known ordinary-file errors, or INVALID_FUNCTION with an independently
 proven unregistered root and negative attribute hint, permit ordinary-file work.
+
+The staged provider-origin foundation exposes metadata-only physical source
+proofs and an error-aware inventory. Capture reads the volume/file identity and
+placeholder identity through the same attributes-only handle, without reading
+file bytes. Binding revalidation compares physical identity, object, provider,
+path, revision and kind; hydration, size, dirty counters and optional metadata
+enrichment are separate observations. Successful revalidation is neither a clean
+content proof nor exclusion of concurrent user writes. Relative-path validation
+is lexical; intermediate junctions require a separate root/ancestry containment
+proof before any effect. Effect execution must inspect fresh state under its
+eventual exclusive handle. Partial or unknown
+cache state is never promoted to verified content by this API.
+Inventory traversal, metadata and identity decode errors fail the whole scan;
+duplicate object IDs remain ambiguous and ordinary paths remain collision
+evidence. A completed scan is not an atomic filesystem snapshot. This read-only
+foundation does not yet replace the existing provider reconciliation executor;
+durable pre-effect origin publication and recovery are the next integration step.

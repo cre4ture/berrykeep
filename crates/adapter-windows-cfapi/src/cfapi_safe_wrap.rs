@@ -670,15 +670,34 @@ pub(crate) fn open_read_attributes_file(path: &Path) -> std::io::Result<std::fs:
 pub(crate) fn local_file_identity_for_path(path: &Path) -> Result<(u32, u64)> {
     let file = open_read_attributes_file(path)
         .with_context(|| format!("failed to open {} for local file identity", path.display()))?;
+    local_file_identity(&file).with_context(|| format!("failed to identify {}", path.display()))
+}
+
+pub(crate) fn local_file_identity(file: &std::fs::File) -> Result<(u32, u64)> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
     if ok == 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("GetFileInformationByHandle failed for {}", path.display()));
+        return Err(std::io::Error::last_os_error()).context("GetFileInformationByHandle failed");
     }
 
     let file_index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
     Ok((info.dwVolumeSerialNumber, file_index))
+}
+
+pub(crate) fn placeholder_state_for_file(file: &std::fs::File) -> Result<CF_PLACEHOLDER_STATE> {
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as HANDLE,
+            FileAttributeTagInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error()).context("read source attribute tag by handle");
+    }
+    Ok(unsafe { CfGetPlaceholderStateFromAttributeTag(info.FileAttributes, info.ReparseTag) })
 }
 
 fn callback_context(callback_info: &CF_CALLBACK_INFO) -> Option<&CallbackContext> {

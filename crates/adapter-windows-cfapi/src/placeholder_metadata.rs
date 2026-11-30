@@ -1,5 +1,7 @@
 #![cfg(windows)]
 
+pub mod source_proof;
+
 use crate::auth::is_internal_client_identity_relative_path;
 use crate::cfapi::{
     cf_ensure_placeholder_identity, cf_get_placeholder_standard_info_with_identity, cf_set_in_sync,
@@ -1758,8 +1760,8 @@ mod tests {
 
     /// Registers a real Windows CFAPI root so reconciliation sees the same
     /// provider-managed placeholders as it does in production.
-    struct RegisteredTestSyncRoot {
-        root_path: PathBuf,
+    pub(super) struct RegisteredTestSyncRoot {
+        pub(super) root_path: PathBuf,
         _registration_lock: std::sync::MutexGuard<'static, ()>,
     }
 
@@ -1770,7 +1772,7 @@ mod tests {
         }
     }
 
-    fn registered_test_sync_root(test_name: &str) -> (RegisteredTestSyncRoot, Uuid) {
+    pub(super) fn registered_test_sync_root(test_name: &str) -> (RegisteredTestSyncRoot, Uuid) {
         let registration_lock = crate::lock_sync_root_registration_tests();
         let unique = Uuid::new_v4();
         let root_path = std::env::temp_dir().join(format!(
@@ -1795,7 +1797,7 @@ mod tests {
         )
     }
 
-    fn create_clean_provider_placeholder(
+    pub(super) fn create_clean_provider_placeholder(
         sync_root: &Path,
         provider_instance_id: Uuid,
         path: &str,
