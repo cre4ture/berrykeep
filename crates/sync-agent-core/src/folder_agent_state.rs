@@ -9,6 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::folder_agent_startup::StartupConflict;
 use crate::{LocalEntryKind, LocalEntryState, LocalTreeState, normalize_relative_path};
 
+mod selection;
+
 pub(crate) const FOLDER_AGENT_BASELINE_FILE_NAME: &str = "baseline.sqlite";
 pub(crate) const FOLDER_AGENT_MODIFICATION_LOG_FILE_NAME: &str = "modification-log.sqlite";
 const FOLDER_AGENT_SCOPE_FINGERPRINT_DOMAIN: &str = "berrykeep-folder-agent-profile-v1";
@@ -194,49 +196,12 @@ impl StartupStateStore {
         let connection = self.sqlite_connection()?;
         let mut statement = connection
             .prepare(
-                "SELECT path, kind, size_bytes, modified_unix_ms
+                "SELECT path, kind, size_bytes, modified_unix_ms, NULL
                  FROM baseline_entries",
             )
             .context("failed to prepare sqlite baseline query")?;
 
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            })
-            .context("failed to read sqlite baseline rows")?;
-
-        let mut state = LocalTreeState::new();
-        for row in rows {
-            let (path, kind_code, size_bytes_i64, modified_unix_ms_i64) =
-                row.context("failed to decode sqlite baseline row")?;
-
-            let kind = match kind_code {
-                0 => LocalEntryKind::File,
-                1 => LocalEntryKind::Directory,
-                _ => bail!("invalid kind code in sqlite baseline for path={path}"),
-            };
-
-            let size_bytes = u64::try_from(size_bytes_i64)
-                .with_context(|| format!("invalid size in sqlite baseline for path={path}"))?;
-            let modified_unix_ms = u128::try_from(modified_unix_ms_i64)
-                .with_context(|| format!("invalid mtime in sqlite baseline for path={path}"))?;
-
-            state.insert(
-                path,
-                LocalEntryState {
-                    kind,
-                    size_bytes,
-                    modified_unix_ms,
-                },
-            );
-        }
-
-        Ok(state)
+        Ok(selection::read_rows(&mut statement, [])?.0)
     }
 
     pub fn load_local_baseline_hashes(&self) -> Result<BTreeMap<String, String>> {

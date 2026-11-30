@@ -2477,9 +2477,14 @@ fn remote_index_contains_path_or_descendants(remote_index: &RemoteTreeIndex, pat
     let prefix = format!("{path}/");
     remote_index
         .files
-        .iter()
-        .chain(remote_index.directories.iter())
-        .any(|entry| entry.starts_with(&prefix))
+        .range(prefix.clone()..)
+        .next()
+        .is_some_and(|entry| entry.starts_with(&prefix))
+        || remote_index
+            .directories
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|entry| entry.starts_with(&prefix))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3441,6 +3446,7 @@ fn local_entry_state_from_metadata(metadata: &fs::Metadata) -> LocalEntryState {
 
 #[cfg(test)]
 mod tests {
+    mod incremental_materialization;
     mod parent_baselines;
 
     use super::materialization::{apply_remote_snapshot_with_journal, folder_materialization_plan};
@@ -3637,14 +3643,11 @@ mod tests {
                 .push(BackendOperation::RemoveLocalPath(relative_path.to_string()));
             remove_local_state_path_and_descendants(&mut self.local_entries, relative_path);
             for parent in parent_directories(relative_path) {
-                self.local_entries.insert(
-                    parent,
-                    LocalEntryState {
-                        kind: LocalEntryKind::Directory,
-                        size_bytes: 0,
-                        modified_unix_ms: 17,
-                    },
-                );
+                if let Some(entry) = self.local_entries.get_mut(&parent)
+                    && entry.kind == LocalEntryKind::Directory
+                {
+                    entry.modified_unix_ms = 17;
+                }
             }
             Ok(())
         }

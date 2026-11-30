@@ -74,6 +74,13 @@ still requires conflict resolution; it cannot recreate that directory over the
 user's replacement. Jobs retain and recheck baseline-known parent directories
 before execution. A child-only resolution cannot authorize replacing a different
 local ancestor; restore that directory before resolving the child.
+Steady-state deltas read and reconcile only their changed local resources.
+Ancestors supply dependency and baseline context without granting deletion
+authority. Removed descendant keys must be included in directory deletion or kind
+change deltas. Baseline subtree checks use literal indexed ranges, and consumed
+deletion jobs retire atomically so a later synced recreation gets fresh work.
+An unchanged completed revision retains its dependencies as well as its frozen
+payload; adding an explicit parent marker cannot replay an old child revision.
 Successful per-path baselines are persisted incrementally; backed-off work does
 not refresh the last-success timestamp or rewrite the whole baseline.
 This includes observed implicit parent directories, even when the remote namespace

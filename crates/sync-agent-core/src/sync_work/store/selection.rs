@@ -5,7 +5,8 @@ use std::collections::{BTreeSet, HashMap};
 const WORK_SQL: &str = "SELECT w.key,w.resource,w.payload,w.dependencies
     FROM json_each(?2) requested CROSS JOIN sync_work w INDEXED BY sync_work_resource
     WHERE w.resource=requested.value AND w.scope=?1 AND w.state<>'cancelled'
-    AND (?3=0 OR w.state IN ('pending','running','conflict')) ORDER BY w.key";
+    AND (?3='all' OR (?3='active' AND w.state IN ('pending','running','conflict'))
+        OR (?3='conflict' AND w.state='conflict')) ORDER BY w.key";
 const OBSERVATIONS_SQL: &str = "SELECT p.path,p.payload
     FROM json_each(?2) requested CROSS JOIN sync_path_observations p
     WHERE p.scope=?1 AND p.path=requested.value";
@@ -23,7 +24,7 @@ impl WorkStore {
         scope: &str,
         resources: &[String],
     ) -> Result<Vec<PlannedWork>> {
-        self.read_selected_work(scope, resources, false)
+        self.read_selected_work(scope, resources, "all")
     }
 
     pub fn active_work_for_resources(
@@ -31,19 +32,27 @@ impl WorkStore {
         scope: &str,
         resources: &[String],
     ) -> Result<Vec<PlannedWork>> {
-        self.read_selected_work(scope, resources, true)
+        self.read_selected_work(scope, resources, "active")
+    }
+
+    pub fn conflicts_for_resources(
+        &self,
+        scope: &str,
+        resources: &[String],
+    ) -> Result<Vec<PlannedWork>> {
+        self.read_selected_work(scope, resources, "conflict")
     }
 
     fn read_selected_work(
         &self,
         scope: &str,
         resources: &[String],
-        active: bool,
+        selection: &str,
     ) -> Result<Vec<PlannedWork>> {
         let connection = self.lock()?;
         read_work_rows(
             &mut connection.prepare(WORK_SQL)?,
-            params![scope, selected_json(resources)?, active],
+            params![scope, selected_json(resources)?, selection],
         )
     }
 
@@ -71,7 +80,7 @@ impl WorkStore {
         let connection = self.lock()?;
         let work = connection
             .prepare(&format!("EXPLAIN QUERY PLAN {WORK_SQL}"))?
-            .query_map(params!["scope", "[\"wanted\"]", false], |row| row.get(3))?
+            .query_map(params!["scope", "[\"wanted\"]", "all"], |row| row.get(3))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let observations = connection
             .prepare(&format!("EXPLAIN QUERY PLAN {OBSERVATIONS_SQL}"))?

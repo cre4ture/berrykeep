@@ -161,6 +161,12 @@ fn resource_reconciliation_preserves_unselected_leases_conflicts_and_dependencie
         store.conflict_details("scope").unwrap()[0].reason,
         "review me"
     );
+    assert_eq!(
+        store
+            .conflicts_for_resources("scope", &["conflict".into()])
+            .unwrap(),
+        vec![op("conflict", 1)]
+    );
     assert!(
         store
             .claim_key("scope", "obsolete", 102, 50)

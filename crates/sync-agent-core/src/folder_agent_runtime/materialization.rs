@@ -1,7 +1,11 @@
 use super::*;
 use crate::sync_work::{ContentAvailability, PlannedWork, WorkResult, WorkStore, now_ms};
 use serde::{Deserialize, Serialize};
+mod planning;
 mod resolution;
+#[cfg(test)]
+pub(super) use planning::folder_materialization_plan;
+use planning::schedule_remote_snapshot;
 pub(crate) use resolution::authorize_queued_conflict;
 
 const SCOPE: &str = "folder-materialization";
@@ -102,99 +106,6 @@ pub(super) fn resolution_paths(journal: &WorkStore) -> Result<BTreeSet<String>> 
         .collect())
 }
 
-pub(super) fn folder_materialization_plan(
-    snapshot: &SyncSnapshot,
-    scope: &PathScope,
-    changed: Option<&[String]>,
-    previous_index: &RemoteTreeIndex,
-    pending: &[PlannedWork],
-) -> Result<Vec<PlannedWork>> {
-    let entries = snapshot
-        .remote
-        .iter()
-        .filter_map(|entry| {
-            scope
-                .remote_to_local(&entry.path)
-                .filter(|path| !path.is_empty())
-                .map(|path| (path, entry.clone()))
-        })
-        .collect::<BTreeMap<_, _>>();
-    let mut selected = BTreeMap::new();
-    for work in pending {
-        let work: FolderWork = serde_json::from_value(work.payload.clone())?;
-        if entries.contains_key(&work.path) || work.entry.is_none() {
-            selected.insert(work.path, work.startup);
-        }
-    }
-    match changed {
-        None => selected.extend(entries.keys().cloned().map(|path| (path, true))),
-        Some(paths) => {
-            for path in paths {
-                if let Some(path) = scope.remote_to_local(path).filter(|path| !path.is_empty()) {
-                    selected.insert(path, false);
-                }
-            }
-        }
-    }
-    // Only explicit remote diffs authorize deletion. The mutable upload-known
-    // index is not proof of absence in an authoritative remote namespace.
-    let mut work_by_path = BTreeMap::new();
-    for (path, startup) in selected {
-        let entry = entries.get(&path).cloned().or_else(|| {
-            entries
-                .keys()
-                .any(|candidate| candidate.starts_with(&format!("{path}/")))
-                .then(|| {
-                    sync_core::NamespaceEntry::directory(
-                        scope.local_to_remote(&path).unwrap_or_else(|| path.clone()),
-                    )
-                })
-        });
-        let prefix = match entry.as_ref().map(|entry| entry.kind) {
-            Some(EntryKind::Directory) => "0",
-            Some(EntryKind::File) => "1",
-            None => "2",
-        };
-        let payload = FolderWork {
-            path: path.clone(),
-            entry,
-            startup,
-            availability: ContentAvailability::Complete,
-            initial_local: None,
-            precondition_recorded: false,
-            preserve: false,
-            remote_known: remote_index_contains_path_or_descendants(previous_index, &path),
-            initial_fingerprint: None,
-            subtree: BTreeMap::new(),
-            baseline_conflict: false,
-            existing_parent_directories: Vec::new(),
-            resolution: None,
-            delete_conflict_copies: false,
-        };
-        work_by_path.insert(
-            path.clone(),
-            PlannedWork::new(
-                format!("{prefix}:{path}"),
-                path,
-                serde_json::to_value(payload)?,
-            ),
-        );
-    }
-    let keys = work_by_path
-        .iter()
-        .map(|(path, work)| (path.clone(), work.key.clone()))
-        .collect::<BTreeMap<_, _>>();
-    for (path, work) in &mut work_by_path {
-        if !work.key.starts_with("2:") {
-            work.depends_on = parent_directories(path)
-                .into_iter()
-                .filter_map(|parent| keys.get(&parent).cloned())
-                .collect();
-        }
-    }
-    Ok(work_by_path.into_values().collect())
-}
-
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_remote_snapshot<B: FolderAgentLocalBackend>(
@@ -283,235 +194,6 @@ pub(super) fn apply_remote_snapshot_with_journal<B: FolderAgentLocalBackend>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn schedule_remote_snapshot<B: FolderAgentLocalBackend>(
-    journal: &WorkStore,
-    backend: &mut B,
-    options: &FolderAgentRuntimeOptions,
-    snapshot: &SyncSnapshot,
-    changed_paths: Option<&[String]>,
-    preserve_local_files: Option<&BTreeSet<String>>,
-    state_store: Option<&StartupStateStore>,
-    scope: &PathScope,
-    remote_index: &RemoteTreeIndex,
-) -> Result<()> {
-    let active = journal.work(SCOPE)?;
-    let all = journal.all_work(SCOPE)?;
-    let mut pending = all
-        .iter()
-        .filter(|job| {
-            job.payload
-                .get("entry")
-                .is_some_and(|entry| !entry.is_null())
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    pending.extend(
-        active
-            .into_iter()
-            .filter(|job| job.payload.get("entry").is_none_or(|entry| entry.is_null())),
-    );
-    let mut work =
-        folder_materialization_plan(snapshot, scope, changed_paths, remote_index, &pending)?;
-    let previous = all
-        .into_iter()
-        .map(|item| (item.key, item.payload))
-        .collect::<BTreeMap<_, _>>();
-    let baseline = state_store
-        .map(StartupStateStore::load_local_baseline)
-        .transpose()?;
-    let baseline_hashes = state_store
-        .map(StartupStateStore::load_local_baseline_hashes)
-        .transpose()?
-        .unwrap_or_default();
-    let mut captured_tree = None;
-    let mut fingerprints: BTreeMap<String, String> = BTreeMap::new();
-    for item in &mut work {
-        let mut payload: FolderWork = serde_json::from_value(item.payload.clone())?;
-        if let Some(previous) = previous.get(&item.key) {
-            let previous_work: FolderWork = serde_json::from_value(previous.clone())?;
-            if same_remote_materialization(previous_work.entry.as_ref(), payload.entry.as_ref()) {
-                item.payload = previous.clone();
-                continue;
-            }
-        }
-        if !payload.precondition_recorded {
-            if payload.entry.is_none()
-                && let Some(baseline) = baseline.as_ref()
-            {
-                // A delayed echo of our own delete can arrive after the user
-                // creates a new local path. Absence alone grants no permission
-                // to delete it or block its upload. Retain actual prior remote
-                // or synced-baseline evidence for genuine deletion retries.
-                payload.remote_known |= baseline.contains_key(&payload.path);
-                payload.preserve |= !payload.remote_known;
-            }
-            payload.initial_local = backend.local_entry_state(options, &payload.path)?;
-            if payload
-                .initial_local
-                .as_ref()
-                .is_some_and(|entry| entry.kind == LocalEntryKind::File)
-            {
-                payload.initial_fingerprint =
-                    Some(backend.file_content_fingerprint(options, &payload.path)?);
-            }
-            // An unchanged remote echo never authorizes filesystem work. Persist
-            // that decision even when the local path still matches here: the user
-            // may edit, remove or replace it before the job is executed.
-            if payload.resolution.is_none()
-                && let Some(baseline) = baseline.as_ref()
-                && let Some(synced) = baseline.get(&payload.path)
-                && let Some(remote) = payload.entry.as_ref()
-            {
-                let same_remote_file = synced.kind == LocalEntryKind::File
-                    && remote.kind == EntryKind::File
-                    && remote
-                        .content_fingerprint
-                        .as_ref()
-                        .or(remote.content_hash.as_ref())
-                        .is_some_and(|hash| baseline_hashes.get(&payload.path) == Some(hash));
-                let same_remote_directory =
-                    synced.kind == LocalEntryKind::Directory && remote.kind == EntryKind::Directory;
-                payload.preserve |= same_remote_file || same_remote_directory;
-            }
-            if payload
-                .initial_local
-                .as_ref()
-                .is_some_and(|entry| entry.kind == LocalEntryKind::Directory)
-                && payload
-                    .entry
-                    .as_ref()
-                    .is_none_or(|entry| entry.kind != EntryKind::Directory)
-                && !payload.preserve
-            {
-                let prefix = format!("{}/", payload.path);
-                if captured_tree.is_none() {
-                    captured_tree = Some(scan_local_tree_without_status(backend, options)?);
-                }
-                for (path, state) in captured_tree
-                    .as_ref()
-                    .expect("captured tree")
-                    .range(prefix.clone()..)
-                    .take_while(|(path, _)| path.starts_with(&prefix))
-                    .map(|(path, state)| (path.clone(), state.clone()))
-                {
-                    let fingerprint = if state.kind == LocalEntryKind::File {
-                        Some(if let Some(hash) = fingerprints.get(&path) {
-                            hash.clone()
-                        } else {
-                            let hash = backend.file_content_fingerprint(options, &path)?;
-                            fingerprints.insert(path.clone(), hash.clone());
-                            hash
-                        })
-                    } else {
-                        None
-                    };
-                    payload.subtree.insert(path, (state, fingerprint));
-                }
-            }
-            payload.precondition_recorded = true;
-            if let Some(baseline) = baseline.as_ref()
-                && let Some(current) = payload.initial_local.as_ref()
-                && !payload.preserve
-            {
-                let same_kind_directory = current.kind == LocalEntryKind::Directory
-                    && payload
-                        .entry
-                        .as_ref()
-                        .is_some_and(|entry| entry.kind == EntryKind::Directory);
-                let metadata_changed =
-                    !same_kind_directory && baseline.get(&payload.path) != Some(current);
-                let content_changed = payload
-                    .initial_fingerprint
-                    .as_ref()
-                    .is_some_and(|hash| baseline_hashes.get(&payload.path) != Some(hash));
-                let subtree_changed = payload.subtree.iter().any(|(path, (state, hash))| {
-                    (if state.kind == LocalEntryKind::Directory {
-                        baseline
-                            .get(path)
-                            .is_none_or(|entry| entry.kind != LocalEntryKind::Directory)
-                    } else {
-                        baseline.get(path) != Some(state)
-                    }) || hash
-                        .as_ref()
-                        .is_some_and(|hash| baseline_hashes.get(path) != Some(hash))
-                });
-                payload.baseline_conflict = metadata_changed || content_changed || subtree_changed;
-            }
-        }
-        if payload.entry.is_some()
-            && !payload.preserve
-            && let Some(baseline) = baseline.as_ref()
-        {
-            for parent in parent_directories(&payload.path) {
-                if baseline
-                    .get(&parent)
-                    .is_some_and(|entry| entry.kind == LocalEntryKind::Directory)
-                {
-                    payload.existing_parent_directories.push(parent.clone());
-                    if backend
-                        .local_entry_state(options, &parent)?
-                        .is_none_or(|entry| entry.kind != LocalEntryKind::Directory)
-                    {
-                        payload.baseline_conflict = true;
-                    }
-                }
-            }
-        }
-        payload.preserve |= preserve_local_files.is_some_and(|paths| paths.contains(&payload.path));
-        item.payload = serde_json::to_value(payload)?;
-    }
-    journal.reconcile(SCOPE, &work)?;
-    if let Some(state) = state_store {
-        for job in journal.conflicts(SCOPE)? {
-            resolution::publish_conflict(state, &job)?;
-        }
-    }
-    Ok(())
-}
-
-/// Namespace revisions identify immutable content. Enriching cached metadata
-/// cannot grant permission to replay an old completed filesystem operation.
-fn same_remote_materialization(
-    previous: Option<&sync_core::NamespaceEntry>,
-    current: Option<&sync_core::NamespaceEntry>,
-) -> bool {
-    let (Some(previous), Some(current)) = (previous, current) else {
-        return previous.is_none() && current.is_none();
-    };
-    if previous.path != current.path
-        || previous.kind != current.kind
-        || previous.object_id != current.object_id
-        || previous.version != current.version
-    {
-        return false;
-    }
-    if previous.object_id.as_ref().is_some_and(|id| !id.is_empty())
-        && previous
-            .version
-            .as_ref()
-            .is_some_and(|revision| !revision.is_empty())
-    {
-        return true;
-    }
-    fn fingerprint(entry: &sync_core::NamespaceEntry) -> Option<&str> {
-        entry
-            .content_fingerprint
-            .as_deref()
-            .filter(|hash| !hash.is_empty())
-            .or_else(|| {
-                entry
-                    .content_hash
-                    .as_deref()
-                    .filter(|hash| !hash.is_empty())
-            })
-    }
-    match (fingerprint(previous), fingerprint(current)) {
-        (Some(previous_hash), Some(current_hash)) => previous_hash == current_hash,
-        _ => previous == current,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) fn drain_remote_work<B: FolderAgentLocalBackend>(
     journal: &WorkStore,
     backend: &mut B,
@@ -539,7 +221,8 @@ pub(super) fn drain_remote_work<B: FolderAgentLocalBackend>(
         };
         let mut work: FolderWork = serde_json::from_value(lease.work.payload.clone())?;
         let mut item_outcome = RemoteApplyOutcome::default();
-        let (result, applied) = journal.execute(&lease, || {
+        let retire = work.entry.is_none();
+        let execute = || {
             let mut conflict = false;
             let result: Result<()> = (|| {
                 if work.availability != ContentAvailability::Complete {
@@ -600,8 +283,12 @@ pub(super) fn drain_remote_work<B: FolderAgentLocalBackend>(
                         state_store,
                     )? {
                         sync_local_state_path_and_parents(
-                            backend, options, local_state.as_deref_mut(), state_store,
-                            &work.path, Some(matching.clone()),
+                            backend,
+                            options,
+                            local_state.as_deref_mut(),
+                            state_store,
+                            &work.path,
+                            Some(matching.clone()),
                         )?;
                         suppressed_uploads.insert(work.path.clone(), matching);
                         return Ok(());
@@ -772,7 +459,12 @@ pub(super) fn drain_remote_work<B: FolderAgentLocalBackend>(
                     }
                 }
             }
-        })?;
+        };
+        let (result, applied) = if retire {
+            journal.execute_and_retire(&lease, execute)
+        } else {
+            journal.execute(&lease, execute)
+        }?;
         outcome.local_mutation_attempt_count += item_outcome.local_mutation_attempt_count;
         item_outcome.local_mutation_attempt_count = 0;
         if !applied {
