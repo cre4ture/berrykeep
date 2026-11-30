@@ -7370,9 +7370,28 @@ impl BerryKeepClient {
                             return execution.finish_with_error(error);
                         }
                         ObjectReadFailure::RejectedResponse(status) => {
-                            return execution.finish_with_error(anyhow!(
-                                "server rejected object download for key={key}: {status}"
-                            ));
+                            let error =
+                                anyhow!("server rejected object download for key={key}: {status}");
+                            if RequestExecutor::classify_http_status(is_retryable_transport_status(
+                                status,
+                            )) == AttemptDisposition::RetryNextRoute
+                            {
+                                execution.record_retryable_status(
+                                    index,
+                                    &endpoint,
+                                    ClientRequestAttemptContext {
+                                        method: &Method::GET,
+                                        url: &endpoint_url,
+                                        timeout: None,
+                                        started_unix_ms,
+                                        session_pool_before,
+                                    },
+                                    status,
+                                    error,
+                                );
+                                continue;
+                            }
+                            return execution.finish_with_error(error);
                         }
                         ObjectReadFailure::InterruptedRange {
                             error,

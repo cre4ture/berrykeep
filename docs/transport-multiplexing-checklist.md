@@ -169,6 +169,9 @@ bytes, including error bodies and a full `200 OK` response during a resumed or
 partial-object range. Losing a snapshot owner during retry preserves the original
 read failure and publishes terminal diagnostics; destination errors also publish
 any preceding failed route attempts.
+Rejected 502/503/504 responses use the shared retryable-status policy to fail
+over without writing their bodies. Definitive application responses such as
+403/404/416 and a rejected `200 OK` do not penalize the transport route.
 
 Primary files:
 

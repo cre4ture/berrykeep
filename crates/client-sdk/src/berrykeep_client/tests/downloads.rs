@@ -492,6 +492,8 @@ async fn object_read_full_response_cannot_be_replayed_after_partial_output() {
 async fn rejected_range_response_does_not_contaminate_resumable_downloads() {
     for status in [
         StatusCode::NOT_FOUND,
+        StatusCode::FORBIDDEN,
+        StatusCode::RANGE_NOT_SATISFIABLE,
         StatusCode::BAD_GATEWAY,
         StatusCode::OK,
     ] {
@@ -517,6 +519,13 @@ async fn rejected_range_response_does_not_contaminate_resumable_downloads() {
         .expect("rejected download worker should finish");
         result.expect_err("the rejected range response must stop this download");
         assert!(output.is_empty());
+        if !is_retryable_transport_status(status) {
+            assert_eq!(
+                client.connection_diagnostics().endpoints[0].total_failures,
+                0,
+                "a definitive {status} response must not penalize a healthy route"
+            );
+        }
         assert!(
             fs::read(&partial).expect("partial file should remain")
                 == state.payload[..DOWNLOAD_SEGMENT_SIZE_BYTES],
@@ -726,4 +735,39 @@ async fn interrupted_range_never_appends_a_full_response_after_partial_output() 
         Err(ObjectReadFailure::RejectedResponse(StatusCode::OK))
     ));
     assert_eq!(output, b"ab");
+}
+
+#[tokio::test]
+async fn rejected_retryable_status_fails_over_without_writing_the_error_body() {
+    for status in [
+        StatusCode::BAD_GATEWAY,
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::GATEWAY_TIMEOUT,
+    ] {
+        let (primary, primary_state, primary_server) =
+            spawn_range_response_server(1, DOWNLOAD_SEGMENT_SIZE_BYTES, status).await;
+        let (fallback, fallback_state, fallback_server) = spawn_interrupted_range_server(0).await;
+        let client = BerryKeepClient::combine(vec![primary, fallback]).unwrap();
+        let mut output = Vec::new();
+        client
+            .download_with_range_requests("large.bin", None, None, &mut output)
+            .await
+            .expect("a transient HTTP status should fail over to the remaining route");
+        assert!(output == *primary_state.payload);
+        assert_eq!(
+            fallback_state.ranges.lock().await[0].0,
+            DOWNLOAD_SEGMENT_SIZE_BYTES
+        );
+        assert!(
+            client
+                .connection_diagnostics()
+                .endpoints
+                .iter()
+                .flat_map(|endpoint| &endpoint.recent_attempts)
+                .any(|attempt| attempt.outcome == "failure"
+                    && attempt.status_code == Some(status.as_u16()))
+        );
+        primary_server.abort();
+        fallback_server.abort();
+    }
 }
