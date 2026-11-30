@@ -204,12 +204,11 @@ async fn commit_records(
             }
         }
         for peer in cluster.peer_candidates() {
-            if peer.node_id != state.node_id {
-                if next.has_retirements()
-                    && (!next.supports(peer.node_id) || !next.peer_is_current(peer.node_id))
-                {
-                    cluster.require_membership_sync(peer.node_id);
-                }
+            if peer.node_id != state.node_id
+                && next.has_retirements()
+                && (!next.supports(peer.node_id) || !next.peer_is_current(peer.node_id))
+            {
+                cluster.require_membership_sync(peer.node_id);
             }
         }
         if !cluster.is_retired(state.node_id)
