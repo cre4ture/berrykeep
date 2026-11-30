@@ -76,16 +76,17 @@ Purpose: fast bootstrap for coding sessions without replaying full tool/chat his
 - Configured rendezvous WebSocket connections combine platform and configured private roots,
   matching HTTP trust for mixed public/private services. Direct connections retain
   their configured CA scope, with or without a stable node identity. Relay ticket
-  URLs gain platform trust only when their origin matches a locally configured
-  rendezvous endpoint; other ticket URLs retain the configured CA scope.
+  URLs gain platform trust only when their origin matches the effective rendezvous
+  configuration, including authenticated cluster-managed contact lists; other
+  ticket URLs retain the configured CA scope.
 - Public wake and tunnel connector APIs retain the supplied CA scope; only the
   configured rendezvous client opts into mixed trust.
 - WebSocket TLS setup runs on blocking workers and shares a parsed platform-root
-  snapshot for the process lifetime; private CA changes are applied per connection.
+  snapshot refreshed every five minutes; private CA changes apply per connection.
   The web-service proxy reuses the exported transport helper instead of a separate cache.
-  Unavailable and partially loaded platform stores retry after five minutes,
-  bounding scans and warnings. Cache poisoning is recoverable. Restart after
-  changing a complete platform-root snapshot.
+  All snapshots expire after five minutes, bounding scans and warnings while
+  applying platform CA changes. OS reads run outside the shared cache lock;
+  cache poisoning is recoverable.
 - Platform loader errors or zero usable roots emit a warning while a configured
   private CA remains usable. Ignored entries in a usable store are debug diagnostics.
 - Quick validation: `cargo +stable test -p transport-sdk -p server-node-sdk --lib`.

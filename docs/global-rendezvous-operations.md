@@ -29,18 +29,21 @@ roots plus any configured private rendezvous CA. This allows a node to use priva
 services and public CA-signed global services together while still checking each
 service's hostname or IP address. Direct connections retain their configured CA
 scope, with or without a stable node identity. Relay tunnel connections combine
-platform and private roots only for locally configured rendezvous origins. Other
+platform and private roots only for origins in the client's effective rendezvous
+configuration. This includes local seed URLs and authenticated cluster-managed
+contact lists. Cluster-managed updates are trusted configuration and can add
+origins with platform trust. Other
 relay URLs supplied by a ticket retain the configured CA scope. Origin matching
 normalizes HTTP/WebSocket scheme pairs and default ports, and does not grant
 trust to different hosts, ports, or scheme downgrades.
 
-WebSocket TLS setup runs on blocking workers. Connections share the first complete
-parsed platform-root snapshot for the process lifetime, so restart the process
-after changing an already complete platform store. Configured private CA changes
-still apply to new connections immediately. Unavailable or partially loaded
-platform stores are cached for five minutes before retrying, bounding repeated
-scans and warnings while still picking up repairs without a restart. Readable
-roots from a partial load remain usable during that interval.
+WebSocket TLS setup runs on blocking workers. Transport and web-service proxy
+connections share platform-root snapshots for at most five minutes, so platform
+CA additions and withdrawals take effect without a process restart. Configured
+private CA changes apply to new connections immediately. Unavailable or partially
+loaded stores use the same retry interval; readable roots remain usable during
+that interval. OS reads happen outside the cache lock, allowing other connections
+to load roots if one read stalls.
 
 Platform loader errors or zero usable platform roots produce a warning with
 certificate and error counts. Ignored certificates in an otherwise usable store

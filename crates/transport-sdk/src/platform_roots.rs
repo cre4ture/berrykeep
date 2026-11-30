@@ -3,7 +3,7 @@ use rustls::RootCertStore;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const UNAVAILABLE_STORE_RETRY_DELAY: Duration = Duration::from_secs(5 * 60);
+const PLATFORM_ROOT_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 
 static PLATFORM_ROOTS: PlatformRootCache = PlatformRootCache {
     roots: Mutex::new(None),
@@ -16,7 +16,7 @@ struct PlatformRootCache {
 
 struct CachedPlatformRoots {
     roots: RootCertStore,
-    retry_at: Option<Instant>,
+    expires_at: Instant,
 }
 
 impl PlatformRootCache {
@@ -24,35 +24,55 @@ impl PlatformRootCache {
         &self,
         load_native_certs: impl FnOnce() -> rustls_native_certs::CertificateResult,
     ) -> Result<RootCertStore> {
-        self.load_at(Instant::now(), load_native_certs)
+        self.load_with_clock(Instant::now, load_native_certs)
     }
 
+    #[cfg(test)]
     fn load_at(
         &self,
         now: Instant,
         load_native_certs: impl FnOnce() -> rustls_native_certs::CertificateResult,
     ) -> Result<RootCertStore> {
-        // Entries are assigned only after a complete load. A loader or logging
-        // panic leaves the previous snapshot intact, so poisoning is recoverable.
+        self.load_with_clock(|| now, load_native_certs)
+    }
+
+    fn load_with_clock(
+        &self,
+        clock: impl Fn() -> Instant,
+        load_native_certs: impl FnOnce() -> rustls_native_certs::CertificateResult,
+    ) -> Result<RootCertStore> {
+        let now = clock();
+        {
+            let cached = self
+                .roots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = cached.as_ref()
+                && now < entry.expires_at
+            {
+                return Ok(entry.roots.clone());
+            }
+        }
+
+        // OS and logging calls must not hold the shared cache lock. Another
+        // connection can make progress even if one platform-store read stalls.
+        let roots = parse_native_roots(load_native_certs());
+        let loaded_at = clock();
         let mut cached = self
             .roots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = cached.as_ref()
-            && entry.retry_at.is_none_or(|retry_at| now < retry_at)
+            && loaded_at < entry.expires_at
         {
             return Ok(entry.roots.clone());
         }
-        let native = load_native_certs();
-        let native_store_incomplete = !native.errors.is_empty();
-        let roots = parse_native_roots(native);
-        // A missing platform bundle is normal on private-only minimal images.
-        // Bound repeated scans and warnings while still detecting later repairs.
-        let retry_at = (roots.is_empty() || native_store_incomplete)
-            .then_some(now + UNAVAILABLE_STORE_RETRY_DELAY);
+        // Prefer a fresh snapshot published by a racing load above. Start the
+        // TTL after I/O completes, and refresh healthy stores too so withdrawals
+        // and platform-store repairs take effect without a process restart.
         *cached = Some(CachedPlatformRoots {
             roots: roots.clone(),
-            retry_at,
+            expires_at: loaded_at + PLATFORM_ROOT_CACHE_TTL,
         });
         Ok(roots)
     }
@@ -60,11 +80,11 @@ impl PlatformRootCache {
 
 /// Returns platform trust roots from the shared process cache.
 ///
-/// Unavailable or partially loaded stores are retried after five minutes while
-/// their readable roots remain usable. An empty snapshot allows callers to
-/// retain their configured private CA fallback.
-/// The first load and retry can perform blocking OS I/O; async callers should
-/// call this from a blocking worker. Restart to reload an already complete store.
+/// All snapshots expire after five minutes, including unavailable and partially
+/// loaded stores. Readable roots remain usable during that interval; an empty
+/// snapshot allows callers to retain their configured private CA fallback.
+/// Loading and refreshing perform blocking OS I/O outside the cache lock, so
+/// async callers should call this from a blocking worker.
 pub fn platform_root_certificates() -> Result<RootCertStore> {
     PLATFORM_ROOTS.load(rustls_native_certs::load_native_certs)
 }
@@ -116,7 +136,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_connections_load_platform_roots_once() {
+    fn concurrent_connections_share_cached_platform_roots() {
         let cache = PlatformRootCache::default();
         let loads = AtomicUsize::new(0);
         let cert = test_ca();
@@ -137,7 +157,14 @@ mod tests {
                 assert_eq!(task.join().unwrap().len(), 1);
             }
         });
-        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert!((1..=4).contains(&loads.load(Ordering::SeqCst)));
+        assert_eq!(
+            cache
+                .load(|| panic!("a published snapshot must be reused"))
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -151,7 +178,7 @@ mod tests {
                 .is_empty()
         );
         let roots = cache
-            .load_at(now + UNAVAILABLE_STORE_RETRY_DELAY, || {
+            .load_at(now + PLATFORM_ROOT_CACHE_TTL, || {
                 native_certificates(test_ca())
             })
             .unwrap();
@@ -178,7 +205,7 @@ mod tests {
         assert!(
             cache
                 .load_at(
-                    now + UNAVAILABLE_STORE_RETRY_DELAY - Duration::from_nanos(1),
+                    now + PLATFORM_ROOT_CACHE_TTL - Duration::from_nanos(1),
                     || panic!("a cached failure must not repeat its scan or warning")
                 )
                 .unwrap()
@@ -215,7 +242,7 @@ mod tests {
         assert_eq!(initial.len(), 1, "readable roots must remain usable");
         cache
             .load_at(
-                now + UNAVAILABLE_STORE_RETRY_DELAY - Duration::from_nanos(1),
+                now + PLATFORM_ROOT_CACHE_TTL - Duration::from_nanos(1),
                 || panic!("partial stores must also respect the retry delay"),
             )
             .unwrap();
@@ -223,7 +250,7 @@ mod tests {
         let repaired_ca = test_ca();
         let repaired = parse_native_roots(native_certificates(repaired_ca.clone()));
         let healed = cache
-            .load_at(now + UNAVAILABLE_STORE_RETRY_DELAY, || {
+            .load_at(now + PLATFORM_ROOT_CACHE_TTL, || {
                 native_certificates(repaired_ca)
             })
             .unwrap();
@@ -232,9 +259,74 @@ mod tests {
             "the partial snapshot must be replaced after the retry delay"
         );
         cache
-            .load_at(now + UNAVAILABLE_STORE_RETRY_DELAY * 2, || {
-                panic!("a healthy repaired snapshot should remain cached")
+            .load_at(
+                now + PLATFORM_ROOT_CACHE_TTL * 2 - Duration::from_nanos(1),
+                || panic!("a healthy repaired snapshot should remain cached within its TTL"),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn platform_cache_slow_load_does_not_block_other_connections() {
+        let cache = std::sync::Arc::new(PlatformRootCache::default());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let slow_cache = cache.clone();
+        let slow = std::thread::spawn(move || {
+            slow_cache.load(|| {
+                started_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+                native_certificates(test_ca())
+            })
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let fast = std::thread::spawn(move || {
+            ready_tx
+                .send(cache.load(|| native_certificates(test_ca())))
+                .unwrap();
+        });
+        let ready = ready_rx.recv_timeout(Duration::from_secs(5));
+        release_tx.send(()).unwrap();
+        let slow_roots = slow.join().unwrap().unwrap();
+        fast.join().unwrap();
+        let fast_roots = ready
+            .expect("one blocked OS read must not stall other connections")
+            .unwrap();
+        assert!(
+            slow_roots.roots[0].subject_public_key_info
+                == fast_roots.roots[0].subject_public_key_info,
+            "a late load must reuse the already published fresh snapshot"
+        );
+    }
+
+    #[test]
+    fn platform_cache_refreshes_complete_stores_and_observes_root_removal() {
+        let cache = PlatformRootCache::default();
+        let now = Instant::now();
+        let initial = cache
+            .load_at(now, || native_certificates(test_ca()))
+            .unwrap();
+        let replacement = cache
+            .load_at(now + PLATFORM_ROOT_CACHE_TTL, || {
+                native_certificates(test_ca())
             })
             .unwrap();
+        assert!(
+            initial.roots[0].subject_public_key_info
+                != replacement.roots[0].subject_public_key_info,
+            "a complete platform snapshot must refresh after its TTL"
+        );
+        let removed = cache
+            .load_at(
+                now + PLATFORM_ROOT_CACHE_TTL * 2,
+                rustls_native_certs::CertificateResult::default,
+            )
+            .unwrap();
+        assert!(
+            removed.is_empty(),
+            "withdrawn platform roots must not remain trusted indefinitely"
+        );
     }
 }
