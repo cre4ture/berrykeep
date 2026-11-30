@@ -29,6 +29,9 @@ use tokio::fs;
 use tokio::sync::Mutex;
 use tokio_rustls::TlsConnector;
 
+#[path = "membership_sync_tests.rs"]
+mod membership_sync_tests;
+
 #[test]
 fn direct_quic_relay_urls_are_trimmed_and_deduplicated() {
     assert_eq!(

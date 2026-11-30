@@ -18,6 +18,10 @@ pub(crate) struct NodeRetirement {
     pub target_node_id: NodeId,
     pub initiated_by_node_id: NodeId,
     pub request_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quic_endpoint_ids: Vec<String>,
     pub actor: String,
     pub reason: String,
     pub created_at_unix: u64,
@@ -63,6 +67,15 @@ impl MembershipRecord {
                     || record.reason.trim().is_empty()
                     || record.reason.len() > MAX_REASON_BYTES
                     || record.actor.len() > 256
+                    || record
+                        .hostname
+                        .as_ref()
+                        .is_some_and(|hostname| hostname.len() > 1024)
+                    || record.quic_endpoint_ids.len() > 16
+                    || record
+                        .quic_endpoint_ids
+                        .iter()
+                        .any(|endpoint| endpoint.is_empty() || endpoint.len() > 128)
                     || record.target_node_id == record.initiated_by_node_id
                 {
                     bail!("invalid retirement record");
@@ -92,6 +105,7 @@ impl MembershipRecord {
 pub(crate) struct MembershipState {
     cluster_id: ClusterId,
     records: BTreeMap<String, MembershipRecord>,
+    digest: String,
 }
 
 impl MembershipState {
@@ -99,6 +113,7 @@ impl MembershipState {
         Self {
             cluster_id,
             records: BTreeMap::new(),
+            digest: blake3::hash(b"{}").to_hex().to_string(),
         }
     }
 
@@ -116,22 +131,47 @@ impl MembershipState {
                 pending.insert(key, record.clone());
             }
         }
-        let changed = !pending.is_empty();
+        if pending.is_empty() {
+            return Ok(false);
+        }
+        // Hash a canonical, sorted view before mutating the state. Each record is immutable.
+        let mut merged: BTreeMap<_, _> = self.records.iter().collect();
+        merged.extend(pending.iter());
+        let digest = blake3::hash(&serde_json::to_vec(&merged)?)
+            .to_hex()
+            .to_string();
+        drop(merged);
         self.records.extend(pending);
-        Ok(changed)
+        self.digest = digest;
+        Ok(true)
     }
 
     pub fn records(&self) -> Vec<MembershipRecord> {
         self.records.values().cloned().collect()
     }
-    pub fn retirements(&self) -> Vec<NodeRetirement> {
+    pub fn digest(&self) -> String {
+        self.digest.clone()
+    }
+
+    fn retirement_records(&self) -> impl Iterator<Item = &NodeRetirement> {
         self.records
-            .values()
-            .filter_map(|record| match record {
-                MembershipRecord::Retirement(value) => Some(value.clone()),
+            .range("retirement/".to_string()..)
+            .take_while(|(key, _)| key.starts_with("retirement/"))
+            .filter_map(|(_, record)| match record {
+                MembershipRecord::Retirement(value) => Some(value),
                 _ => None,
             })
-            .collect()
+    }
+
+    pub fn retirements(&self) -> Vec<NodeRetirement> {
+        self.retirement_records().cloned().collect()
+    }
+    pub fn has_retirements(&self) -> bool {
+        self.retirement_records().next().is_some()
+    }
+    pub fn peer_is_current(&self, node_id: NodeId) -> bool {
+        self.retirement_records()
+            .all(|record| self.applied_by(record.retirement_id, node_id))
     }
     pub fn retired_nodes(&self) -> Vec<NodeId> {
         self.retirements()
@@ -163,6 +203,8 @@ mod tests {
             target_node_id: target,
             initiated_by_node_id: NodeId::new_v4(),
             request_id: Uuid::new_v4(),
+            hostname: None,
+            quic_endpoint_ids: Vec::new(),
             actor: "test-admin".into(),
             reason: "Disk failed permanently".into(),
             created_at_unix: 123,
@@ -181,6 +223,7 @@ mod tests {
         let mut right = MembershipState::new(cluster);
         right.merge(&[b, a]).unwrap();
         assert_eq!(left.records(), right.records());
+        assert_eq!(left.digest(), right.digest());
         assert_eq!(left.retired_nodes(), vec![target]);
     }
 
@@ -190,6 +233,7 @@ mod tests {
         let original = retirement(cluster, NodeId::new_v4());
         let mut state = MembershipState::new(cluster);
         state.merge(&[original.clone()]).unwrap();
+        let digest = state.digest();
         let mut conflict = original.clone();
         let MembershipRecord::Retirement(record) = &mut conflict else {
             unreachable!()
@@ -198,6 +242,7 @@ mod tests {
         let next = retirement(cluster, NodeId::new_v4());
         assert!(state.merge(&[next, conflict]).is_err());
         assert_eq!(state.records(), vec![original]);
+        assert_eq!(state.digest(), digest);
         assert!(
             state
                 .merge(&[retirement(ClusterId::new_v4(), NodeId::new_v4())])

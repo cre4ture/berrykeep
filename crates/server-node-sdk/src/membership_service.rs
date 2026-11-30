@@ -10,6 +10,7 @@ pub(crate) struct MembershipRuntime {
     pub state: Arc<Mutex<MembershipState>>,
     pub notify: Arc<Notify>,
     pub repair_notify: Arc<Notify>,
+    pub generation: Arc<AtomicU64>,
 }
 
 impl MembershipRuntime {
@@ -18,6 +19,7 @@ impl MembershipRuntime {
             state: Arc::new(Mutex::new(state)),
             notify: Arc::new(Notify::new()),
             repair_notify: Arc::new(Notify::new()),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -151,6 +153,7 @@ async fn commit_records(
     if delta.is_empty() {
         return Ok(false);
     }
+    let peer_applied = delta.iter().any(|record| matches!(record, MembershipRecord::Applied { node_id, .. } if *node_id != state.node_id));
     let added_retirement = delta
         .iter()
         .any(|record| matches!(record, MembershipRecord::Retirement(_)));
@@ -162,13 +165,19 @@ async fn commit_records(
     persister.persist(&delta).await?;
     {
         let mut cluster = state.cluster.lock().await;
-        for node_id in next.retired_nodes() {
-            cluster.retire_node(node_id);
+        for record in &delta {
+            if let MembershipRecord::Retirement(retirement) = record {
+                cluster.retire_node(retirement.target_node_id);
+            }
         }
     }
     *current = next;
     state.membership.notify.notify_one();
+    if peer_applied {
+        state.membership.repair_notify.notify_one();
+    }
     if added_retirement {
+        state.membership.generation.fetch_add(1, Ordering::SeqCst);
         if let Err(error) = persist_cluster_topology_state(state).await {
             warn!(%error, "retirement is durable; derived topology persistence will be rebuilt on restart");
         }
@@ -181,8 +190,15 @@ pub(crate) async fn apply_records(
     state: &ServerState,
     records: &[MembershipRecord],
 ) -> Result<bool> {
-    let mut current = state.membership.state.lock().await;
-    commit_records(state, &mut current, records).await
+    // A disconnected request must not cancel publication after the database commits.
+    let state = state.clone();
+    let records = records.to_vec();
+    tokio::spawn(async move {
+        let mut current = state.membership.state.lock().await;
+        commit_records(&state, &mut current, &records).await
+    })
+    .await
+    .context("membership apply task failed")?
 }
 
 async fn status_locked(
@@ -214,6 +230,20 @@ async fn status_locked(
 }
 
 pub(crate) async fn create_retirement(
+    state: &ServerState,
+    node_id: NodeId,
+    request: &RetireRequest,
+    actor: &str,
+) -> std::result::Result<RetirementStatus, RetirementError> {
+    let state = state.clone();
+    let request = request.clone();
+    let actor = actor.to_owned();
+    tokio::spawn(async move { create_retirement_inner(&state, node_id, &request, &actor).await })
+        .await
+        .map_err(|error| RetirementError::from(anyhow!(error)))?
+}
+
+async fn create_retirement_inner(
     state: &ServerState,
     node_id: NodeId,
     request: &RetireRequest,
@@ -254,7 +284,7 @@ pub(crate) async fn create_retirement(
     {
         return Ok(status_locked(state, &membership, record).await);
     }
-    {
+    let (hostname, quic_endpoint_ids) = {
         let mut cluster = state.cluster.lock().await;
         if cluster.is_retired(state.node_id) {
             return Err(RetirementError::new(
@@ -284,7 +314,18 @@ pub(crate) async fn create_retirement(
                 "All other known members must support membership retirement; upgrade them and wait for membership synchronization",
             ));
         }
-    }
+        (
+            target.hostname.clone(),
+            target
+                .reachability
+                .peer_direct_candidates
+                .iter()
+                .filter(|candidate| candidate.kind == CandidateKind::DirectQuic)
+                .filter_map(|candidate| endpoint_id_from_candidate(candidate).ok())
+                .take(16)
+                .collect(),
+        )
+    };
     let retirement = NodeRetirement {
         schema_version: 1,
         retirement_id: Uuid::new_v4(),
@@ -292,6 +333,8 @@ pub(crate) async fn create_retirement(
         target_node_id: node_id,
         initiated_by_node_id: state.node_id,
         request_id: request.idempotency_key,
+        hostname,
+        quic_endpoint_ids,
         actor: actor.chars().take(128).collect(),
         reason: request.reason.trim().to_string(),
         created_at_unix: unix_ts(),

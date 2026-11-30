@@ -8042,6 +8042,8 @@ async fn membership_ledger_is_append_only_atomic_and_restart_safe_impl(
         target_node_id: uuid::Uuid::new_v4(),
         initiated_by_node_id: uuid::Uuid::new_v4(),
         request_id: uuid::Uuid::new_v4(),
+        hostname: None,
+        quic_endpoint_ids: Vec::new(),
         actor: "admin".into(),
         reason: "Host destroyed".into(),
         created_at_unix: 10,
