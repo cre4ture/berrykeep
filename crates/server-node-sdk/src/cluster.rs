@@ -237,6 +237,7 @@ pub struct ClusterSummary {
 }
 
 pub struct ClusterService {
+    pending_nodes: HashMap<NodeId, NodeDescriptor>,
     retired_nodes: Arc<RwLock<HashSet<NodeId>>>,
     local_node: NodeId,
     heartbeat_timeout_secs: u64,
@@ -251,6 +252,7 @@ pub struct ClusterService {
 impl ClusterService {
     pub fn new(local_node: NodeId, policy: ReplicationPolicy, heartbeat_timeout_secs: u64) -> Self {
         Self {
+            pending_nodes: HashMap::new(),
             retired_nodes: Arc::new(RwLock::new(HashSet::new())),
             local_node,
             heartbeat_timeout_secs,
@@ -335,17 +337,37 @@ impl ClusterService {
         if self.is_retired(descriptor.node_id) {
             return false;
         }
-        if let Some(existing) = self.nodes.get(&descriptor.node_id)
+        if let Some(existing) = self
+            .nodes
+            .get(&descriptor.node_id)
+            .or_else(|| self.pending_nodes.get(&descriptor.node_id))
             && descriptor.storage_stats.is_none()
         {
             descriptor.storage_stats = existing.storage_stats.clone();
         }
-        let changed = self.nodes.get(&descriptor.node_id).is_none_or(|existing| {
-            Self::node_descriptor_changed_for_persistence(existing, &descriptor)
-        });
+        let changed = self
+            .nodes
+            .get(&descriptor.node_id)
+            .or_else(|| self.pending_nodes.get(&descriptor.node_id))
+            .is_none_or(|existing| {
+                Self::node_descriptor_changed_for_persistence(existing, &descriptor)
+            });
         descriptor.last_heartbeat_unix = unix_ts();
         descriptor.status = NodeStatus::Online;
-        self.nodes.insert(descriptor.node_id, descriptor);
+        if descriptor.node_id != self.local_node
+            && !self.nodes.contains_key(&descriptor.node_id)
+            && !self
+                .retired_nodes
+                .read()
+                .unwrap_or_else(|err| err.into_inner())
+                .is_empty()
+        {
+            descriptor.status = NodeStatus::Offline;
+            self.pending_nodes.insert(descriptor.node_id, descriptor);
+        } else {
+            self.pending_nodes.remove(&descriptor.node_id);
+            self.nodes.insert(descriptor.node_id, descriptor);
+        }
         changed
     }
 
@@ -357,12 +379,80 @@ impl ClusterService {
             if descriptor.node_id != self.local_node {
                 descriptor.status = NodeStatus::Offline;
             }
-            self.nodes.insert(descriptor.node_id, descriptor);
+            if descriptor.node_id != self.local_node
+                && !self
+                    .retired_nodes
+                    .read()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .is_empty()
+            {
+                self.nodes.remove(&descriptor.node_id);
+                self.pending_nodes.insert(descriptor.node_id, descriptor);
+            } else {
+                self.pending_nodes.remove(&descriptor.node_id);
+                self.nodes.insert(descriptor.node_id, descriptor);
+            }
         }
     }
 
+    pub fn peer_candidates(&self) -> Vec<NodeDescriptor> {
+        let mut nodes: Vec<_> = self
+            .nodes
+            .values()
+            .chain(self.pending_nodes.values())
+            .cloned()
+            .collect();
+        nodes.sort_by_key(|node| node.node_id);
+        nodes
+    }
+
+    pub fn mark_membership_synced(&mut self, node_id: NodeId) {
+        if self.is_retired(node_id) {
+            return;
+        }
+        if let Some(mut node) = self.pending_nodes.remove(&node_id) {
+            node.status = NodeStatus::Online;
+            node.last_heartbeat_unix = unix_ts();
+            self.nodes.insert(node_id, node);
+        }
+    }
+
+    pub fn retirement_impact(&self, node_id: NodeId) -> (usize, usize) {
+        let subjects: HashSet<_> = self
+            .replica_subjects_by_node
+            .get(&node_id)
+            .into_iter()
+            .flatten()
+            .chain(
+                self.available_subjects_by_node
+                    .get(&node_id)
+                    .into_iter()
+                    .flatten(),
+            )
+            .collect();
+        let without_online_source = subjects
+            .iter()
+            .filter(|subject| {
+                !self
+                    .available_by_key
+                    .get(**subject)
+                    .into_iter()
+                    .flatten()
+                    .any(|other| {
+                        *other != node_id
+                            && self
+                                .nodes
+                                .get(other)
+                                .is_some_and(|node| node.status == NodeStatus::Online)
+                    })
+            })
+            .count();
+        (subjects.len(), without_online_source)
+    }
+
     pub fn remove_node(&mut self, node_id: NodeId) -> bool {
-        let removed = self.nodes.remove(&node_id).is_some();
+        let removed =
+            self.nodes.remove(&node_id).is_some() | self.pending_nodes.remove(&node_id).is_some();
 
         if let Some(subjects) = self.replica_subjects_by_node.remove(&node_id) {
             for subject in subjects {
@@ -472,7 +562,7 @@ impl ClusterService {
     }
 
     pub fn export_nodes(&self) -> Vec<NodeDescriptor> {
-        self.list_nodes()
+        self.peer_candidates()
     }
 
     pub fn summary(&self) -> ClusterSummary {
@@ -484,15 +574,16 @@ impl ClusterService {
 
         ClusterSummary {
             local_node_id: self.local_node,
-            total_nodes: self.nodes.len(),
+            total_nodes: self.nodes.len() + self.pending_nodes.len(),
             online_nodes,
-            offline_nodes: self.nodes.len().saturating_sub(online_nodes),
+            offline_nodes: (self.nodes.len() + self.pending_nodes.len())
+                .saturating_sub(online_nodes),
             policy: self.policy.clone(),
         }
     }
 
     pub fn metadata_commit_quorum_size(&self) -> usize {
-        let total = self.nodes.len();
+        let total = self.nodes.len() + self.pending_nodes.len();
         if total == 0 {
             return 0;
         }
@@ -724,6 +815,7 @@ impl ClusterService {
             .into_iter()
             .flatten()
             .copied()
+            .filter(|node_id| !self.pending_nodes.contains_key(node_id))
             .collect()
     }
 
@@ -872,7 +964,8 @@ impl ReplicationPlanSnapshot {
         let retired = self
             .retired_nodes
             .read()
-            .unwrap_or_else(|err| err.into_inner()).clone();
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
         let nodes = self
             .nodes
             .iter()
@@ -2141,6 +2234,8 @@ mod tests {
         svc.register_node(mk_node(local, "dc-b", "rack-b", 800));
         svc.register_node(descriptor.clone());
         svc.note_replica("file@version", dead);
+        let old_placement = svc.placement_snapshot();
+        let old_plan = svc.replication_plan_snapshot(&["file@version".into()]);
         svc.retire_node(dead);
         assert!(svc.is_retired(dead));
         assert!(!svc.register_node(descriptor.clone()));
@@ -2160,6 +2255,48 @@ mod tests {
         );
         assert_eq!(svc.summary().total_nodes, 1);
         assert_eq!(svc.metadata_commit_quorum_size(), 1);
+        assert!(
+            !old_placement
+                .placement_for_key_with_offline_grace("file", unix_ts(), u64::MAX)
+                .selected_nodes
+                .contains(&dead)
+        );
+        assert!(
+            !old_plan.plan().items.iter().any(
+                |item| item.current_nodes.contains(&dead) || item.desired_nodes.contains(&dead)
+            )
+        );
+    }
+
+    #[test]
+    fn retirement_gates_restored_and_discovered_nodes_until_membership_catchup() {
+        let local = NodeId::new_v4();
+        let peer = NodeId::new_v4();
+        let mut svc = ClusterService::new(local, ReplicationPolicy::default(), 60);
+        svc.register_node(mk_node(local, "dc", "rack", 100));
+        svc.retire_node(NodeId::new_v4());
+        svc.register_node(mk_node(peer, "dc", "rack", 100));
+        svc.note_replica("file", peer);
+        assert!(svc.node(peer).is_none());
+        assert!(
+            svc.peer_candidates()
+                .iter()
+                .any(|node| node.node_id == peer)
+        );
+        assert_eq!(
+            svc.metadata_commit_quorum_size(),
+            2,
+            "pending catch-up must not shrink quorum membership"
+        );
+        assert!(!svc.placement_for_key("file").selected_nodes.contains(&peer));
+        assert!(
+            !svc.replication_plan(&["file".into()])
+                .items
+                .iter()
+                .any(|item| item.current_nodes.contains(&peer))
+        );
+        svc.mark_membership_synced(peer);
+        assert!(svc.placement_for_key("file").selected_nodes.contains(&peer));
     }
 
     #[test]

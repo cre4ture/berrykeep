@@ -20701,9 +20701,13 @@ async fn build_test_state(
     }
 
     let (namespace_change_tx, _) = tokio::sync::watch::channel(0);
+    let cluster_id = uuid::Uuid::now_v7();
     let state = ServerState {
+        membership: super::membership_service::MembershipRuntime::new(
+            super::membership::MembershipState::new(cluster_id),
+        ),
         managed_paths: super::ManagedPaths::from_data_dir(root.clone()),
-        cluster_id: uuid::Uuid::now_v7(),
+        cluster_id,
         node_id: local_node_id,
         node_hostname: None,
         store: store.clone(),
@@ -20909,6 +20913,181 @@ async fn build_test_state(
     }
 
     state
+}
+
+#[tokio::test]
+async fn retirement_api_persists_before_ack_and_rejects_conflicting_retries() {
+    let state = build_test_state(1, false, MainTestBackend::Sqlite).await;
+    let dead = NodeId::new_v4();
+    {
+        let mut cluster = state.cluster.lock().await;
+        let mut descriptor = cluster.list_nodes()[0].clone();
+        descriptor.node_id = dead;
+        descriptor.status = cluster::NodeStatus::Offline;
+        cluster.import_nodes(vec![descriptor]);
+        cluster.note_replica("only-copy@v1", dead);
+    }
+    let request = super::membership_service::RetireRequest {
+        reason: "Machine permanently lost".into(),
+        confirm_node_id: dead,
+        idempotency_key: uuid::Uuid::new_v4(),
+    };
+    let result = super::membership_service::create_retirement(&state, dead, &request, "test-admin")
+        .await
+        .unwrap();
+    assert!(result.applied_locally);
+    assert!(result.pending_nodes.is_empty());
+    assert!(state.cluster.lock().await.is_retired(dead));
+    let records = super::read_store(&state, "test.retirement.persisted")
+        .await
+        .load_membership_records()
+        .await
+        .unwrap();
+    let mut durable = super::membership::MembershipState::new(state.cluster_id);
+    durable.merge(&records).unwrap();
+    assert!(durable.retired_nodes().contains(&dead));
+    let retry = super::membership_service::create_retirement(&state, dead, &request, "test-admin")
+        .await
+        .unwrap();
+    assert_eq!(
+        result.retirement.retirement_id,
+        retry.retirement.retirement_id
+    );
+    let mut conflict = request;
+    conflict.reason = "Different intent".into();
+    assert_eq!(
+        super::membership_service::create_retirement(&state, dead, &conflict, "test-admin")
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::CONFLICT
+    );
+    cleanup_test_state(&state).await;
+}
+
+#[tokio::test]
+async fn retirement_api_rejects_online_self_unknown_and_unsupported_survivors() {
+    let state = build_test_state(1, false, MainTestBackend::Sqlite).await;
+    for target in [state.node_id, NodeId::new_v4()] {
+        let request = super::membership_service::RetireRequest {
+            reason: "Permanent removal".into(),
+            confirm_node_id: target,
+            idempotency_key: uuid::Uuid::new_v4(),
+        };
+        let error = super::membership_service::create_retirement(&state, target, &request, "admin")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.status,
+            if target == state.node_id {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::NOT_FOUND
+            }
+        );
+    }
+    let (dead, survivor) = (NodeId::new_v4(), NodeId::new_v4());
+    {
+        let mut cluster = state.cluster.lock().await;
+        let mut descriptor = cluster.list_nodes()[0].clone();
+        descriptor.node_id = dead;
+        cluster.register_node(descriptor.clone());
+        let request = super::membership_service::RetireRequest {
+            reason: "Lost".into(),
+            confirm_node_id: dead,
+            idempotency_key: uuid::Uuid::new_v4(),
+        };
+        drop(cluster);
+        assert_eq!(
+            super::membership_service::create_retirement(&state, dead, &request, "admin")
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::CONFLICT
+        );
+        descriptor.status = cluster::NodeStatus::Offline;
+        let mut cluster = state.cluster.lock().await;
+        cluster.import_nodes(vec![descriptor.clone()]);
+        descriptor.node_id = survivor;
+        cluster.register_node(descriptor);
+    }
+    let request = super::membership_service::RetireRequest {
+        reason: "Lost".into(),
+        confirm_node_id: dead,
+        idempotency_key: uuid::Uuid::new_v4(),
+    };
+    let error = super::membership_service::create_retirement(&state, dead, &request, "admin")
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, StatusCode::CONFLICT);
+    assert!(error.message.contains("support"));
+    cleanup_test_state(&state).await;
+}
+
+#[tokio::test]
+async fn retirement_api_requires_admin_and_same_origin_browser_requests() {
+    let mut state = build_test_state(1, false, MainTestBackend::Sqlite).await;
+    state.access.admin_control.admin_token = Some("retirement-admin-secret".into());
+    let dead = NodeId::new_v4();
+    {
+        let mut cluster = state.cluster.lock().await;
+        let mut descriptor = cluster.list_nodes()[0].clone();
+        descriptor.node_id = dead;
+        cluster.import_nodes(vec![descriptor]);
+    }
+    let request = super::membership_service::RetireRequest {
+        reason: "Permanently failed".into(),
+        confirm_node_id: dead,
+        idempotency_key: uuid::Uuid::new_v4(),
+    };
+    let response = super::membership_service::retire_node(
+        State(state.clone()),
+        HeaderMap::new(),
+        Path(dead),
+        Json(request.clone()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    state
+        .access
+        .admin_sessions
+        .lock()
+        .await
+        .sessions
+        .insert("retirement-session".into(), super::unix_ts() + 60);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "cookie",
+        format!(
+            "{}=retirement-session",
+            super::admin_session_cookie_name(&state)
+        )
+        .parse()
+        .unwrap(),
+    );
+    headers.insert("host", "node.example".parse().unwrap());
+    headers.insert("origin", "https://evil.example".parse().unwrap());
+    let response = super::membership_service::retire_node(
+        State(state.clone()),
+        headers.clone(),
+        Path(dead),
+        Json(request.clone()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(!state.cluster.lock().await.is_retired(dead));
+    headers.insert("origin", "https://node.example".parse().unwrap());
+    headers.insert("sec-fetch-site", "same-origin".parse().unwrap());
+    let response = super::membership_service::retire_node(
+        State(state.clone()),
+        headers,
+        Path(dead),
+        Json(request),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert!(state.cluster.lock().await.is_retired(dead));
+    cleanup_test_state(&state).await;
 }
 
 async fn seed_test_replication_gap(state: &ServerState, key: &str) -> String {
@@ -22540,7 +22719,7 @@ async fn remove_node_persists_forget_to_cluster_state() {
 
     {
         let mut cluster = state.cluster.lock().await;
-        let _ = cluster.register_node(cluster::NodeDescriptor {
+        cluster.import_nodes(vec![cluster::NodeDescriptor {
             node_id,
             hostname: None,
             software_version: None,
@@ -22559,8 +22738,8 @@ async fn remove_node_persists_forget_to_cluster_state() {
             free_bytes: 40,
             storage_stats: None,
             last_heartbeat_unix: 0,
-            status: cluster::NodeStatus::Online,
-        });
+            status: cluster::NodeStatus::Offline,
+        }]);
         cluster.note_replica("subject-a", node_id);
     }
     super::persist_cluster_topology_state(&state).await.unwrap();

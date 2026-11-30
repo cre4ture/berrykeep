@@ -169,6 +169,7 @@ mod listing;
 mod map_config;
 mod map_dataset_import;
 mod membership;
+mod membership_service;
 mod natural_earth_import;
 mod operations;
 mod reliability_telemetry;
@@ -365,6 +366,7 @@ struct ServerState {
     node_hostname: Option<String>,
     store: Arc<TracedRwLock<PersistentStore>>,
     cluster: Arc<Mutex<ClusterService>>,
+    membership: membership_service::MembershipRuntime,
     cluster_task_queue_cache: Arc<Mutex<Option<CachedClusterTaskQueueSnapshot>>>,
     storage: ServerStorageRuntime,
     access: ServerAccessRuntime,
@@ -7618,6 +7620,39 @@ async fn run_inner(
         reqwest::Client::new()
     };
 
+    // Membership decisions load before descriptors, replica backfill, or any worker.
+    // Corruption must not turn a retired identity into an active member.
+    let mut membership_state = membership::MembershipState::new(config.cluster_id);
+    {
+        let store_guard = store.read("server.init.membership").await;
+        membership_state.merge(
+            &store_guard
+                .load_membership_records()
+                .await
+                .context("failed loading durable cluster membership")?,
+        )?;
+        let mut local_records = vec![membership::MembershipRecord::Supports {
+            cluster_id: config.cluster_id,
+            node_id: config.node_id,
+            protocol_version: membership::PROTOCOL_VERSION,
+        }];
+        for record in membership_state.retirements() {
+            local_records.push(membership::MembershipRecord::Applied {
+                cluster_id: config.cluster_id,
+                retirement_id: record.retirement_id,
+                node_id: config.node_id,
+            });
+        }
+        store_guard
+            .membership_persister()
+            .persist(&local_records)
+            .await?;
+        membership_state.merge(&local_records)?;
+    }
+    for node_id in membership_state.retired_nodes() {
+        cluster.retire_node(node_id);
+    }
+
     let load_cluster_nodes_phase_started_at =
         log_server_startup_phase_begin("load_cluster_nodes", startup_phase_anchor);
     let persisted_cluster_nodes = {
@@ -7688,7 +7723,7 @@ async fn run_inner(
     });
 
     let known_node_ids = cluster
-        .list_nodes()
+        .peer_candidates()
         .into_iter()
         .map(|node| node.node_id)
         .collect::<HashSet<_>>();
@@ -7996,6 +8031,7 @@ async fn run_inner(
         node_id: config.node_id,
         node_hostname,
         store,
+        membership: membership_service::MembershipRuntime::new(membership_state),
         cluster: Arc::new(Mutex::new(cluster)),
         cluster_task_queue_cache: Arc::new(Mutex::new(None)),
         storage: ServerStorageRuntime {
@@ -8390,6 +8426,22 @@ fn build_server_apps(state: &ServerState) -> ServerApps {
         ));
 
     let public_admin_api = Router::new()
+        .route(
+            "/auth/cluster/nodes/{node_id}/retirement-preflight",
+            get(membership_service::retirement_preflight),
+        )
+        .route(
+            "/auth/cluster/nodes/{node_id}/retire",
+            post(membership_service::retire_node),
+        )
+        .route(
+            "/auth/cluster/retirements",
+            get(membership_service::list_retirements),
+        )
+        .route(
+            "/auth/cluster/retirements/{retirement_id}",
+            get(membership_service::retirement_status),
+        )
         .route("/auth/admin/session", get(get_admin_session_status))
         .route("/auth/admin/login", post(login_admin_session))
         .route("/auth/admin/logout", post(logout_admin_session))
@@ -12217,8 +12269,13 @@ fn spawn_replication_auditor(state: ServerState, interval_secs: u64) {
         let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs.max(5)));
 
         loop {
-            ticker.tick().await;
-            run_replication_audit_once(&state).await;
+            tokio::select! {
+                _ = ticker.tick() => {},
+                _ = state.membership.repair_notify.notified() => {},
+            }
+            if !state.cluster.lock().await.is_retired(state.node_id) {
+                run_replication_audit_once(&state).await;
+            }
         }
     });
 }
@@ -32326,48 +32383,11 @@ async fn remove_node(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Path(node_id): Path<String>,
-) -> impl IntoResponse {
-    if let Err(status) = authorize_admin_request(
-        &state,
-        &headers,
-        "cluster_node_remove",
-        false,
-        true,
-        json!({}),
-    )
-    .await
-    {
-        return status.into_response();
+) -> Response {
+    match node_id.parse::<NodeId>() {
+        Ok(node_id) => membership_service::retire_legacy(state, headers, node_id).await,
+        Err(_) => StatusCode::BAD_REQUEST.into_response(),
     }
-
-    let node_id = match node_id.parse::<NodeId>() {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-
-    if node_id == state.node_id {
-        return StatusCode::CONFLICT.into_response();
-    }
-
-    let removed = {
-        let mut cluster = state.cluster.lock().await;
-        cluster.remove_node(node_id)
-    };
-
-    if !removed {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-
-    if let Err(err) = persist_cluster_topology_state(&state).await {
-        warn!(
-            error = %err,
-            node_id = %node_id,
-            "failed to persist cluster topology after node removal"
-        );
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
-
-    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn node_heartbeat(
