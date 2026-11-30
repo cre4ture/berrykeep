@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod heartbeat;
+mod insertion;
 mod publication;
 mod selection;
 pub use publication::{ObservationChange, PublicationOutcome};

@@ -23,6 +23,17 @@ ownership, including when another key acquired an expired resource. Execution
 progress is separate from the desired operation payload: retries and orphan
 recovery retain it, unchanged planning cannot reset it, and superseding work
 starts with fresh progress.
+Immutable side-effect intents can instead use `enqueue_once`, which inserts only
+missing scoped keys and returns those keys in input order. Existing pending,
+running, delayed, conflicted, complete and cancelled rows keep their first
+resource, payload, dependencies, progress, ownership and lifecycle fields.
+Duplicate batch keys and invalid entries fail atomically; new dependency and
+readiness rows commit with the inserted intent. This API performs no maintenance
+or pruning, and consumers claim the stored first intent rather than execute a
+later enriched proposal. Other mutable scheduling APIs must not be used for its
+immutable scope. Deduplication lasts while a key is retained; explicit scheduler
+retention can remove terminal history, so replay still requires actual-state
+verification rather than an unbounded exactly-once assumption.
 `complete_with_observations` can publish guarded namespace/fence observations
 across scopes and acknowledge successful work in one transaction. Expected
 values compare as JSON values; missing rows and stored JSON null remain distinct.

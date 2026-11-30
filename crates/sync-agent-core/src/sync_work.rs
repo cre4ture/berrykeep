@@ -3,6 +3,7 @@ pub use store::*;
 
 #[cfg(test)]
 mod tests {
+    mod insertion;
     mod publication;
     mod selection;
     use super::*;
