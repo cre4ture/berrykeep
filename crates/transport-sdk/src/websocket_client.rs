@@ -19,6 +19,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 use x509_parser::prelude::FromDer;
 
+use crate::platform_roots::platform_root_certificates;
+
 const WEBSOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SERVER_CERTIFICATE_DER_BYTES: usize = 64 * 1024;
 const MAX_SERVER_CERTIFICATE_DER_NESTING: usize = 64;
@@ -169,17 +171,16 @@ async fn open_websocket_io(
         "wss" => {
             let server_name = ServerName::try_from(host.to_string())
                 .context("failed building TLS server name")?;
+            let config = build_tls_client_config_with_root_trust_async(
+                server_ca_pem,
+                client_identity_pem,
+                expected_server_identity,
+                root_trust_scope,
+            )
+            .await?;
             let tls_stream = timeout(
                 WEBSOCKET_CONNECT_TIMEOUT,
-                TlsConnector::from(std::sync::Arc::new(
-                    build_tls_client_config_with_root_trust(
-                        server_ca_pem,
-                        client_identity_pem,
-                        expected_server_identity,
-                        root_trust_scope,
-                    )?,
-                ))
-                .connect(server_name, tcp),
+                TlsConnector::from(Arc::new(config)).connect(server_name, tcp),
             )
             .await
             .with_context(|| {
@@ -209,7 +210,29 @@ pub fn build_tls_client_config(
     )
 }
 
-pub(crate) fn build_tls_client_config_with_root_trust(
+pub(crate) async fn build_tls_client_config_with_root_trust_async(
+    server_ca_pem: Option<&str>,
+    client_identity_pem: Option<&[u8]>,
+    expected_server_identity: Option<ExpectedNodeServerIdentity>,
+    root_trust_scope: RootTrustScope,
+) -> Result<rustls::ClientConfig> {
+    let server_ca_pem = server_ca_pem.map(str::to_owned);
+    let client_identity_pem = client_identity_pem.map(<[u8]>::to_vec);
+    // Loading the platform store can call blocking OS keychain APIs. Keep the
+    // first load, cache contention, and PEM parsing off async runtime threads.
+    tokio::task::spawn_blocking(move || {
+        build_tls_client_config_with_root_trust(
+            server_ca_pem.as_deref(),
+            client_identity_pem.as_deref(),
+            expected_server_identity,
+            root_trust_scope,
+        )
+    })
+    .await
+    .context("websocket TLS configuration task failed")?
+}
+
+fn build_tls_client_config_with_root_trust(
     server_ca_pem: Option<&str>,
     client_identity_pem: Option<&[u8]>,
     expected_server_identity: Option<ExpectedNodeServerIdentity>,
@@ -217,11 +240,8 @@ pub(crate) fn build_tls_client_config_with_root_trust(
 ) -> Result<rustls::ClientConfig> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let roots = websocket_root_certificates(
-        server_ca_pem,
-        root_trust_scope,
-        rustls_native_certs::load_native_certs,
-    )?;
+    let roots =
+        websocket_root_certificates(server_ca_pem, root_trust_scope, platform_root_certificates)?;
 
     let config = match expected_server_identity {
         Some(expected) => {
@@ -259,7 +279,7 @@ pub(crate) fn build_tls_client_config_with_root_trust(
 fn websocket_root_certificates(
     server_ca_pem: Option<&str>,
     root_trust_scope: RootTrustScope,
-    load_native_certs: impl FnOnce() -> rustls_native_certs::CertificateResult,
+    load_native_roots: impl FnOnce() -> Result<RootCertStore>,
 ) -> Result<RootCertStore> {
     let mut roots = RootCertStore::empty();
     if let Some(server_ca_pem) = server_ca_pem {
@@ -278,18 +298,7 @@ fn websocket_root_certificates(
     // Only rendezvous callers opt into mixing platform roots with their private CA.
     // Direct connections retain their configured CA scope, with or without a node identity.
     if server_ca_pem.is_none() || root_trust_scope == RootTrustScope::PlatformAndConfiguredCa {
-        let native = load_native_certs();
-        let (certificates_added, certificates_ignored) =
-            roots.add_parsable_certificates(native.certs);
-        let native_store_errors = native.errors.len();
-        if certificates_added == 0 || certificates_ignored > 0 || native_store_errors > 0 {
-            tracing::warn!(
-                certificates_added,
-                certificates_ignored,
-                native_store_errors,
-                "platform websocket trust roots are incomplete"
-            );
-        }
+        roots.roots.extend(load_native_roots()?.roots);
         if roots.is_empty() {
             bail!("failed loading native root certificates for websocket TLS");
         }
@@ -719,16 +728,41 @@ mod tests {
         assert_server_trust(&roots, &server, "rendezvous.example", true);
     }
 
-    fn native_certificates(
-        certs: Vec<CertificateDer<'static>>,
-    ) -> rustls_native_certs::CertificateResult {
-        let mut result = rustls_native_certs::CertificateResult::default();
-        result.certs = certs;
-        result
+    #[test]
+    fn websocket_ignored_platform_roots_are_debug_only() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let (native_ca, _, _) = test_ca_and_server_certificate();
+        let captured = Arc::new(common::logging::LogBuffer::new(10));
+        let subscriber = tracing_subscriber::registry()
+            .with(common::logging::LogCaptureLayer::new(captured.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            websocket_root_certificates(None, RootTrustScope::ConfiguredCa, || {
+                native_certificates(vec![CertificateDer::from(vec![0, 1, 2]), native_ca])
+            })
+            .unwrap();
+        });
+
+        let logs = captured.render_text();
+        assert!(
+            logs.contains("DEBUG"),
+            "ignored entries should be diagnostic: {logs}"
+        );
+        assert!(logs.contains("certificates_ignored=1"));
+        assert!(
+            !logs.contains("WARN"),
+            "a usable store must not warn: {logs}"
+        );
     }
 
-    fn native_certificate_loading_failure() -> rustls_native_certs::CertificateResult {
-        let mut result = native_certificates(Vec::new());
+    fn native_certificates(certs: Vec<CertificateDer<'static>>) -> Result<RootCertStore> {
+        let mut result = rustls_native_certs::CertificateResult::default();
+        result.certs = certs;
+        Ok(crate::platform_roots::parse_native_roots(result))
+    }
+
+    fn native_certificate_loading_failure() -> Result<RootCertStore> {
+        let mut result = rustls_native_certs::CertificateResult::default();
         result.errors.push(rustls_native_certs::Error {
             context: "test native certificate store unavailable",
             kind: rustls_native_certs::ErrorKind::Io {
@@ -736,7 +770,7 @@ mod tests {
                 path: "test-trust-store.pem".into(),
             },
         });
-        result
+        Ok(crate::platform_roots::parse_native_roots(result))
     }
 
     fn test_ca_and_server_certificate() -> (CertificateDer<'static>, String, CertificateDer<'static>)

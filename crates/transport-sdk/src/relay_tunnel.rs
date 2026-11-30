@@ -559,11 +559,10 @@ async fn open_websocket_io(
                 .context("failed building relay tunnel TLS server name")?;
             let tls_stream = timeout(
                 RELAY_TUNNEL_CONNECT_TIMEOUT,
-                TlsConnector::from(std::sync::Arc::new(build_tls_client_config(
-                    server_ca_pem,
-                    client_identity_pem,
-                    root_trust_scope,
-                )?))
+                TlsConnector::from(std::sync::Arc::new(
+                    build_tls_client_config(server_ca_pem, client_identity_pem, root_trust_scope)
+                        .await?,
+                ))
                 .connect(server_name, tcp),
             )
             .await
@@ -579,17 +578,18 @@ async fn open_websocket_io(
     }
 }
 
-fn build_tls_client_config(
+async fn build_tls_client_config(
     server_ca_pem: Option<&str>,
     client_identity_pem: Option<&[u8]>,
     root_trust_scope: RootTrustScope,
 ) -> Result<rustls::ClientConfig> {
-    crate::websocket_client::build_tls_client_config_with_root_trust(
+    crate::websocket_client::build_tls_client_config_with_root_trust_async(
         server_ca_pem,
         client_identity_pem,
         None,
         root_trust_scope,
     )
+    .await
     .context("failed building relay tunnel TLS client config")
 }
 
@@ -622,11 +622,13 @@ mod tests {
         relay_task: JoinHandle<()>,
     }
 
-    #[test]
-    fn relay_tunnel_rejects_custom_ca_pem_without_certificates() {
+    #[tokio::test]
+    async fn relay_tunnel_rejects_custom_ca_pem_without_certificates() {
         for pem in ["", "not a certificate"] {
             assert!(
-                build_tls_client_config(Some(pem), None, RootTrustScope::ConfiguredCa).is_err(),
+                build_tls_client_config(Some(pem), None, RootTrustScope::ConfiguredCa)
+                    .await
+                    .is_err(),
                 "relay tunnel TLS must validate explicit CAs like the wake channel"
             );
         }

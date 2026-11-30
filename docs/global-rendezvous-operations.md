@@ -34,9 +34,16 @@ relay URLs supplied by a ticket retain the configured CA scope. Origin matching
 normalizes HTTP/WebSocket scheme pairs and default ports, and does not grant
 trust to different hosts, ports, or scheme downgrades.
 
-If platform roots cannot be loaded completely, TLS logs the number of loaded and
-ignored certificates and loader errors. A configured private CA remains usable,
-so LAN connectivity can continue while the platform trust store is repaired.
+WebSocket TLS setup runs on blocking workers. Connections share the first usable
+parsed platform-root snapshot for the process lifetime, so restart the process
+after changing an already usable platform store. Configured private CA changes
+still apply to new connections immediately. An unavailable platform store is not
+cached and is retried on later connections.
+
+Platform loader errors or zero usable platform roots produce a warning with
+certificate and error counts. Ignored certificates in an otherwise usable store
+are logged at debug level. A configured private CA remains usable, so LAN
+connectivity can continue while the platform trust store is repaired.
 
 ## Phase-2 configuration contract
 
