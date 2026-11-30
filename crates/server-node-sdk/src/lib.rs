@@ -8911,6 +8911,31 @@ fn build_server_apps(state: &ServerState) -> ServerApps {
     }
 }
 
+const SERVER_LISTENER_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+async fn serve_http_listener(
+    bind_addr: SocketAddr,
+    app: Router,
+    shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let handle = Handle::new();
+    let server = axum_server::bind(bind_addr)
+        .handle(handle.clone())
+        .serve(app.into_make_service());
+    tokio::pin!(server);
+
+    tokio::select! {
+        result = &mut server => result,
+        _ = wait_for_shutdown_trigger(shutdown_rx) => {
+            // Match TLS listener shutdown: give active requests time to finish,
+            // then close remaining connections so a stalled client cannot keep
+            // the process alive indefinitely.
+            handle.graceful_shutdown(Some(SERVER_LISTENER_SHUTDOWN_GRACE));
+            server.await
+        }
+    }
+}
+
 async fn run_server_listeners(
     config: ServerNodeConfig,
     state: ServerState,
@@ -8939,9 +8964,7 @@ async fn run_server_listeners(
                 "server node local status (unauthenticated, loopback-only) listener"
             );
 
-            let listener = tokio::net::TcpListener::bind(local_status_bind_addr).await?;
-            axum::serve(listener, local_status_app)
-                .with_graceful_shutdown(wait_for_shutdown_trigger(shutdown_rx))
+            serve_http_listener(local_status_bind_addr, local_status_app, shutdown_rx)
                 .await
                 .context("local status server listener stopped")
         }));
@@ -9014,9 +9037,7 @@ async fn run_server_listeners(
         } else {
             let shutdown_rx = shutdown_rx.clone();
             s3_server_task = Some(tokio::spawn(async move {
-                let listener = tokio::net::TcpListener::bind(s3_bind_addr).await?;
-                axum::serve(listener, s3_app)
-                    .with_graceful_shutdown(wait_for_shutdown_trigger(shutdown_rx))
+                serve_http_listener(s3_bind_addr, s3_app, shutdown_rx)
                     .await
                     .context("S3 HTTP server listener stopped")
             }));
@@ -9051,9 +9072,7 @@ async fn run_server_listeners(
     } else {
         let shutdown_rx = shutdown_rx.clone();
         tokio::spawn(async move {
-            let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
-            axum::serve(listener, public_app)
-                .with_graceful_shutdown(wait_for_shutdown_trigger(shutdown_rx))
+            serve_http_listener(config.bind_addr, public_app, shutdown_rx)
                 .await
                 .context("public HTTP server listener stopped")
         })
@@ -9080,13 +9099,13 @@ async fn run_server_listeners(
             info!(node_id = %state.node_id, "shutdown signal received");
             let _ = shutdown_tx.send(true);
             if let Some(handle) = public_server_handle.as_ref() {
-                handle.graceful_shutdown(Some(Duration::from_secs(5)));
+                handle.graceful_shutdown(Some(SERVER_LISTENER_SHUTDOWN_GRACE));
             }
             if let Some(handle) = s3_server_handle.as_ref() {
-                handle.graceful_shutdown(Some(Duration::from_secs(5)));
+                handle.graceful_shutdown(Some(SERVER_LISTENER_SHUTDOWN_GRACE));
             }
             if let Some(handle) = internal_server_handle.as_ref() {
-                handle.graceful_shutdown(Some(Duration::from_secs(5)));
+                handle.graceful_shutdown(Some(SERVER_LISTENER_SHUTDOWN_GRACE));
             }
 
             public_server_task

@@ -10,12 +10,12 @@ anyhow.workspace = true
 blake3.workspace = true
 base64 = "0.22"
 common = { path = "../common", features = ["atomic-file"] }
-ed25519-dalek = { version = "2", features = ["pkcs8", "rand_core"] }
+ed25519-dalek = { version = "3", features = ["pkcs8", "rand_core"] }
 futures-util = "0.3"
 iroh = "1.0.2"
 iroh-relay = "1.0.2"
-pkcs8 = { version = "0.10", features = ["pem"] }
-rand_core = { version = "0.6", features = ["getrandom"] }
+pkcs8 = { version = "0.11", features = ["pem"] }
+rand = "0.10"
 reqwest.workspace = true
 rustls = { version = "0.23", features = ["ring"] }
 rustls-native-certs = "0.8"

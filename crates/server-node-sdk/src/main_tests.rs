@@ -43,6 +43,98 @@ fn direct_quic_relay_urls_are_trimmed_and_deduplicated() {
     assert!(parse_direct_quic_relay_urls(None).is_empty());
 }
 
+#[tokio::test]
+async fn http_listeners_bound_shutdown_with_stalled_requests() {
+    let state = build_test_state(1, false, MainTestBackend::Sqlite).await;
+    let data_dir = lock_store(&state, "tests.shutdown.store")
+        .await
+        .root_dir()
+        .to_path_buf();
+    let reserved: Vec<_> = (0..3)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let addresses: Vec<_> = reserved
+        .iter()
+        .map(|listener| listener.local_addr().unwrap())
+        .collect();
+    let mut config = test_cluster_config_without_internal_tls(data_dir, addresses[0]);
+    config.s3_bind_addr = Some(addresses[1]);
+    config.local_status_bind_addr = Some(addresses[2]);
+    drop(reserved);
+
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = axum::Router::new()
+        .route("/health", axum::routing::get(|| async { "ok" }))
+        .route(
+            "/stall",
+            axum::routing::get(move || {
+                let started_tx = started_tx.clone();
+                async move {
+                    started_tx.send(()).unwrap();
+                    std::future::pending::<StatusCode>().await
+                }
+            }),
+        );
+    let apps = super::ServerApps {
+        public_app: app.clone(),
+        internal_app: axum::Router::new(),
+        s3_app: app.clone(),
+        local_status_app: app,
+    };
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut server = tokio::spawn(super::run_server_listeners(
+        config,
+        state.clone(),
+        apps,
+        shutdown_rx,
+    ));
+    let http = reqwest::Client::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for address in &addresses {
+            loop {
+                if http
+                    .get(format!("http://{address}/health"))
+                    .send()
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    })
+    .await
+    .expect("HTTP listeners should become ready");
+
+    let requests: Vec<_> = addresses
+        .iter()
+        .map(|address| {
+            let http = http.clone();
+            let url = format!("http://{address}/stall");
+            tokio::spawn(async move { http.get(url).send().await })
+        })
+        .collect();
+    for _ in &addresses {
+        tokio::time::timeout(Duration::from_secs(10), started_rx.recv())
+            .await
+            .expect("request should reach each listener")
+            .expect("request notification channel should remain open");
+    }
+
+    shutdown_tx.send(true).unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(10), &mut server).await;
+    server.abort();
+    for request in requests {
+        request.abort();
+    }
+    cleanup_test_state(&state).await;
+    outcome
+        .expect("HTTP shutdown must finish even while requests remain stalled")
+        .expect("listener task should join")
+        .expect("bounded shutdown should succeed");
+}
+
 #[test]
 fn node_identity_san_check_accepts_legacy_identity_uris() {
     let node_id = NodeId::new_v4();
