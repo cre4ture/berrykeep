@@ -78,6 +78,7 @@ Purpose: fast bootstrap for coding sessions without replaying full tool/chat his
   configured rendezvous client opts into mixed trust.
 - WebSocket TLS setup runs on blocking workers and shares a parsed platform-root
   snapshot for the process lifetime; private CA changes are applied per connection.
+  The web-service proxy reuses the exported transport helper instead of a separate cache.
   Unavailable platform stores retry after five minutes, bounding scans and warnings.
   Cache poisoning is recoverable. Restart after changing usable platform roots.
 - Platform loader errors or zero usable roots emit a warning while a configured

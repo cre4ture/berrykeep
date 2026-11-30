@@ -647,7 +647,7 @@ mod tests {
 
         assert_server_trust(&roots, &server, "rendezvous.example", true);
         let logs = captured.render_text();
-        assert!(logs.contains("platform websocket trust roots are incomplete"));
+        assert!(logs.contains("platform TLS trust roots are incomplete"));
         assert!(logs.contains("native_store_errors=1"));
     }
 

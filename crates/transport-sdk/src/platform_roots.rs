@@ -57,7 +57,13 @@ impl PlatformRootCache {
     }
 }
 
-pub(crate) fn platform_root_certificates() -> Result<RootCertStore> {
+/// Returns the shared process-lifetime snapshot of usable platform trust roots.
+///
+/// An unavailable store returns an empty snapshot and is retried after five
+/// minutes, allowing callers to retain their configured private CA fallback.
+/// The first load and retry can perform blocking OS I/O; async callers should
+/// call this from a blocking worker. Restart to reload an already usable store.
+pub fn platform_root_certificates() -> Result<RootCertStore> {
     PLATFORM_ROOTS.load(rustls_native_certs::load_native_certs)
 }
 
@@ -70,13 +76,13 @@ pub(crate) fn parse_native_roots(native: rustls_native_certs::CertificateResult)
             certificates_added,
             certificates_ignored,
             native_store_errors,
-            "platform websocket trust roots are incomplete"
+            "platform TLS trust roots are incomplete"
         );
     } else if certificates_ignored > 0 {
         tracing::debug!(
             certificates_added,
             certificates_ignored,
-            "ignored unsupported platform websocket trust roots"
+            "ignored unsupported platform TLS trust roots"
         );
     }
     roots

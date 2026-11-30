@@ -21,6 +21,8 @@ pub mod transport_protocol;
 pub mod websocket_client;
 pub mod ws_stream;
 
+pub use platform_roots::platform_root_certificates;
+
 pub use bootstrap::{
     BootstrapEndpoint, BootstrapEndpointUse, BootstrapMutualTlsMaterial, BootstrapServerTlsFiles,
     BootstrapTlsFiles, BootstrapTlsMaterialMetadata, BootstrapTrustRoots, CLIENT_BOOTSTRAP_VERSION,

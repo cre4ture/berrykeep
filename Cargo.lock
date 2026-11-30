@@ -5371,7 +5371,6 @@ dependencies = [
  "reqwest 0.12.28",
  "rusqlite",
  "rustls",
- "rustls-native-certs",
  "rustls-pki-types",
  "rustls-webpki",
  "serde",
