@@ -12,6 +12,7 @@ use turso::transaction::{DropBehavior, Transaction, TransactionBehavior};
 
 use super::content_recovery::ContentRepairTask;
 use crate::cluster::NodeDescriptor;
+use crate::membership::MembershipRecord;
 #[cfg(test)]
 use crate::operations::{OperationPriority, OperationProgress};
 use crate::operations::{OperationResultChunk, OperationRun, OperationRunStatus};
@@ -1406,6 +1407,51 @@ impl MetadataStore for TursoMetadataStore {
             )
             .await?;
         Ok(())
+    }
+
+    async fn load_membership_records(&self) -> Result<Vec<MembershipRecord>> {
+        let connection = self.open_scan_connection("cluster membership").await?;
+        let mut rows = connection
+            .query(
+                "SELECT record_id, record_json FROM cluster_membership_records ORDER BY record_id",
+                (),
+            )
+            .await?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let key = row_string(&row, 0, "membership.record_id")?;
+            let bytes = row_blob(&row, 1, "membership.record_json")?;
+            let record: MembershipRecord = self.decode_json(bytes, "membership record")?;
+            anyhow::ensure!(record.key() == key, "membership record key mismatch");
+            records.push(record);
+        }
+        Ok(records)
+    }
+
+    async fn persist_membership_records(&self, records: &[MembershipRecord]) -> Result<()> {
+        let _guard = self.connection_lock.lock().await;
+        self.connection.execute_batch("BEGIN IMMEDIATE").await?;
+        let result: Result<()> = async {
+            for record in records {
+                let key = record.key();
+                let mut rows = self.connection.query(
+                    "SELECT record_json FROM cluster_membership_records WHERE record_id = ?1", [key.clone()]
+                ).await?;
+                if let Some(row) = rows.next().await? {
+                    let existing: MembershipRecord = self.decode_json(row_blob(&row, 0, "membership.record_json")?, "membership record")?;
+                    anyhow::ensure!(&existing == record, "conflicting membership record {key}");
+                } else {
+                    self.connection.execute("INSERT INTO cluster_membership_records (record_id, record_json) VALUES (?1, ?2)",
+                        (key, serde_json::to_vec(record)?)).await?;
+                }
+            }
+            self.connection.execute_batch("COMMIT").await?;
+            Ok(())
+        }.await;
+        if result.is_err() {
+            self.rollback().await;
+        }
+        result
     }
 
     async fn load_cluster_nodes(&self) -> Result<Vec<NodeDescriptor>> {
@@ -3696,6 +3742,11 @@ async fn init_metadata_db(connection: &turso::Connection) -> Result<()> {
             CREATE TABLE IF NOT EXISTS data_scrub_run_history (
                 run_id TEXT PRIMARY KEY,
                 finished_at_unix INTEGER NOT NULL,
+                record_json BLOB NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS cluster_membership_records (
+                record_id TEXT PRIMARY KEY,
                 record_json BLOB NOT NULL
             );
 

@@ -168,6 +168,7 @@ mod host_storage;
 mod listing;
 mod map_config;
 mod map_dataset_import;
+mod membership;
 mod natural_earth_import;
 mod operations;
 mod reliability_telemetry;

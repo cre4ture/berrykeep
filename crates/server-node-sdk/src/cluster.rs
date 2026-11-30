@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::NodeId;
@@ -209,17 +210,19 @@ pub struct ReplicationPlan {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ReplicationPlanSnapshot {
+    retired_nodes: Arc<RwLock<HashSet<NodeId>>>,
     keys: Vec<String>,
     policy: ReplicationPolicy,
     nodes: HashMap<NodeId, NodeDescriptor>,
     current_replicas_by_key: HashMap<String, HashSet<NodeId>>,
 }
 
-/// Immutable topology captured while holding the cluster lock. Callers that
+/// Topology captured while holding the cluster lock, with live retirement exclusions. Callers that
 /// need many placement decisions can release the lock before rendezvous
 /// scoring, sorting, and label-constraint evaluation.
 #[derive(Debug, Clone)]
 pub(crate) struct PlacementSnapshot {
+    retired_nodes: Arc<RwLock<HashSet<NodeId>>>,
     policy: ReplicationPolicy,
     nodes: HashMap<NodeId, NodeDescriptor>,
 }
@@ -234,6 +237,7 @@ pub struct ClusterSummary {
 }
 
 pub struct ClusterService {
+    retired_nodes: Arc<RwLock<HashSet<NodeId>>>,
     local_node: NodeId,
     heartbeat_timeout_secs: u64,
     policy: ReplicationPolicy,
@@ -247,6 +251,7 @@ pub struct ClusterService {
 impl ClusterService {
     pub fn new(local_node: NodeId, policy: ReplicationPolicy, heartbeat_timeout_secs: u64) -> Self {
         Self {
+            retired_nodes: Arc::new(RwLock::new(HashSet::new())),
             local_node,
             heartbeat_timeout_secs,
             policy,
@@ -311,7 +316,25 @@ impl ClusterService {
             || existing.labels != candidate.labels
     }
 
+    pub fn is_retired(&self, node_id: NodeId) -> bool {
+        self.retired_nodes
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .contains(&node_id)
+    }
+
+    pub fn retire_node(&mut self, node_id: NodeId) {
+        self.retired_nodes
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(node_id);
+        self.remove_node(node_id);
+    }
+
     pub fn register_node(&mut self, mut descriptor: NodeDescriptor) -> bool {
+        if self.is_retired(descriptor.node_id) {
+            return false;
+        }
         if let Some(existing) = self.nodes.get(&descriptor.node_id)
             && descriptor.storage_stats.is_none()
         {
@@ -328,6 +351,9 @@ impl ClusterService {
 
     pub fn import_nodes(&mut self, descriptors: Vec<NodeDescriptor>) {
         for mut descriptor in descriptors {
+            if self.is_retired(descriptor.node_id) {
+                continue;
+            }
             if descriptor.node_id != self.local_node {
                 descriptor.status = NodeStatus::Offline;
             }
@@ -336,9 +362,7 @@ impl ClusterService {
     }
 
     pub fn remove_node(&mut self, node_id: NodeId) -> bool {
-        if self.nodes.remove(&node_id).is_none() {
-            return false;
-        }
+        let removed = self.nodes.remove(&node_id).is_some();
 
         if let Some(subjects) = self.replica_subjects_by_node.remove(&node_id) {
             for subject in subjects {
@@ -369,7 +393,7 @@ impl ClusterService {
             }
         }
 
-        true
+        removed
     }
 
     pub fn touch_heartbeat(
@@ -511,6 +535,9 @@ impl ClusterService {
     }
 
     pub fn note_replica(&mut self, key: impl Into<String>, node_id: NodeId) -> bool {
+        if self.is_retired(node_id) {
+            return false;
+        }
         let key = key.into();
         let replica_inserted = Self::insert_subject_membership(
             &mut self.replicas_by_key,
@@ -528,6 +555,9 @@ impl ClusterService {
     }
 
     pub fn replace_node_available_view(&mut self, node_id: NodeId, subjects: &[String]) -> bool {
+        if self.is_retired(node_id) {
+            return false;
+        }
         let desired_subjects: HashSet<String> = subjects.iter().cloned().collect();
         let current_subjects = self
             .available_subjects_by_node
@@ -563,6 +593,9 @@ impl ClusterService {
     }
 
     pub fn reconcile_node_subjects(&mut self, node_id: NodeId, subjects: &[String]) -> bool {
+        if self.is_retired(node_id) {
+            return false;
+        }
         let desired_subjects: HashSet<String> = subjects.iter().cloned().collect();
         let desired_base_keys: HashSet<String> = desired_subjects
             .iter()
@@ -618,6 +651,9 @@ impl ClusterService {
         // historical sources, neither of which can satisfy current durability.
         for (key, nodes) in replicas {
             for node_id in nodes {
+                if self.is_retired(node_id) {
+                    continue;
+                }
                 Self::insert_subject_membership(
                     &mut self.replicas_by_key,
                     &mut self.replica_subjects_by_node,
@@ -628,6 +664,9 @@ impl ClusterService {
         }
         for (key, nodes) in available {
             for node_id in nodes {
+                if self.is_retired(node_id) {
+                    continue;
+                }
                 Self::insert_subject_membership(
                     &mut self.available_by_key,
                     &mut self.available_subjects_by_node,
@@ -772,6 +811,7 @@ impl ClusterService {
 
     pub(crate) fn placement_snapshot(&self) -> PlacementSnapshot {
         PlacementSnapshot {
+            retired_nodes: self.retired_nodes.clone(),
             policy: self.policy.clone(),
             nodes: self.nodes.clone(),
         }
@@ -788,6 +828,7 @@ impl ClusterService {
             .collect();
 
         ReplicationPlanSnapshot {
+            retired_nodes: self.retired_nodes.clone(),
             keys: keys.to_vec(),
             policy: self.policy.clone(),
             nodes: self.nodes.clone(),
@@ -811,8 +852,14 @@ impl PlacementSnapshot {
                 &self.nodes,
                 &self.policy,
                 |node| {
-                    node.status == NodeStatus::Online
-                        || now_unix.saturating_sub(node.last_heartbeat_unix) <= offline_grace_secs
+                    !self
+                        .retired_nodes
+                        .read()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .contains(&node.node_id)
+                        && (node.status == NodeStatus::Online
+                            || now_unix.saturating_sub(node.last_heartbeat_unix)
+                                <= offline_grace_secs)
                 },
             ),
             replication_factor: self.policy.replication_factor,
@@ -822,13 +869,22 @@ impl PlacementSnapshot {
 
 impl ReplicationPlanSnapshot {
     pub fn plan(&self) -> ReplicationPlan {
+        let retired = self
+            .retired_nodes
+            .read()
+            .unwrap_or_else(|err| err.into_inner()).clone();
+        let nodes = self
+            .nodes
+            .iter()
+            .filter(|(id, _)| !retired.contains(id))
+            .map(|(id, node)| (*id, node.clone()))
+            .collect();
         let mut items = Vec::new();
         let mut remaining_tolerated_extra = self.policy.accepted_over_replication_items;
 
         for key in &self.keys {
             let placement_key = replication_placement_key(key);
-            let desired_nodes =
-                select_nodes_by_rendezvous(placement_key, &self.nodes, &self.policy);
+            let desired_nodes = select_nodes_by_rendezvous(placement_key, &nodes, &self.policy);
             let desired_set: HashSet<_> = desired_nodes.iter().copied().collect();
             let target_replica_count = desired_nodes.len();
 
@@ -837,6 +893,11 @@ impl ReplicationPlanSnapshot {
                 .current_replicas_by_key
                 .get(key)
                 .unwrap_or(&empty_current_set);
+            let current_set: HashSet<_> = current_set
+                .iter()
+                .copied()
+                .filter(|id| !retired.contains(id))
+                .collect();
             let mut current_nodes: Vec<_> = current_set.iter().copied().collect();
             current_nodes.sort();
 
@@ -2069,6 +2130,47 @@ mod tests {
                 .map(|nodes| nodes.contains(&node_b))
                 .unwrap_or(false)
         );
+    }
+
+    #[test]
+    fn retirement_overrides_discovery_replica_import_and_offline_grace() {
+        let local = NodeId::new_v4();
+        let dead = NodeId::new_v4();
+        let mut svc = ClusterService::new(local, ReplicationPolicy::default(), 60);
+        let descriptor = mk_node(dead, "dc-a", "rack-a", 900);
+        svc.register_node(mk_node(local, "dc-b", "rack-b", 800));
+        svc.register_node(descriptor.clone());
+        svc.note_replica("file@version", dead);
+        svc.retire_node(dead);
+        assert!(svc.is_retired(dead));
+        assert!(!svc.register_node(descriptor.clone()));
+        svc.import_nodes(vec![descriptor]);
+        assert!(!svc.note_replica("file@version", dead));
+        assert!(!svc.reconcile_node_subjects(dead, &["file@version".into()]));
+        let claims = HashMap::from([("file@version".into(), vec![dead])]);
+        svc.import_replica_views(claims.clone(), claims);
+        assert!(svc.node(dead).is_none());
+        assert!(svc.export_replicas_by_key().is_empty());
+        assert!(svc.export_available_by_key().is_empty());
+        assert!(
+            !svc.placement_snapshot()
+                .placement_for_key_with_offline_grace("file", unix_ts(), u64::MAX)
+                .selected_nodes
+                .contains(&dead)
+        );
+        assert_eq!(svc.summary().total_nodes, 1);
+        assert_eq!(svc.metadata_commit_quorum_size(), 1);
+    }
+
+    #[test]
+    fn retirement_removes_orphan_claims_without_a_descriptor() {
+        let local = NodeId::new_v4();
+        let dead = NodeId::new_v4();
+        let mut svc = ClusterService::new(local, ReplicationPolicy::default(), 60);
+        svc.note_replica("orphan", dead);
+        svc.retire_node(dead);
+        assert!(svc.export_replicas_by_key().is_empty());
+        assert!(svc.export_available_by_key().is_empty());
     }
 
     #[test]
