@@ -1,4 +1,5 @@
 use super::*;
+mod namespace;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
@@ -12,6 +13,7 @@ struct ResolutionRequest {
     decision_id: uuid::Uuid,
     path: String,
     strategy: ResolutionStrategy,
+    scope: String,
     reviewed: PlannedWork,
 }
 
@@ -54,8 +56,8 @@ fn validated_resolution_path(path: &str) -> Result<String> {
     Ok(path)
 }
 
-fn review_token(work: &PlannedWork) -> Result<String> {
-    Ok(blake3::hash(&serde_json::to_vec(work)?)
+fn review_token(scope: &str, work: &PlannedWork) -> Result<String> {
+    Ok(blake3::hash(&serde_json::to_vec(&(scope, work))?)
         .to_hex()
         .to_string())
 }
@@ -87,6 +89,7 @@ impl CfapiWork {
         store: &WorkStore,
         path: &str,
         strategy: ResolutionStrategy,
+        scope: &str,
         reviewed: &PlannedWork,
     ) -> Result<()> {
         let path = validated_resolution_path(path)?;
@@ -94,14 +97,29 @@ impl CfapiWork {
             matches!(strategy, ResolutionStrategy::KeepLocal),
             "keep-remote resolution is not supported for this operation yet; conflict retained"
         );
-        anyhow::ensure!(
-            reviewed.key == path && reviewed.payload["path"].as_str() == Some(path.as_str()),
-            "reviewed upload does not match the requested file"
-        );
-        upload_binding(reviewed)?;
+        match scope {
+            UPLOAD_SCOPE => {
+                anyhow::ensure!(
+                    reviewed.key == path
+                        && reviewed.payload["path"].as_str() == Some(path.as_str()),
+                    "reviewed upload does not match the requested file"
+                );
+                upload_binding(reviewed)?;
+            }
+            LOCAL_SCOPE => {
+                let intent: LocalMutation = serde_json::from_value(reviewed.payload.clone())?;
+                anyhow::ensure!(
+                    intent.object_id() == reviewed.key && namespace::mutation_path(&intent) == path,
+                    "reviewed namespace intent does not match the requested path"
+                );
+            }
+            _ => anyhow::bail!(
+                "resolution is not supported for this operation yet; conflict retained"
+            ),
+        }
         anyhow::ensure!(
             store
-                .conflict_detail(UPLOAD_SCOPE, &path)?
+                .conflict_detail(scope, &reviewed.key)?
                 .is_some_and(|current| current.work == *reviewed),
             "conflict changed since review; list and review it again"
         );
@@ -109,6 +127,7 @@ impl CfapiWork {
             decision_id: uuid::Uuid::new_v4(),
             path: path.clone(),
             strategy,
+            scope: scope.into(),
             reviewed: reviewed.clone(),
         };
         store.enqueue(
@@ -122,22 +141,21 @@ impl CfapiWork {
         Ok(())
     }
 
-    pub(crate) fn request_reviewed_upload_resolution(
+    pub(crate) fn request_reviewed_resolution(
         store: &WorkStore,
         path: &str,
         strategy: ResolutionStrategy,
         token: &str,
     ) -> Result<()> {
         let path = validated_resolution_path(path)?;
-        let reviewed = store
-            .conflict_detail(UPLOAD_SCOPE, &path)?
-            .ok_or_else(|| anyhow::anyhow!("no unresolved upload conflict at {path}"))?
-            .work;
-        anyhow::ensure!(
-            review_token(&reviewed)? == token,
-            "conflict changed since review; list and review it again"
-        );
-        Self::request_resolution(store, &path, strategy, &reviewed)
+        for scope in [UPLOAD_SCOPE, LOCAL_SCOPE] {
+            for conflict in store.conflict_details(scope)? {
+                if review_token(scope, &conflict.work)? == token {
+                    return Self::request_resolution(store, &path, strategy, scope, &conflict.work);
+                }
+            }
+        }
+        anyhow::bail!("conflict changed since review; list and review it again")
     }
 
     pub(crate) fn drain_resolutions(&self, uploader: &dyn Uploader) -> Result<()> {
@@ -155,10 +173,21 @@ impl CfapiWork {
                             ));
                         }
                     };
-                match self.apply_upload_resolution(&lease, &request, uploader) {
+                let result = match request.scope.as_str() {
+                    UPLOAD_SCOPE => self.apply_upload_resolution(&lease, &request, uploader),
+                    LOCAL_SCOPE => self.apply_namespace_resolution(&lease, &request, uploader),
+                    _ => Ok(WorkResult::Conflict(
+                        "unsupported conflict operation; original retained".into(),
+                    )),
+                };
+                match result {
                     Ok(result) => result,
                     Err(error) => {
-                        WorkResult::Retry(format!("applying explicit resolution: {error:#}"))
+                        if is_remote_mutation_conflict(&error) {
+                            WorkResult::Conflict(format!("{error:#}"))
+                        } else {
+                            WorkResult::Retry(format!("applying explicit resolution: {error:#}"))
+                        }
                     }
                 }
             })?;
@@ -266,32 +295,7 @@ impl CfapiWork {
                 revision: reviewed_revision.into(),
             },
         )?;
-        crate::placeholder_metadata::refresh_remote_conflict_identity(
-            &self.root,
-            &path,
-            self.provider,
-            crate::placeholder_metadata::RemotePlaceholderState {
-                object_id: Some(id),
-                remote_version: Some(&head.revision),
-                remote_content_hash: None,
-                remote_size_bytes: None,
-                remote_content_fingerprint: None,
-                remote_modified_at_unix: None,
-                remote_media: None,
-            },
-        )?;
-        cf_set_not_in_sync_metadata_only(&full)?;
-        let prior = PriorPath {
-            is_dir: false,
-            object_id: Some(id.into()),
-            revision: Some(head.revision.clone()),
-        };
-        {
-            let mut baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
-            self.store
-                .observe_paths(BASELINE_SCOPE, &[(path.clone(), prior.clone())], &[])?;
-            baseline.insert(path.clone(), prior);
-        }
+        self.rebind_resolution_identity(&path, id, reviewed_revision, &head.revision, false)?;
         // Identity repair precedes authorization: a crash can replay the frozen
         // decision, and cannot leave a pending upload bound to the old identity.
         let payload = serde_json::json!({"path":path,"object_id":id,"revision":head.revision,"length":metadata.len()});
@@ -299,6 +303,74 @@ impl CfapiWork {
             .authorize_conflict(UPLOAD_SCOPE, &request.reviewed, &payload)?;
         self.notify();
         Ok(WorkResult::Complete)
+    }
+
+    pub(super) fn rebind_resolution_identity(
+        &self,
+        path: &str,
+        id: &str,
+        source_revision: &str,
+        revision: &str,
+        is_dir: bool,
+    ) -> Result<()> {
+        self.check_resolution_observation(path, id, source_revision, revision)?;
+        crate::placeholder_metadata::refresh_remote_conflict_identity(
+            &self.root,
+            path,
+            self.provider,
+            crate::placeholder_metadata::RemotePlaceholderState {
+                object_id: Some(id),
+                remote_version: Some(revision),
+                remote_content_hash: None,
+                remote_size_bytes: None,
+                remote_content_fingerprint: None,
+                remote_modified_at_unix: None,
+                remote_media: None,
+            },
+        )?;
+        if !is_dir {
+            cf_set_not_in_sync_metadata_only(&self.root.join(path.replace('/', "\\")))?;
+        }
+        let prior = PriorPath {
+            is_dir,
+            object_id: Some(id.into()),
+            revision: Some(revision.into()),
+        };
+        {
+            let mut baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
+            self.store
+                .observe_paths(BASELINE_SCOPE, &[(path.to_owned(), prior.clone())], &[])?;
+            baseline.insert(path.into(), prior);
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_resolution_observation(
+        &self,
+        path: &str,
+        id: &str,
+        source_revision: &str,
+        revision: &str,
+    ) -> Result<()> {
+        let baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
+        if baseline.get(path).is_some_and(|prior| {
+            prior
+                .object_id
+                .as_deref()
+                .is_some_and(|prior_id| prior_id != id)
+                || (prior.object_id.as_deref() == Some(id)
+                    && ![Some(source_revision), Some(revision)]
+                        .contains(&prior.revision.as_deref()))
+        }) {
+            return Err(client_sdk::ObjectMutationConflict::new(
+                "conflict-resolution",
+                format!(
+                    "independent namespace observation at {path}; current identity must be reviewed"
+                ),
+            )
+            .into());
+        }
+        Ok(())
     }
 
     /// Control connections read persisted reasons without opening an executor
@@ -313,8 +385,8 @@ impl CfapiWork {
             RESOLUTION_SCOPE,
         ] {
             for conflict in store.conflict_details(scope)? {
-                let token = if scope == UPLOAD_SCOPE {
-                    Some(review_token(&conflict.work)?)
+                let token = if scope == UPLOAD_SCOPE || scope == LOCAL_SCOPE {
+                    Some(review_token(scope, &conflict.work)?)
                 } else {
                     None
                 };

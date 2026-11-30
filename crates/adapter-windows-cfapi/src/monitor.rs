@@ -888,6 +888,7 @@ impl SyncRootMonitor {
                     .expect("rename identity"),
                 revision: entry.placeholder_revision.clone().expect("rename revision"),
                 is_dir: entry.is_dir,
+                preserve_local_content: false,
             };
             new_intents.push(intent);
         }
@@ -945,51 +946,7 @@ impl SyncRootMonitor {
     }
 
     fn snapshot_entries(&self) -> SnapshotEntries {
-        let mut snapshot = SnapshotEntries::default();
-        let walker = walkdir::WalkDir::new(&self.sync_root).into_iter();
-        for entry in walker {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) => {
-                    snapshot.walk_error_count += 1;
-                    if snapshot.walk_error_samples.len() < 8 {
-                        let location = err
-                            .path()
-                            .map(|path| {
-                                let rel_path =
-                                    path_to_relative(&self.sync_root, &path.to_string_lossy());
-                                if rel_path.is_empty() {
-                                    path.display().to_string()
-                                } else {
-                                    rel_path
-                                }
-                            })
-                            .unwrap_or_else(|| String::from("<unknown>"));
-                        snapshot
-                            .walk_error_samples
-                            .push(format!("{location}: {err}"));
-                    }
-                    continue;
-                }
-            };
-
-            let path = entry.path();
-            let rel_path = path_to_relative(&self.sync_root, &path.to_string_lossy());
-            if rel_path.is_empty()
-                || is_internal_client_identity_relative_path(&rel_path)
-                || is_internal_connection_bootstrap_relative_path(&rel_path)
-                || is_internal_remote_snapshot_relative_path(&rel_path)
-            {
-                continue;
-            }
-
-            snapshot.entries.insert(
-                rel_path.clone(),
-                snapshot_entry(&self.sync_root, &rel_path, path, entry.file_type().is_dir()),
-            );
-        }
-
-        snapshot
+        snapshot_entries_under(&self.sync_root)
     }
 
     fn seed_existing_entry(
@@ -1590,6 +1547,7 @@ impl SyncRootMonitor {
         for (path, entry) in &self.prior_paths {
             if current.contains_key(path)
                 || handled_renames.contains(path)
+                || self.work.superseded_namespace_observation(path, entry)
                 || is_internal_client_identity_relative_path(path)
                 || is_internal_connection_bootstrap_relative_path(path)
                 || is_internal_remote_snapshot_relative_path(path)
@@ -1625,6 +1583,53 @@ impl SyncRootMonitor {
         }
         Ok(())
     }
+}
+
+fn snapshot_entries_under(sync_root: &std::path::Path) -> SnapshotEntries {
+    let mut snapshot = SnapshotEntries::default();
+    let walker = walkdir::WalkDir::new(sync_root).into_iter();
+    for entry in walker {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                snapshot.walk_error_count += 1;
+                if snapshot.walk_error_samples.len() < 8 {
+                    let location = err
+                        .path()
+                        .map(|path| {
+                            let rel_path = path_to_relative(sync_root, &path.to_string_lossy());
+                            if rel_path.is_empty() {
+                                path.display().to_string()
+                            } else {
+                                rel_path
+                            }
+                        })
+                        .unwrap_or_else(|| String::from("<unknown>"));
+                    snapshot
+                        .walk_error_samples
+                        .push(format!("{location}: {err}"));
+                }
+                continue;
+            }
+        };
+
+        let path = entry.path();
+        let rel_path = path_to_relative(sync_root, &path.to_string_lossy());
+        if rel_path.is_empty()
+            || is_internal_client_identity_relative_path(&rel_path)
+            || is_internal_connection_bootstrap_relative_path(&rel_path)
+            || is_internal_remote_snapshot_relative_path(&rel_path)
+        {
+            continue;
+        }
+
+        snapshot.entries.insert(
+            rel_path.clone(),
+            snapshot_entry(sync_root, &rel_path, path, entry.file_type().is_dir()),
+        );
+    }
+
+    snapshot
 }
 
 fn should_log_dehydrate_scan_summary(

@@ -289,7 +289,7 @@ enum ConflictCommands {
         #[arg(long)]
         root_path: PathBuf,
     },
-    /// Authorize a reviewed upload conflict using the token from `conflicts list`.
+    /// Authorize a reviewed sync conflict using the token from `conflicts list`.
     Resolve {
         #[arg(long)]
         root_path: PathBuf,
@@ -335,7 +335,7 @@ fn conflicts_command(args: ConflictsArgs) -> anyhow::Result<()> {
                 "no persisted sync conflicts for this root"
             );
             let store = sync_agent_core::sync_work::WorkStore::open(journal)?;
-            crate::monitor::CfapiWork::request_reviewed_upload_resolution(
+            crate::monitor::CfapiWork::request_reviewed_resolution(
                 &store,
                 &path,
                 strategy,

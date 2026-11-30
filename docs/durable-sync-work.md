@@ -160,7 +160,8 @@ It does not acquire executor ownership or execute sync effects. Materialization
 batches identify the actual conflicting paths; healthy siblings stay out of the
 list. Terminal upload conflicts retain their typed reason and require explicit
 resolution; changing the local file's length does not authorize a stale CAS retry.
-For a bound file upload, the list includes a review token. The initial explicit
+For a bound file upload or local namespace conflict, the list includes a review
+token. The explicit
 control is `berrykeep-os-integration conflicts resolve --root-path C:/path/to/root
 --path relative/file.txt --strategy keep-local --review-token TOKEN`. It queues a
 decision for the provider executor; the control connection never runs effects.
@@ -170,8 +171,20 @@ the durable job, then repairs only identity metadata before authorizing upload.
 Replay retains that frozen head, so a later remote edit still causes a CAS
 conflict. Both the reviewed revision and the accepted upload's source revision
 remain fenced against stale snapshots. Cold, missing, replaced, or moved targets
-remain explicit conflicts without hydration. Other operation kinds and
-`keep-remote` are rejected by this initial control rather than clearing work.
+remain explicit conflicts without hydration. A local delete choice requires a
+complete topology scan proving that the same object has not been restored
+elsewhere; its guarded child dependencies remain intact. A local rename choice
+requires the same object at the reviewed destination and complete file bytes.
+The namespace CAS receipt is checkpointed before identity repair, and local file
+contents stay dirty until a separate upload succeeds against that receipt's
+revision. An interrupted rename without a provable receipt becomes a visible
+content conflict; a new explicit review can authorize the current target head.
+Cold/partial file renames retain their conflict until safe remote metadata
+handling is available. Directory rename choices currently support empty markers;
+nonempty directories remain explicit conflicts pending scoped descendant
+metadata and choices. A marker that gains a child before execution is checked
+again and remains conflicted. Other operation kinds and `keep-remote` remain rejected
+rather than clearing work.
 This adds a metadata probe per visited entry intentionally: file size, timestamps
 and previous classification cannot prove that a zero-length file has not become
 a placeholder. Probe failures defer that entry with an observable diagnostic;

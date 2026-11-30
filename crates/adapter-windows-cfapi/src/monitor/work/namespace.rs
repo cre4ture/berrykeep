@@ -1,6 +1,29 @@
 use super::*;
+mod rename;
 
 impl CfapiWork {
+    /// A completed/rebased choice can remove a durable observation between
+    /// monitor walks. Its older in-memory alias must not become a new intent.
+    /// A newly established durable baseline at the same revision remains valid.
+    pub(in crate::monitor) fn superseded_namespace_observation(
+        &self,
+        path: &str,
+        prior: &PriorPath,
+    ) -> bool {
+        if self
+            .baseline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            == Some(prior)
+        {
+            return false;
+        }
+        let fences = self.fences.lock().unwrap_or_else(|e| e.into_inner());
+        fence_lookup_key(prior.object_id.as_deref(), prior.revision.as_deref())
+            .is_some_and(|key| fences.contains_key(&key))
+    }
+
     /// Persist the old namespace removal before allowing
     /// a kind change to advance the scan baseline. Called while the path gate is
     /// held; execution remains with the complete-topology namespace worker.
@@ -270,6 +293,7 @@ impl CfapiWork {
                 object_id,
                 revision,
                 is_dir,
+                preserve_local_content,
             } = intent
             else {
                 continue;
@@ -286,6 +310,7 @@ impl CfapiWork {
                         object_id,
                         revision,
                         is_dir,
+                        preserve_local_content,
                     });
                 }
                 [] if !current.contains_key(&to) && !unknown_identity => {
@@ -312,7 +337,7 @@ impl CfapiWork {
             let intent: LocalMutation = serde_json::from_value(lease.work.payload.clone())?;
             let (result, applied) = self
                 .store
-                .execute(&lease, || self.apply_mutation(uploader, &intent))?;
+                .execute(&lease, || self.apply_mutation(uploader, &intent, &lease))?;
             if !applied {
                 tracing::debug!(
                     work = lease.work.key,
@@ -332,7 +357,12 @@ impl CfapiWork {
         Ok(())
     }
 
-    fn apply_mutation(&self, uploader: &dyn Uploader, intent: &LocalMutation) -> WorkResult {
+    fn apply_mutation(
+        &self,
+        uploader: &dyn Uploader,
+        intent: &LocalMutation,
+        lease: &sync_agent_core::sync_work::WorkLease,
+    ) -> WorkResult {
         use crate::placeholder_metadata::RemoteObjectResolution;
         let gates = crate::path_operations::gates(
             intent
@@ -390,6 +420,7 @@ impl CfapiWork {
                 object_id,
                 revision,
                 is_dir,
+                preserve_local_content,
             } => {
                 let full = self.root.join(to.replace('/', "\\"));
                 let entry = snapshot_entry(&self.root, to, &full, *is_dir);
@@ -402,6 +433,9 @@ impl CfapiWork {
                     return WorkResult::Conflict(format!(
                         "rename destination identity changed at {to}"
                     ));
+                }
+                if *preserve_local_content {
+                    return self.apply_content_preserving_rename(uploader, intent, lease, &entry);
                 }
                 let receipt = match uploader.rename_object(
                     object_id,

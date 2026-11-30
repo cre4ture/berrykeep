@@ -59,6 +59,8 @@ pub(super) enum LocalMutation {
         object_id: String,
         revision: String,
         is_dir: bool,
+        #[serde(default)]
+        preserve_local_content: bool,
     },
 }
 

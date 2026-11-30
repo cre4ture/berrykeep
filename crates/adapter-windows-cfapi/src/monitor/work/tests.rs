@@ -131,6 +131,7 @@ fn explicit_upload_resolution_rejects_a_superseded_review() {
             &work.store,
             "a.txt",
             ResolutionStrategy::KeepLocal,
+            UPLOAD_SCOPE,
             &reviewed
         )
         .unwrap_err()
@@ -138,7 +139,7 @@ fn explicit_upload_resolution_rejects_a_superseded_review() {
         .contains("changed since review")
     );
     assert!(
-        CfapiWork::request_reviewed_upload_resolution(
+        CfapiWork::request_reviewed_resolution(
             &work.store,
             "a.txt",
             ResolutionStrategy::KeepLocal,
@@ -206,6 +207,7 @@ fn explicit_bound_upload_keep_local_preserves_bytes_and_all_causal_fences() {
                 &work.store,
                 "a.txt",
                 controls::ResolutionStrategy::KeepRemote,
+                UPLOAD_SCOPE,
                 &reviewed
             )
             .is_err(),
@@ -215,6 +217,7 @@ fn explicit_bound_upload_keep_local_preserves_bytes_and_all_causal_fences() {
             &work.store,
             "a.txt",
             controls::ResolutionStrategy::KeepLocal,
+            UPLOAD_SCOPE,
             &reviewed,
         )
         .unwrap();
@@ -307,6 +310,7 @@ fn explicit_upload_resolution_replay_never_rebases_its_frozen_head() {
             &work.store,
             "a.txt",
             controls::ResolutionStrategy::KeepLocal,
+            UPLOAD_SCOPE,
             &reviewed,
         )
         .unwrap();
@@ -845,6 +849,7 @@ fn deleting_pending_directory_rename_gates_marker_on_children_and_protects_origi
         object_id: "first-parent".into(),
         revision: "r1".into(),
         is_dir: true,
+        preserve_local_content: false,
     })
     .unwrap();
     work.reconcile_pending_renames(&HashMap::new()).unwrap();

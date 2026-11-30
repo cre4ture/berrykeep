@@ -179,7 +179,7 @@ pub struct UploadReceipt {
     pub in_sync_content_fingerprint: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ObjectRenameReceipt {
     pub object_id: String,
     pub remote_version: String,
