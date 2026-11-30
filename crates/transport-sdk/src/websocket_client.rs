@@ -82,23 +82,7 @@ pub async fn connect_websocket_with_expected_server_identity(
     .await
 }
 
-pub(crate) async fn connect_rendezvous_websocket(
-    url: &Url,
-    server_ca_pem: Option<&str>,
-    client_identity_pem: Option<&[u8]>,
-) -> Result<WebSocketStream<Box<dyn AsyncIo>>> {
-    connect_websocket_with_root_trust(
-        url,
-        server_ca_pem,
-        client_identity_pem,
-        None,
-        &[],
-        RootTrustScope::PlatformAndConfiguredCa,
-    )
-    .await
-}
-
-async fn connect_websocket_with_root_trust(
+pub(crate) async fn connect_websocket_with_root_trust(
     url: &Url,
     server_ca_pem: Option<&str>,
     client_identity_pem: Option<&[u8]>,

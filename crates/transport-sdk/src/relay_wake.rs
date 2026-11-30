@@ -6,7 +6,9 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::peer::PeerIdentity;
 use crate::relay::RelayTunnelSessionKind;
-use crate::websocket_client::{AsyncIo, connect_rendezvous_websocket, websocket_url};
+use crate::websocket_client::{
+    AsyncIo, RootTrustScope, connect_websocket_with_root_trust, websocket_url,
+};
 use common::ClusterId;
 
 /// A node's registration for the long-lived relay "wake" channel: instead of
@@ -50,18 +52,44 @@ pub struct RelayWakeClient {
 }
 
 impl RelayWakeClient {
+    /// Connects with the supplied CA as the complete trust scope. The configured
+    /// rendezvous control client explicitly opts into mixed platform/private roots.
     pub async fn connect(
         base_url: &str,
         server_ca_pem: Option<&str>,
         client_identity_pem: Option<&[u8]>,
         registration: RelayWakeRegistration,
     ) -> Result<Self> {
+        Self::connect_with_root_trust(
+            base_url,
+            server_ca_pem,
+            client_identity_pem,
+            registration,
+            RootTrustScope::ConfiguredCa,
+        )
+        .await
+    }
+
+    pub(crate) async fn connect_with_root_trust(
+        base_url: &str,
+        server_ca_pem: Option<&str>,
+        client_identity_pem: Option<&[u8]>,
+        registration: RelayWakeRegistration,
+        root_trust_scope: RootTrustScope,
+    ) -> Result<Self> {
         registration.validate()?;
         let url = websocket_url(base_url, "relay/wake/ws")
             .with_context(|| format!("failed building relay wake URL from {base_url}"))?;
-        let mut websocket = connect_rendezvous_websocket(&url, server_ca_pem, client_identity_pem)
-            .await
-            .context("relay wake websocket handshake failed")?;
+        let mut websocket = connect_websocket_with_root_trust(
+            &url,
+            server_ca_pem,
+            client_identity_pem,
+            None,
+            &[],
+            root_trust_scope,
+        )
+        .await
+        .context("relay wake websocket handshake failed")?;
 
         send_wake_control(
             &mut websocket,
@@ -172,6 +200,9 @@ async fn send_wake_control(
         .await
         .context("failed sending relay wake control")
 }
+
+#[cfg(test)]
+mod trust_tests;
 
 #[cfg(test)]
 mod tests {

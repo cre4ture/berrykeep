@@ -1008,11 +1008,12 @@ impl RendezvousControlClient {
 
         let mut last_error = None;
         for base_url in &self.config.rendezvous_urls {
-            match RelayWakeClient::connect(
+            match RelayWakeClient::connect_with_root_trust(
                 base_url,
                 self.server_ca_pem.as_deref(),
                 self.client_identity_pem.as_deref(),
                 registration.clone(),
+                RootTrustScope::PlatformAndConfiguredCa,
             )
             .await
             {
