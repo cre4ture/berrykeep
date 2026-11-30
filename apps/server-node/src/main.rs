@@ -1,6 +1,7 @@
 use anyhow::Result;
 use clap::Parser;
 use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
 const SERVER_RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -49,16 +50,19 @@ fn main() -> Result<()> {
 fn run_server_node() -> Result<()> {
     run_service_runtime(
         build_runtime()?,
-        server_node_sdk::run_from_env(),
+        Box::pin(server_node_sdk::run_from_env()),
         SERVER_RUNTIME_SHUTDOWN_GRACE,
     )
 }
 
 fn run_service_runtime(
     runtime: tokio::runtime::Runtime,
-    service: impl Future<Output = Result<()>>,
+    service: Pin<Box<impl Future<Output = Result<()>>>>,
     shutdown_grace: Duration,
 ) -> Result<()> {
+    // The service future spans setup and runtime startup and can be large.
+    // Box it before this boundary so moving it through the unwind closure and
+    // Tokio does not exhaust the Windows main thread's small default stack.
     let outcome =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(service)));
     eprintln!(
@@ -229,7 +233,7 @@ mod windows_service_host {
                 .context("failed reporting BerryKeep Server Node service running")?;
             run_service_runtime(
                 runtime,
-                server_node_sdk::run_from_env_with_shutdown(shutdown_rx),
+                Box::pin(server_node_sdk::run_from_env_with_shutdown(shutdown_rx)),
                 SERVER_RUNTIME_SHUTDOWN_GRACE,
             )
         })();
@@ -331,7 +335,7 @@ mod tests {
                 Err(anyhow::anyhow!("expected server error"))
             };
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_service_runtime(runtime, service, Duration::from_millis(25))
+                run_service_runtime(runtime, Box::pin(service), Duration::from_millis(25))
             }));
             let result = match outcome {
                 Ok(result) => result.map_err(|error| format!("returned: {error}")),
