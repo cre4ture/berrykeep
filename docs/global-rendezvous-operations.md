@@ -40,10 +40,13 @@ trust to different hosts, ports, or scheme downgrades.
 WebSocket TLS setup runs on blocking workers. Transport and web-service proxy
 connections share platform-root snapshots for at most five minutes, so platform
 CA additions and withdrawals take effect without a process restart. Configured
-private CA changes apply to new connections immediately. Unavailable or partially
-loaded stores use the same retry interval; readable roots remain usable during
-that interval. OS reads happen outside the cache lock, allowing other connections
-to load roots if one read stalls.
+private CA changes apply to new connections immediately. Partially loaded stores
+retain readable roots for that interval. Empty stores are retried after five
+seconds when platform roots are required; connections with a private CA fallback
+retain the five-minute empty-store backoff. Failed empty reads cannot supersede
+usable concurrent reads, while successful snapshots, including intentional root
+withdrawals, supersede older reads. OS reads happen outside the cache lock,
+allowing other connections to load roots if one read stalls.
 
 Platform loader errors or zero usable platform roots produce a warning with
 certificate and error counts. Ignored certificates in an otherwise usable store

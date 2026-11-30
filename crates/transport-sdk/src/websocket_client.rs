@@ -19,7 +19,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 use x509_parser::prelude::FromDer;
 
-use crate::platform_roots::platform_root_certificates;
+use crate::platform_roots::{
+    platform_root_certificates, platform_root_certificates_with_private_ca_fallback,
+};
 
 const WEBSOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SERVER_CERTIFICATE_DER_BYTES: usize = 64 * 1024;
@@ -224,8 +226,13 @@ fn build_tls_client_config_with_root_trust(
 ) -> Result<rustls::ClientConfig> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let roots =
-        websocket_root_certificates(server_ca_pem, root_trust_scope, platform_root_certificates)?;
+    let roots = websocket_root_certificates(server_ca_pem, root_trust_scope, || {
+        if server_ca_pem.is_some() {
+            platform_root_certificates_with_private_ca_fallback()
+        } else {
+            platform_root_certificates()
+        }
+    })?;
 
     let config = match expected_server_identity {
         Some(expected) => {

@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const PLATFORM_ROOT_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const REQUIRED_ROOT_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 static PLATFORM_ROOTS: PlatformRootCache = PlatformRootCache {
     roots: Mutex::new(None),
@@ -16,8 +17,26 @@ struct PlatformRootCache {
 
 struct CachedPlatformRoots {
     roots: RootCertStore,
-    expires_at: Instant,
+    loaded_at: Instant,
     generation: u64,
+    load_failed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlatformRootRequirement {
+    Required,
+    PrivateCaFallback,
+}
+
+impl CachedPlatformRoots {
+    fn is_fresh_for(&self, now: Instant, requirement: PlatformRootRequirement) -> bool {
+        let ttl = if self.roots.is_empty() && requirement == PlatformRootRequirement::Required {
+            REQUIRED_ROOT_RETRY_DELAY
+        } else {
+            PLATFORM_ROOT_CACHE_TTL
+        };
+        now < self.loaded_at + ttl
+    }
 }
 
 impl PlatformRootCache {
@@ -42,6 +61,15 @@ impl PlatformRootCache {
         clock: impl Fn() -> Instant,
         load_native_certs: impl FnOnce() -> rustls_native_certs::CertificateResult,
     ) -> Result<RootCertStore> {
+        self.load_for(clock, PlatformRootRequirement::Required, load_native_certs)
+    }
+
+    fn load_for(
+        &self,
+        clock: impl Fn() -> Instant,
+        requirement: PlatformRootRequirement,
+        load_native_certs: impl FnOnce() -> rustls_native_certs::CertificateResult,
+    ) -> Result<RootCertStore> {
         let now = clock();
         let observed_generation = {
             let cached = self
@@ -49,34 +77,44 @@ impl PlatformRootCache {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(entry) = cached.as_ref()
-                && now < entry.expires_at
+                && entry.is_fresh_for(now, requirement)
             {
                 return Ok(entry.roots.clone());
             }
-            cached.as_ref().map(|entry| entry.generation)
+            cached.as_ref().map_or(0, |entry| entry.generation)
         };
 
         // OS and logging calls must not hold the shared cache lock. Another
         // connection can make progress even if one platform-store read stalls.
-        let roots = parse_native_roots(load_native_certs());
+        let native = load_native_certs();
+        let native_store_failed = !native.errors.is_empty();
+        let roots = parse_native_roots(native);
+        let load_failed = roots.is_empty() && native_store_failed;
         let loaded_at = clock();
         let mut cached = self
             .roots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = cached.as_ref()
-            && (Some(entry.generation) != observed_generation || loaded_at < entry.expires_at)
+            && (entry.generation != observed_generation
+                || (entry.is_fresh_for(loaded_at, requirement)
+                    && (!entry.load_failed || roots.is_empty())))
         {
             return Ok(entry.roots.clone());
         }
-        // Prefer a snapshot published by a racing load, even if it has expired
-        // while this read stalled. A late read must not republish older roots or
-        // extend the newer snapshot's expiry. The next connection can refresh it.
-        // Start the TTL after I/O completes, including for healthy stores.
+        // Successful publications advance the generation, including a clean
+        // empty store that withdraws all roots. Failed empty reads only update
+        // retry timing, so they cannot supersede a usable concurrent read.
+        // A newer successful snapshot always wins, even after it expires.
         *cached = Some(CachedPlatformRoots {
             roots: roots.clone(),
-            expires_at: loaded_at + PLATFORM_ROOT_CACHE_TTL,
-            generation: observed_generation.unwrap_or(0).wrapping_add(1),
+            loaded_at,
+            generation: if load_failed {
+                observed_generation
+            } else {
+                observed_generation.wrapping_add(1)
+            },
+            load_failed,
         });
         Ok(roots)
     }
@@ -84,13 +122,22 @@ impl PlatformRootCache {
 
 /// Returns platform trust roots from the shared process cache.
 ///
-/// All snapshots expire after five minutes, including unavailable and partially
-/// loaded stores. Readable roots remain usable during that interval; an empty
-/// snapshot allows callers to retain their configured private CA fallback.
+/// Usable snapshots expire after five minutes, including partially loaded stores.
+/// Empty stores are retried after five seconds so callers that require platform
+/// roots recover promptly. A successful newer snapshot supersedes older reads;
+/// a failed empty read does not supersede a usable concurrent read.
 /// Loading and refreshing perform blocking OS I/O outside the cache lock, so
 /// async callers should call this from a blocking worker.
 pub fn platform_root_certificates() -> Result<RootCertStore> {
     PLATFORM_ROOTS.load(rustls_native_certs::load_native_certs)
+}
+
+pub(crate) fn platform_root_certificates_with_private_ca_fallback() -> Result<RootCertStore> {
+    PLATFORM_ROOTS.load_for(
+        Instant::now,
+        PlatformRootRequirement::PrivateCaFallback,
+        rustls_native_certs::load_native_certs,
+    )
 }
 
 pub(crate) fn parse_native_roots(native: rustls_native_certs::CertificateResult) -> RootCertStore {
@@ -137,6 +184,121 @@ mod tests {
             .unwrap()
             .der()
             .clone()
+    }
+
+    fn failed_native_certificates() -> rustls_native_certs::CertificateResult {
+        let mut result = rustls_native_certs::CertificateResult::default();
+        result.errors.push(rustls_native_certs::Error {
+            context: "test unavailable platform store",
+            kind: rustls_native_certs::ErrorKind::Io {
+                inner: std::io::Error::new(std::io::ErrorKind::NotFound, "bundle being replaced"),
+                path: "test-platform-store.pem".into(),
+            },
+        });
+        result
+    }
+
+    #[test]
+    fn required_platform_roots_retry_empty_stores_without_the_full_cache_delay() {
+        let cache = PlatformRootCache::default();
+        let now = Instant::now();
+        cache.load_at(now, failed_native_certificates).unwrap();
+        let recovered = cache
+            .load_at(now + REQUIRED_ROOT_RETRY_DELAY, || {
+                native_certificates(test_ca())
+            })
+            .unwrap();
+        assert!(
+            !recovered.is_empty(),
+            "required platform roots must recover promptly"
+        );
+    }
+
+    #[test]
+    fn usable_platform_roots_win_a_race_with_a_failed_empty_load() {
+        let cache = PlatformRootCache::default();
+        let now = Instant::now();
+        let roots = cache
+            .load_at(now, || {
+                cache.load_at(now, failed_native_certificates).unwrap();
+                native_certificates(test_ca())
+            })
+            .unwrap();
+        assert!(
+            !roots.is_empty(),
+            "a failed racing read must not discard usable roots"
+        );
+        assert!(
+            !cache
+                .load_at(now, || panic!("usable roots must be cached"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn private_ca_fallback_keeps_backoff_without_delaying_required_roots() {
+        let cache = PlatformRootCache::default();
+        let now = Instant::now();
+        cache
+            .load_for(
+                || now,
+                PlatformRootRequirement::PrivateCaFallback,
+                failed_native_certificates,
+            )
+            .unwrap();
+        cache
+            .load_for(
+                || now + PLATFORM_ROOT_CACHE_TTL - Duration::from_nanos(1),
+                PlatformRootRequirement::PrivateCaFallback,
+                || panic!("private CA fallback should retain the full empty-store backoff"),
+            )
+            .unwrap();
+        let required = cache
+            .load_at(now + REQUIRED_ROOT_RETRY_DELAY, || {
+                native_certificates(test_ca())
+            })
+            .unwrap();
+        assert!(
+            !required.is_empty(),
+            "fallback callers must not delay required root recovery"
+        );
+    }
+
+    #[test]
+    fn failed_platform_read_cannot_replace_a_racing_usable_snapshot() {
+        let cache = PlatformRootCache::default();
+        let now = Instant::now();
+        let roots = cache
+            .load_at(now, || {
+                cache
+                    .load_at(now, || native_certificates(test_ca()))
+                    .unwrap();
+                failed_native_certificates()
+            })
+            .unwrap();
+        assert!(
+            !roots.is_empty(),
+            "a failed read must reuse a newer successful snapshot"
+        );
+    }
+
+    #[test]
+    fn successful_empty_snapshot_preserves_root_withdrawal_during_a_race() {
+        let cache = PlatformRootCache::default();
+        let now = Instant::now();
+        let roots = cache
+            .load_at(now, || {
+                cache
+                    .load_at(now, rustls_native_certs::CertificateResult::default)
+                    .unwrap();
+                native_certificates(test_ca())
+            })
+            .unwrap();
+        assert!(
+            roots.is_empty(),
+            "a successful newer withdrawal must remain authoritative"
+        );
     }
 
     #[test]
@@ -209,7 +371,7 @@ mod tests {
         assert!(
             cache
                 .load_at(
-                    now + PLATFORM_ROOT_CACHE_TTL - Duration::from_nanos(1),
+                    now + REQUIRED_ROOT_RETRY_DELAY - Duration::from_nanos(1),
                     || panic!("a cached failure must not repeat its scan or warning")
                 )
                 .unwrap()
