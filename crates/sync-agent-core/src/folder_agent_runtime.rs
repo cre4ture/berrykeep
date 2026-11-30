@@ -951,7 +951,7 @@ fn run_folder_agent_inner<B: FolderAgentLocalBackend>(
             continue;
         };
         state_store
-            .upsert_baseline_entry_with_hash(
+            .replace_baseline_file(
                 path,
                 entry_state,
                 remote_hashes_before_remote_sync
@@ -2020,11 +2020,7 @@ fn download_remote_file_with_logging<B: FolderAgentLocalBackend>(
 
             if let Some(store) = state_store {
                 store
-                    .upsert_baseline_entry_with_hash(
-                        local_relative_path,
-                        &entry_state,
-                        remote_content_hash,
-                    )
+                    .replace_baseline_file(local_relative_path, &entry_state, remote_content_hash)
                     .with_context(|| {
                         format!("failed to persist baseline file entry for {local_relative_path}")
                     })?;
@@ -2153,9 +2149,9 @@ fn remove_local_path_with_logging<B: FolderAgentLocalBackend>(
         Ok(()) => {
             if let Some(store) = state_store {
                 store
-                    .remove_baseline_entry(relative_path)
+                    .remove_baseline_subtree(relative_path)
                     .with_context(|| {
-                        format!("failed to remove baseline entry for {relative_path}")
+                        format!("failed to remove baseline subtree for {relative_path}")
                     })?;
             }
 
@@ -2463,7 +2459,7 @@ fn matching_local_entry_for_remote_file_change<B: FolderAgentLocalBackend>(
 
     if let Some(store) = state_store {
         store
-            .upsert_baseline_entry_with_hash(path, &entry_state, Some(remote_content_hash))
+            .replace_baseline_file(path, &entry_state, Some(remote_content_hash))
             .with_context(|| format!("failed to persist baseline file entry for {path}"))?;
     }
 
@@ -3386,7 +3382,7 @@ fn download_remote_file(
             .with_context(|| format!("failed to inspect downloaded file {}", target.display()))?;
         let entry_state = local_entry_state_from_metadata(&metadata);
         store
-            .upsert_baseline_entry_with_hash(local_relative_path, &entry_state, remote_content_hash)
+            .replace_baseline_file(local_relative_path, &entry_state, remote_content_hash)
             .with_context(|| {
                 format!("failed to persist baseline file entry for {local_relative_path}")
             })?;

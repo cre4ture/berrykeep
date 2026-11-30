@@ -109,6 +109,11 @@ This includes observed implicit parent directories, even when the remote namespa
 contains only file keys. Parent rows commit together before a download or a
 matching-file job is acknowledged. Startup retains these logical parents without
 inventing remote directory markers; later child work rechecks their stored kinds.
+Successful recursive removals also retire persisted descendants and hashes.
+A downloaded or verified matching file replaces its old baseline subtree in one
+transaction; a failure preserves the old baseline, and an unhashed download
+cannot inherit old content evidence. Literal indexed ranges preserve unrelated
+prefix siblings.
 
 Dependency readiness is normalized into indexed due-work rows. Blocked descendants
 and completed rows are absent from the claim index. Terminal history outside the

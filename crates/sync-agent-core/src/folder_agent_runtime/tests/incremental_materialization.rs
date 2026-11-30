@@ -1,6 +1,8 @@
 use super::*;
 use crate::sync_work::{WorkResult, WorkStore, now_ms};
 
+mod baseline_effects;
+
 const SCOPE: &str = "folder-materialization";
 
 struct Fixture {

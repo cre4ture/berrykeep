@@ -382,10 +382,36 @@ impl StartupStateStore {
         Ok(())
     }
     pub fn remove_baseline_subtree(&self, path: &str) -> Result<()> {
-        self.sqlite_connection()?.execute(
-            "DELETE FROM baseline_entries WHERE path=?1 OR substr(path,1,length(?1)+1)=?1||'/'",
-            [path],
-        )?;
+        Self::remove_baseline_subtree_on(&self.sqlite_connection()?, path)
+    }
+
+    /// An accepted remote file replaces its previous baseline namespace atomically.
+    /// Keep generic upserts separate: local mutation history may still be needed.
+    pub(crate) fn replace_baseline_file(
+        &self,
+        path: &str,
+        entry: &LocalEntryState,
+        content_hash: Option<&str>,
+    ) -> Result<()> {
+        if entry.kind != LocalEntryKind::File {
+            bail!("baseline file replacement requires a file at {path}");
+        }
+        let mut connection = self.sqlite_connection()?;
+        let tx = connection.transaction()?;
+        Self::remove_baseline_subtree_on(&tx, path)?;
+        Self::upsert_baseline_entry_on(&tx, path, entry, content_hash)?;
+        tx.commit()
+            .context("failed to commit downloaded file baseline")
+    }
+
+    fn remove_baseline_subtree_on(connection: &Connection, path: &str) -> Result<()> {
+        // Literal binary ranges use the path index even for wildcard characters.
+        connection
+            .execute(
+                "DELETE FROM baseline_entries WHERE path=?1 OR (path>=?1||'/' AND path<?1||'0')",
+                [path],
+            )
+            .with_context(|| format!("failed to delete sqlite baseline subtree for {path}"))?;
         Ok(())
     }
 
