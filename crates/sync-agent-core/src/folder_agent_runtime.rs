@@ -5088,6 +5088,7 @@ mod tests {
                             .set_read_timeout(Some(Duration::from_secs(5)))
                             .unwrap();
                         let mut bytes = [0; 8192];
+                        stream.set_nonblocking(false).unwrap();
                         let count = stream.read(&mut bytes).unwrap();
                         stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                         return String::from_utf8_lossy(&bytes[..count]).into_owned();
