@@ -104,6 +104,11 @@ and completed rows are absent from the claim index. Terminal history outside the
 current desired plan can be pruned while retaining active prerequisites and current
 desired completions. Directory preconditions share one tree capture per planning
 or execution batch rather than walking the entire root for every directory.
+Lease renewal uses one lazy worker shared by journal clones. It sleeps without a
+timer when idle and renews through execution and finalization, including the exact
+resource still held by superseded work. Registration cleanup runs on errors and
+panics. The worker holds a weak journal connection and never retains executor
+ownership; command traffic cannot postpone an overdue renewal.
 The shared journal also supports indexed reads for exact resources and observation
 keys, and reconciliation scoped to explicitly authoritative resources. Such a
 partial plan preserves unrelated desired work, conflicts and leases. Moving a job

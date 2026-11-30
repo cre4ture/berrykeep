@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod heartbeat;
 mod publication;
 mod selection;
 pub use publication::{ObservationChange, PublicationOutcome};
@@ -75,6 +76,7 @@ pub struct WorkStore {
     connection: Arc<Mutex<Connection>>,
     path: PathBuf,
     executor_owner: Option<Arc<Mutex<Connection>>>,
+    renewal: Arc<heartbeat::RenewalService>,
 }
 
 // Only eligible work is indexed here. Completed jobs and blocked descendants are
@@ -207,8 +209,10 @@ impl WorkStore {
             tx.commit()?;
         }
         connection.execute("CREATE INDEX IF NOT EXISTS sync_work_terminal ON sync_work(finished_at) WHERE state IN ('complete','cancelled')",[])?;
+        let connection = Arc::new(Mutex::new(connection));
         Ok(Self {
-            connection: Arc::new(Mutex::new(connection)),
+            renewal: Arc::new(heartbeat::RenewalService::new(Arc::downgrade(&connection))),
+            connection,
             path: path.to_path_buf(),
             executor_owner: None,
         })
@@ -406,14 +410,12 @@ impl WorkStore {
     }
     pub fn renew(&self, lease: &WorkLease, now: i64, lease_ms: i64) -> Result<bool> {
         let mut connection = self.lock()?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let renewed=tx.execute("UPDATE sync_work_resources SET lease_until=?6 WHERE resource=?1 AND scope=?2 AND key=?3 AND generation=?4 AND token=?5",params![lease.work.resource,lease.scope,lease.work.key,lease.generation,lease.token,now.saturating_add(lease_ms)])?==1;
-        if renewed {
-            tx.execute("UPDATE sync_work SET lease_until=?5 WHERE scope=?1 AND key=?2 AND generation=?3 AND token=?4 AND state='running'",params![lease.scope,lease.work.key,lease.generation,lease.token,now.saturating_add(lease_ms)])?;
-            postpone_resource(&tx, &lease.work.resource)?;
-        }
-        tx.commit()?;
-        Ok(renewed)
+        heartbeat::renew_connection(
+            &mut connection,
+            &heartbeat::LeaseProof::from(lease),
+            now,
+            lease_ms,
+        )
     }
     pub fn finish(&self, lease: &WorkLease, result: WorkResult, now: i64) -> Result<bool> {
         self.finish_with_retirement(lease, result, now, false)
@@ -465,25 +467,8 @@ impl WorkStore {
         execute: impl FnOnce() -> R,
         finalize: impl FnOnce(R) -> Result<T>,
     ) -> Result<T> {
-        let (stop, receiver) = std::sync::mpsc::channel();
-        let store = self.clone();
-        let owned = lease.clone();
-        let heartbeat = std::thread::spawn(move || {
-            while receiver
-                .recv_timeout(Duration::from_secs(10))
-                .is_err_and(|error| error == std::sync::mpsc::RecvTimeoutError::Timeout)
-            {
-                match store.renew(&owned, now_ms(), 120_000) {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(error) => tracing::warn!("sync work lease renewal will retry: {error:#}"),
-                }
-            }
-        });
-        let result = execute();
-        let _ = stop.send(());
-        let _ = heartbeat.join();
-        finalize(result)
+        let _renewal = self.renewal.register(lease)?;
+        finalize(execute())
     }
     pub fn rearm_completed(&self, scope: &str, key: &str) -> Result<()> {
         self.change_state(scope, key, "complete", "pending")
