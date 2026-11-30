@@ -414,8 +414,18 @@ impl WorkStore {
         Ok(renewed)
     }
     pub fn finish(&self, lease: &WorkLease, result: WorkResult, now: i64) -> Result<bool> {
-        let (state, error, delay) = match result {
-            WorkResult::Complete => ("complete", None, 0),
+        self.finish_with_retirement(lease, result, now, false)
+    }
+    fn finish_with_retirement(
+        &self,
+        lease: &WorkLease,
+        result: WorkResult,
+        now: i64,
+        retire: bool,
+    ) -> Result<bool> {
+        let mut retire = retire && matches!(result, WorkResult::Complete);
+        let (mut state, error, delay) = match result {
+            WorkResult::Complete => (if retire { "cancelled" } else { "complete" }, None, 0),
             WorkResult::Conflict(error) => ("conflict", Some(error), 0),
             WorkResult::Retry(error) => (
                 "pending",
@@ -425,8 +435,27 @@ impl WorkStore {
         };
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if retire {
+            let has_active_dependents: bool = tx.query_row("SELECT EXISTS(
+                SELECT 1 FROM sync_work w JOIN sync_work_dependencies d ON d.scope=w.scope AND d.dependency=w.key
+                JOIN sync_work child ON child.scope=d.scope AND child.key=d.key
+                WHERE w.scope=?1 AND w.key=?2 AND w.generation=?3 AND w.token=?4 AND w.state='running'
+                AND child.state IN ('pending','running','conflict'))",params![lease.scope,lease.work.key,lease.generation,lease.token], |row| row.get(0))?;
+            if has_active_dependents {
+                // Completion must still release the dependents. Retaining the
+                // prerequisite proof is safer than replaying its successful effect.
+                retire = false;
+                state = "complete";
+            }
+        }
         let applied=tx.execute("UPDATE sync_work SET state=?5,error=?6,available_at=?7,lease_until=0,finished_at=?8 WHERE scope=?1 AND key=?2 AND generation=?3 AND token=?4 AND state='running'
-            AND EXISTS(SELECT 1 FROM sync_work_resources a WHERE a.resource=sync_work.resource AND a.scope=?1 AND a.key=?2 AND a.generation=?3 AND a.token=?4)",params![lease.scope,lease.work.key,lease.generation,lease.token,state,error,now.saturating_add(delay),if state=="complete" {now}else{0}])?==1;
+            AND EXISTS(SELECT 1 FROM sync_work_resources a WHERE a.resource=sync_work.resource AND a.scope=?1 AND a.key=?2 AND a.generation=?3 AND a.token=?4)",params![lease.scope,lease.work.key,lease.generation,lease.token,state,error,now.saturating_add(delay),if state=="complete" || retire {now}else{0}])?==1;
+        if applied && retire {
+            tx.execute(
+                "DELETE FROM sync_work_desired WHERE scope=?1 AND key=?2",
+                params![lease.scope, lease.work.key],
+            )?;
+        }
         tx.execute("DELETE FROM sync_work_resources WHERE resource=?1 AND scope=?2 AND key=?3 AND generation=?4 AND token=?5",params![lease.work.resource,lease.scope,lease.work.key,lease.generation,lease.token])?;
         refresh_ready(&tx, &lease.scope, &lease.work.key)?;
         postpone_resource(&tx, &lease.work.resource)?;
@@ -440,6 +469,24 @@ impl WorkStore {
         &self,
         lease: &WorkLease,
         execute: impl FnOnce() -> WorkResult,
+    ) -> Result<(WorkResult, bool)> {
+        self.execute_with_retirement(lease, execute, false)
+    }
+    /// Complete a one-time desired operation and retire it in the acknowledgement
+    /// transaction. Retry/conflict remain active. Active dependents defer retirement
+    /// so the successful prerequisite remains complete and can release them.
+    pub fn execute_and_retire(
+        &self,
+        lease: &WorkLease,
+        execute: impl FnOnce() -> WorkResult,
+    ) -> Result<(WorkResult, bool)> {
+        self.execute_with_retirement(lease, execute, true)
+    }
+    fn execute_with_retirement(
+        &self,
+        lease: &WorkLease,
+        execute: impl FnOnce() -> WorkResult,
+        retire: bool,
     ) -> Result<(WorkResult, bool)> {
         let (stop, receiver) = std::sync::mpsc::channel();
         let store = self.clone();
@@ -459,7 +506,7 @@ impl WorkStore {
         let result = execute();
         let _ = stop.send(());
         let _ = heartbeat.join();
-        let applied = self.finish(lease, result.clone(), now_ms())?;
+        let applied = self.finish_with_retirement(lease, result.clone(), now_ms(), retire)?;
         Ok((result, applied))
     }
     pub fn rearm_completed(&self, scope: &str, key: &str) -> Result<()> {

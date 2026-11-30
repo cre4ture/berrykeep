@@ -91,6 +91,10 @@ keys, and reconciliation scoped to explicitly authoritative resources. Such a
 partial plan preserves unrelated desired work, conflicts and leases. Moving a job
 between resources requires authority over both; cancelling a prerequisite updates
 dependent readiness without cancelling those dependent jobs.
+One-time jobs can retire successful work in the acknowledgement transaction,
+removing its desired membership while retaining normal terminal history. Active
+dependents defer retirement so the prerequisite still releases them; failed work
+keeps its normal retry or conflict state.
 
 Folder queue conflicts appear in the existing conflict list and resolution API.
 An explicit keep-remote choice preserves the local file or directory before the

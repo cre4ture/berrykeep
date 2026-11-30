@@ -1,6 +1,73 @@
 use super::*;
 
 #[test]
+fn successful_one_time_work_retires_atomically_and_can_be_planned_again() {
+    let (root, store) = store();
+    store
+        .reconcile("scope", &[op("delete", 1), op("positive", 1)])
+        .unwrap();
+    let lease = store
+        .claim_key("scope", "delete", now_ms(), 120_000)
+        .unwrap()
+        .unwrap();
+    let (result, applied) = store
+        .execute_and_retire(&lease, || WorkResult::Complete)
+        .unwrap();
+    assert!(matches!(result, WorkResult::Complete) && applied);
+    drop(store);
+    let store = WorkStore::open(root.join("work.sqlite")).unwrap();
+    assert_eq!(store.all_work("scope").unwrap(), vec![op("positive", 1)]);
+    store
+        .reconcile_resources("scope", &["delete".into()], &[op("delete", 1)])
+        .unwrap();
+    let next = store
+        .claim_key("scope", "delete", now_ms(), 120_000)
+        .unwrap()
+        .unwrap();
+    assert!(
+        !store
+            .execute_and_retire(&lease, || WorkResult::Complete)
+            .unwrap()
+            .1
+    );
+    assert!(
+        store
+            .checkpoint(&next, &json!({"new_generation":true}))
+            .unwrap()
+    );
+    let (_, applied) = store
+        .execute_and_retire(&next, || WorkResult::Retry("offline".into()))
+        .unwrap();
+    assert!(applied);
+    assert_eq!(store.status("scope").unwrap().pending, 2);
+}
+
+#[test]
+fn one_time_completion_retains_proof_needed_by_active_dependents() {
+    let (_, store) = store();
+    let mut child = op("child", 1);
+    child.depends_on.push("parent".into());
+    store.reconcile("scope", &[op("parent", 1), child]).unwrap();
+    let parent = store
+        .claim_key("scope", "parent", now_ms(), 120_000)
+        .unwrap()
+        .unwrap();
+    assert!(
+        store
+            .execute_and_retire(&parent, || WorkResult::Complete)
+            .unwrap()
+            .1
+    );
+    assert_eq!(store.status("scope").unwrap().completed, 1);
+    assert!(
+        store
+            .claim_key("scope", "child", now_ms(), 120_000)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
 fn selected_reads_ignore_unrelated_corrupt_history_and_use_indexes() {
     let (root, store) = store();
     store
