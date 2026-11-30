@@ -8,9 +8,19 @@ pub(crate) fn with_java_exception_boundary<T>(
     operation: impl FnOnce(&mut JNIEnv<'_>) -> Result<T>,
 ) -> Result<T> {
     let result = operation(env);
+    let Some(description) = take_pending_java_exception_description(env)? else {
+        return result;
+    };
+    match result {
+        Ok(_) => Err(anyhow::anyhow!(description)),
+        Err(error) => Err(error).context(description),
+    }
+}
+
+fn take_pending_java_exception_description(env: &mut JNIEnv<'_>) -> Result<Option<String>> {
     let exception = env.exception_occurred()?;
     if exception.is_null() {
-        return result;
+        return Ok(None);
     }
     env.exception_clear()?;
     let description = (|| -> Result<String> {
@@ -23,10 +33,19 @@ pub(crate) fn with_java_exception_boundary<T>(
     env.exception_clear()?;
     let description =
         description.unwrap_or_else(|_| "Java exception (description unavailable)".into());
-    match result {
-        Ok(_) => Err(anyhow::anyhow!(description)),
-        Err(error) => Err(error).context(description),
-    }
+    Ok(Some(description))
+}
+
+/// Convert stream failures before cleanup can replace the pending Java exception.
+pub(crate) fn java_io_error(env: &mut JNIEnv<'_>, error: jni::errors::Error) -> std::io::Error {
+    let description = match take_pending_java_exception_description(env) {
+        Ok(Some(description)) => description,
+        Ok(None) => error.to_string(),
+        Err(capture_error) => {
+            format!("{error}; failed to capture Java exception: {capture_error:#}")
+        }
+    };
+    std::io::Error::other(description)
 }
 
 /// Keep a pending operation exception intact while running best-effort cleanup.
@@ -43,10 +62,4 @@ pub(crate) fn with_java_cleanup(
         env.throw(operation_exception)?;
     }
     cleanup_result
-}
-
-pub(crate) fn clear_pending_java_exception(env: &mut JNIEnv<'_>) {
-    if env.exception_check().unwrap_or(false) {
-        let _ = env.exception_clear();
-    }
 }

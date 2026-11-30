@@ -12,6 +12,9 @@ object RustClientTestBridge {
     external fun fingerprintSafInputStream(input: java.io.InputStream, sizeBytes: Long): String
 
     @JvmStatic
+    external fun exerciseSafOutputStream(output: java.io.OutputStream, operation: String)
+
+    @JvmStatic
     external fun getAndroidSystemDnsServerCount(): Int
 
     @JvmStatic

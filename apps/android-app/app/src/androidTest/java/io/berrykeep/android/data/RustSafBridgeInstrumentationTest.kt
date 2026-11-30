@@ -25,6 +25,41 @@ class RustSafBridgeInstrumentationTest {
     }
 
     @Test
+    fun nativeOutputFailuresRetainJavaDetailsAndDoNotGetReplacedByAbortFailures() {
+        listOf("write", "flush", "finish", "abort").forEach { operation ->
+            val output = FailingOutputStream(operation)
+            val error = assertThrows(RuntimeException::class.java) {
+                RustClientTestBridge.exerciseSafOutputStream(output, operation)
+            }
+            assertTrue(error.message.orEmpty(), error.message.orEmpty().contains("$operation failure"))
+            assertTrue(error.message.orEmpty().contains(
+                if (operation == "write") "SecurityException" else "IOException",
+            ))
+            if (operation != "abort") {
+                assertFalse(error.message.orEmpty().contains("abort failure"))
+            }
+            assertEquals(if (operation == "finish") 0 else 1, output.abortCount.get())
+        }
+    }
+
+    private class FailingOutputStream(private val operation: String) : java.io.OutputStream() {
+        val abortCount = java.util.concurrent.atomic.AtomicInteger()
+        override fun write(value: Int) {
+            if (operation == "write") throw SecurityException("write failure")
+        }
+        override fun flush() {
+            if (operation == "flush") throw java.io.IOException("flush failure")
+        }
+        override fun close() {
+            if (operation == "finish") throw java.io.IOException("finish failure")
+        }
+        fun abort() {
+            abortCount.incrementAndGet()
+            throw java.io.IOException("abort failure")
+        }
+    }
+
+    @Test
     fun nativeInputCleanupFailurePreservesCompletedFingerprint() {
         val bytes = byteArrayOf(1, 2, 3)
         val expected = RustClientTestBridge.fingerprintSafInputStream(bytes.inputStream(), bytes.size.toLong())

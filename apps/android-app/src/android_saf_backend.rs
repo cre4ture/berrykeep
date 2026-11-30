@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-use crate::java_exception_boundary::{clear_pending_java_exception, with_java_cleanup};
+use crate::java_exception_boundary::{java_io_error, with_java_cleanup};
 use anyhow::{Context, Result};
 use client_sdk::BerryKeepClient;
 use common::content_fingerprint::FingerprintingReader;
@@ -813,9 +813,10 @@ impl<'env, 'local> JavaOutputStreamWriter<'env, 'local> {
         let java_buffer = match env.new_byte_array(Self::BUFFER_SIZE as i32) {
             Ok(buffer) => buffer,
             Err(error) => {
-                clear_pending_java_exception(env);
-                let _ = env.call_method(&output_stream, "abort", "()V", &[]);
-                clear_pending_java_exception(env);
+                let _ = with_java_cleanup(env, |env| {
+                    env.call_method(&output_stream, "abort", "()V", &[])?;
+                    Ok(())
+                });
                 return Err(error.into());
             }
         };
@@ -837,7 +838,7 @@ impl<'env, 'local> JavaOutputStreamWriter<'env, 'local> {
             .call_method(&self.output_stream, "close", "()V", &[]);
         match result {
             Ok(_) => Ok(()),
-            Err(error) => Err(jni_output_error(self.env, error)),
+            Err(error) => Err(java_io_error(self.env, error)),
         }
     }
 
@@ -846,14 +847,12 @@ impl<'env, 'local> JavaOutputStreamWriter<'env, 'local> {
             return Ok(());
         }
         self.finalized = true;
-        clear_pending_java_exception(self.env);
-        let result = self
-            .env
-            .call_method(&self.output_stream, "abort", "()V", &[]);
-        match result {
-            Ok(_) => Ok(()),
-            Err(error) => Err(jni_output_error(self.env, error)),
-        }
+        let output_stream = &self.output_stream;
+        with_java_cleanup(self.env, |env| {
+            env.call_method(output_stream, "abort", "()V", &[])?;
+            Ok(())
+        })
+        .map_err(|error| std::io::Error::other(format!("{error:#}")))
     }
 }
 
@@ -871,7 +870,7 @@ impl Write for JavaOutputStreamWriter<'_, '_> {
                 .env
                 .set_byte_array_region(&self.java_buffer, 0, byte_slice)
             {
-                return Err(jni_output_error(self.env, error));
+                return Err(java_io_error(self.env, error));
             }
             let result = self.env.call_method(
                 &self.output_stream,
@@ -884,7 +883,7 @@ impl Write for JavaOutputStreamWriter<'_, '_> {
                 ],
             );
             if let Err(error) = result {
-                return Err(jni_output_error(self.env, error));
+                return Err(java_io_error(self.env, error));
             }
             written += chunk_len;
         }
@@ -898,7 +897,7 @@ impl Write for JavaOutputStreamWriter<'_, '_> {
             .call_method(&self.output_stream, "flush", "()V", &[]);
         match result {
             Ok(_) => Ok(()),
-            Err(error) => Err(jni_output_error(self.env, error)),
+            Err(error) => Err(java_io_error(self.env, error)),
         }
     }
 }
@@ -907,11 +906,6 @@ impl Drop for JavaOutputStreamWriter<'_, '_> {
     fn drop(&mut self) {
         let _ = self.abort();
     }
-}
-
-fn jni_output_error(env: &mut JNIEnv<'_>, error: jni::errors::Error) -> std::io::Error {
-    clear_pending_java_exception(env);
-    std::io::Error::other(error.to_string())
 }
 
 fn upload_saf_file(
@@ -967,6 +961,22 @@ fn fingerprint_java_input_stream<'local>(
         }
     }
     fingerprinting_reader.finish()
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn test_output_stream(stream: GlobalRef, operation: String) -> Result<()> {
+    with_bridge_env(|env, _class| {
+        let output_stream = env.new_local_ref(stream.as_obj())?;
+        let mut writer = JavaOutputStreamWriter::new(env, output_stream)?;
+        match operation.as_str() {
+            "write" => writer.write_all(b"x"),
+            "flush" => writer.flush(),
+            "finish" => writer.finish(),
+            "abort" => writer.abort(),
+            _ => anyhow::bail!("unknown output stream test operation: {operation}"),
+        }
+        .context("SAF output stream operation failed")
+    })
 }
 
 #[cfg(debug_assertions)]
