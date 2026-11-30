@@ -90,7 +90,8 @@ Purpose: fast bootstrap for coding sessions without replaying full tool/chat his
   The web-service proxy reuses the exported transport helper instead of a separate cache.
   All snapshots expire after five minutes, bounding scans and warnings while
   applying platform CA changes. OS reads run outside the shared cache lock;
-  cache poisoning is recoverable.
+  cache poisoning is recoverable. Publish generations prevent stalled reads from
+  replacing newer snapshots, even after the newer snapshot expires.
 - Platform loader errors or zero usable roots emit a warning while a configured
   private CA remains usable. Ignored entries in a usable store are debug diagnostics.
 - Quick validation: `cargo +stable test -p transport-sdk -p server-node-sdk --lib`.

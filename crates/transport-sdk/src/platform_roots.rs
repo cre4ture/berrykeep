@@ -17,6 +17,7 @@ struct PlatformRootCache {
 struct CachedPlatformRoots {
     roots: RootCertStore,
     expires_at: Instant,
+    generation: u64,
 }
 
 impl PlatformRootCache {
@@ -42,7 +43,7 @@ impl PlatformRootCache {
         load_native_certs: impl FnOnce() -> rustls_native_certs::CertificateResult,
     ) -> Result<RootCertStore> {
         let now = clock();
-        {
+        let observed_generation = {
             let cached = self
                 .roots
                 .lock()
@@ -52,7 +53,8 @@ impl PlatformRootCache {
             {
                 return Ok(entry.roots.clone());
             }
-        }
+            cached.as_ref().map(|entry| entry.generation)
+        };
 
         // OS and logging calls must not hold the shared cache lock. Another
         // connection can make progress even if one platform-store read stalls.
@@ -63,16 +65,18 @@ impl PlatformRootCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = cached.as_ref()
-            && loaded_at < entry.expires_at
+            && (Some(entry.generation) != observed_generation || loaded_at < entry.expires_at)
         {
             return Ok(entry.roots.clone());
         }
-        // Prefer a fresh snapshot published by a racing load above. Start the
-        // TTL after I/O completes, and refresh healthy stores too so withdrawals
-        // and platform-store repairs take effect without a process restart.
+        // Prefer a snapshot published by a racing load, even if it has expired
+        // while this read stalled. A late read must not republish older roots or
+        // extend the newer snapshot's expiry. The next connection can refresh it.
+        // Start the TTL after I/O completes, including for healthy stores.
         *cached = Some(CachedPlatformRoots {
             roots: roots.clone(),
             expires_at: loaded_at + PLATFORM_ROOT_CACHE_TTL,
+            generation: observed_generation.unwrap_or(0).wrapping_add(1),
         });
         Ok(roots)
     }
@@ -327,6 +331,46 @@ mod tests {
         assert!(
             removed.is_empty(),
             "withdrawn platform roots must not remain trusted indefinitely"
+        );
+    }
+
+    #[test]
+    fn platform_cache_late_load_cannot_replace_a_newer_expired_snapshot() {
+        let cache = PlatformRootCache::default();
+        let now = Instant::now();
+        let finished_at = now + PLATFORM_ROOT_CACHE_TTL * 2;
+        let clock_reads = AtomicUsize::new(0);
+        let replacement_ca = test_ca();
+        let replacement = parse_native_roots(native_certificates(replacement_ca.clone()));
+        let late = cache
+            .load_with_clock(
+                || {
+                    if clock_reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                        now
+                    } else {
+                        finished_at
+                    }
+                },
+                || {
+                    // A second connection publishes while the first OS read
+                    // stalls. Its newer snapshot expires before that read ends.
+                    cache
+                        .load_at(now, || native_certificates(replacement_ca))
+                        .unwrap();
+                    native_certificates(test_ca())
+                },
+            )
+            .unwrap();
+        assert!(
+            late.roots[0].subject_public_key_info == replacement.roots[0].subject_public_key_info,
+            "a late OS read must not republish roots older than the cached snapshot"
+        );
+        let refreshed = cache
+            .load_at(finished_at, rustls_native_certs::CertificateResult::default)
+            .unwrap();
+        assert!(
+            refreshed.is_empty(),
+            "discarding a late load must not extend the newer snapshot's expiry"
         );
     }
 }
