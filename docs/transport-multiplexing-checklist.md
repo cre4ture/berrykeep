@@ -153,15 +153,22 @@ Current slice landed:
 - [x] Add a direct mixed-workload transport test proving small RPCs stay responsive during a concurrent streamed download on the same warm session.
 - [x] Add explicit cancellation and partial-failure coverage for dedicated bulk-transfer substreams.
 
-Ranged object reads buffer one segment (at most 1 MiB) before committing it to
-the destination writer. A short body or stream read failure discards that attempt
-and records a transport failure, then tries the same range through the remaining
-routes. If necessary, up to two further passes use the current route ranking with
-250 ms and 500 ms backoff. The range and `If-Range` validator remain unchanged;
-completed segments and resumable download state are preserved. Destination write
-or flush failures stop immediately. Full-object responses still stream and cannot
-be replayed after bytes have reached the destination. Progress and success
-diagnostics are emitted only after a complete segment is committed.
+Ranged object reads stream valid bytes immediately. A short body or stream read
+failure records a transport failure together with the byte count already written.
+The next attempt requests only the missing suffix through the remaining routes.
+If necessary, up to two further passes use the current route ranking with 250 ms
+and 500 ms backoff. The original range end and `If-Range` validator remain unchanged;
+valid partial bytes and resumable download state are preserved without replaying
+bytes already delivered. Continuing after partial output requires an ETag or an
+immutable snapshot/version selector. Destination write or flush failures stop immediately.
+Full-object responses cannot be replayed after bytes reach the destination.
+Progress and success diagnostics are emitted only after completing the requested
+segment, while streaming consumers continue receiving its individual chunks.
+Responses rejected by the download caller are dropped before writing any body
+bytes, including error bodies and a full `200 OK` response during a resumed or
+partial-object range. Losing a snapshot owner during retry preserves the original
+read failure and publishes terminal diagnostics; destination errors also publish
+any preceding failed route attempts.
 
 Primary files:
 

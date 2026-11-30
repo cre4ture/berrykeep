@@ -6565,7 +6565,7 @@ async fn qualified_snapshot_stream_targets_owner_and_strips_qualifier() {
             "photo.jpg",
             Some(&selector),
             None,
-            None,
+            ObjectReadOptions::FULL,
             None,
             &mut payload,
         )
