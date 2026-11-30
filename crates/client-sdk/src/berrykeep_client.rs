@@ -872,10 +872,10 @@ impl<'a> ForegroundRequestExecutor<'a> {
     }
 
     fn next(&mut self) -> Option<(usize, ClientEndpoint)> {
-        while let Some(route_id) = self
-            .routes
-            .next_route(|route_id| self.client.transport_router.route_admission(route_id))
-        {
+        while let Some(route_id) = self.routes.next_route(
+            || self.client.transport_router.foreground_route_ids(),
+            |route_id| self.client.transport_router.route_admission(route_id),
+        ) {
             let Some((index, endpoint)) = self.client.transport_router.endpoint_by_id(&route_id)
             else {
                 continue;
