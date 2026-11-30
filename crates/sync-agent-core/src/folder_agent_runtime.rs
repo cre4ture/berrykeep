@@ -1735,29 +1735,56 @@ fn remove_local_state_path_and_descendants(local_state: &mut LocalTreeState, pat
 fn sync_local_state_parent_directories<B: FolderAgentLocalBackend>(
     backend: &mut B,
     options: &FolderAgentRuntimeOptions,
-    local_state: &mut LocalTreeState,
+    mut local_state: Option<&mut LocalTreeState>,
+    state_store: Option<&StartupStateStore>,
     path: &str,
 ) -> Result<()> {
+    if local_state.is_none() && state_store.is_none() {
+        return Ok(());
+    }
+    let mut accepted_parents = LocalTreeState::new();
     for parent in parent_directories(path) {
         match backend.local_entry_state(options, &parent)? {
             Some(entry_state) if entry_state.kind == LocalEntryKind::Directory => {
-                local_state.insert(parent, entry_state);
+                if let Some(local_state) = local_state.as_deref_mut() {
+                    local_state.insert(parent.clone(), entry_state.clone());
+                }
+                if state_store.is_some() {
+                    accepted_parents.insert(parent, entry_state);
+                }
             }
-            _ => remove_local_state_path_and_descendants(local_state, &parent),
+            _ => {
+                if let Some(local_state) = local_state.as_deref_mut() {
+                    remove_local_state_path_and_descendants(local_state, &parent);
+                }
+            }
         }
     }
-
+    if let Some(store) = state_store {
+        // Missing/replaced parents do not erase earlier proof of a local delete.
+        store.upsert_baseline_entries(&accepted_parents)?;
+    }
     Ok(())
 }
 
 fn sync_local_state_path_and_parents<B: FolderAgentLocalBackend>(
     backend: &mut B,
     options: &FolderAgentRuntimeOptions,
-    local_state: &mut LocalTreeState,
+    mut local_state: Option<&mut LocalTreeState>,
+    state_store: Option<&StartupStateStore>,
     path: &str,
     entry_state: Option<LocalEntryState>,
 ) -> Result<()> {
-    sync_local_state_parent_directories(backend, options, local_state, path)?;
+    sync_local_state_parent_directories(
+        backend,
+        options,
+        local_state.as_deref_mut(),
+        state_store,
+        path,
+    )?;
+    let Some(local_state) = local_state else {
+        return Ok(());
+    };
 
     let entry_state = match entry_state {
         Some(entry_state) => Some(entry_state),
@@ -2548,15 +2575,14 @@ fn apply_remote_snapshot_entry<B: FolderAgentLocalBackend>(
                                 format!("failed to persist baseline directory entry for {path}")
                             })?;
                     }
-                    if let Some(local_state) = local_state.as_deref_mut() {
-                        sync_local_state_path_and_parents(
-                            backend,
-                            options,
-                            local_state,
-                            path,
-                            entry_state,
-                        )?;
-                    }
+                    sync_local_state_path_and_parents(
+                        backend,
+                        options,
+                        local_state.as_deref_mut(),
+                        state_store,
+                        path,
+                        entry_state,
+                    )?;
                 }
             }
 
@@ -2594,15 +2620,14 @@ fn apply_remote_snapshot_entry<B: FolderAgentLocalBackend>(
                             tracing::info!(
                                 "remote-sync: skipped download for {path}; local file already matches remote content"
                             );
-                            if let Some(local_state) = local_state.as_deref_mut() {
-                                sync_local_state_path_and_parents(
-                                    backend,
-                                    options,
-                                    local_state,
-                                    path,
-                                    Some(entry_state.clone()),
-                                )?;
-                            }
+                            sync_local_state_path_and_parents(
+                                backend,
+                                options,
+                                local_state.as_deref_mut(),
+                                state_store,
+                                path,
+                                Some(entry_state.clone()),
+                            )?;
                             suppressed_uploads.insert(path.to_string(), entry_state);
                             continue;
                         }
@@ -2619,15 +2644,14 @@ fn apply_remote_snapshot_entry<B: FolderAgentLocalBackend>(
                             modification_log,
                             modification_context,
                         )?;
-                        if let Some(local_state) = local_state.as_deref_mut() {
-                            sync_local_state_path_and_parents(
-                                backend,
-                                options,
-                                local_state,
-                                path,
-                                Some(entry_state.clone()),
-                            )?;
-                        }
+                        sync_local_state_path_and_parents(
+                            backend,
+                            options,
+                            local_state.as_deref_mut(),
+                            state_store,
+                            path,
+                            Some(entry_state.clone()),
+                        )?;
                         suppressed_uploads.insert(path.to_string(), entry_state);
                     }
                     None => {
@@ -2660,7 +2684,8 @@ fn apply_remote_snapshot_entry<B: FolderAgentLocalBackend>(
                             sync_local_state_parent_directories(
                                 backend,
                                 options,
-                                local_state,
+                                Some(local_state),
+                                None,
                                 path,
                             )?;
                         }
@@ -2697,15 +2722,14 @@ fn apply_remote_snapshot_entry<B: FolderAgentLocalBackend>(
                             )
                         })?;
                 }
-                if let Some(local_state) = local_state.as_deref_mut() {
-                    sync_local_state_path_and_parents(
-                        backend,
-                        options,
-                        local_state,
-                        directory,
-                        entry_state,
-                    )?;
-                }
+                sync_local_state_path_and_parents(
+                    backend,
+                    options,
+                    local_state.as_deref_mut(),
+                    state_store,
+                    directory,
+                    entry_state,
+                )?;
             }
 
             for file in &next_index.files {
@@ -2741,15 +2765,14 @@ fn apply_remote_snapshot_entry<B: FolderAgentLocalBackend>(
                     modification_log,
                     modification_context,
                 )?;
-                if let Some(local_state) = local_state.as_deref_mut() {
-                    sync_local_state_path_and_parents(
-                        backend,
-                        options,
-                        local_state,
-                        file,
-                        Some(entry_state.clone()),
-                    )?;
-                }
+                sync_local_state_path_and_parents(
+                    backend,
+                    options,
+                    local_state.as_deref_mut(),
+                    state_store,
+                    file,
+                    Some(entry_state.clone()),
+                )?;
                 suppressed_uploads.insert(file.clone(), entry_state);
             }
 
@@ -3395,6 +3418,8 @@ fn local_entry_state_from_metadata(metadata: &fs::Metadata) -> LocalEntryState {
 
 #[cfg(test)]
 mod tests {
+    mod parent_baselines;
+
     use super::materialization::{apply_remote_snapshot_with_journal, folder_materialization_plan};
     use super::*;
     use anyhow::{Result, bail};

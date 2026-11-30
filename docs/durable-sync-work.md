@@ -69,6 +69,10 @@ before execution. A child-only resolution cannot authorize replacing a different
 local ancestor; restore that directory before resolving the child.
 Successful per-path baselines are persisted incrementally; backed-off work does
 not refresh the last-success timestamp or rewrite the whole baseline.
+This includes observed implicit parent directories, even when the remote namespace
+contains only file keys. Parent rows commit together before a download or a
+matching-file job is acknowledged. Startup retains these logical parents without
+inventing remote directory markers; later child work rechecks their stored kinds.
 
 Dependency readiness is normalized into indexed due-work rows. Blocked descendants
 and completed rows are absent from the claim index. Terminal history outside the

@@ -599,15 +599,10 @@ pub(super) fn drain_remote_work<B: FolderAgentLocalBackend>(
                         hash,
                         state_store,
                     )? {
-                        if let Some(state) = local_state.as_deref_mut() {
-                            sync_local_state_path_and_parents(
-                                backend,
-                                options,
-                                state,
-                                &work.path,
-                                Some(matching.clone()),
-                            )?;
-                        }
+                        sync_local_state_path_and_parents(
+                            backend, options, local_state.as_deref_mut(), state_store,
+                            &work.path, Some(matching.clone()),
+                        )?;
                         suppressed_uploads.insert(work.path.clone(), matching);
                         return Ok(());
                     }

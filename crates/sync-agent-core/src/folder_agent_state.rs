@@ -352,6 +352,29 @@ impl StartupStateStore {
         content_hash: Option<&str>,
     ) -> Result<()> {
         let connection = self.sqlite_connection()?;
+        Self::upsert_baseline_entry_on(&connection, path, entry_state, content_hash)
+    }
+
+    /// Persist a small accepted group atomically without rewriting other paths.
+    pub(crate) fn upsert_baseline_entries(&self, entries: &LocalTreeState) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut connection = self.sqlite_connection()?;
+        let tx = connection.transaction()?;
+        for (path, entry) in entries {
+            Self::upsert_baseline_entry_on(&tx, path, entry, None)?;
+        }
+        tx.commit()
+            .context("failed to commit accepted baseline entries")
+    }
+
+    fn upsert_baseline_entry_on(
+        connection: &Connection,
+        path: &str,
+        entry_state: &LocalEntryState,
+        content_hash: Option<&str>,
+    ) -> Result<()> {
         let kind_code: i64 = match entry_state.kind {
             LocalEntryKind::File => 0,
             LocalEntryKind::Directory => 1,
