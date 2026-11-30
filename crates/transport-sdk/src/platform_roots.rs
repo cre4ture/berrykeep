@@ -43,11 +43,12 @@ impl PlatformRootCache {
         {
             return Ok(entry.roots.clone());
         }
-        let roots = parse_native_roots(load_native_certs());
+        let native = load_native_certs();
+        let native_store_incomplete = !native.errors.is_empty();
+        let roots = parse_native_roots(native);
         // A missing platform bundle is normal on private-only minimal images.
         // Bound repeated scans and warnings while still detecting later repairs.
-        let retry_at = roots
-            .is_empty()
+        let retry_at = (roots.is_empty() || native_store_incomplete)
             .then_some(now + UNAVAILABLE_STORE_RETRY_DELAY);
         *cached = Some(CachedPlatformRoots {
             roots: roots.clone(),
@@ -57,12 +58,13 @@ impl PlatformRootCache {
     }
 }
 
-/// Returns the shared process-lifetime snapshot of usable platform trust roots.
+/// Returns platform trust roots from the shared process cache.
 ///
-/// An unavailable store returns an empty snapshot and is retried after five
-/// minutes, allowing callers to retain their configured private CA fallback.
+/// Unavailable or partially loaded stores are retried after five minutes while
+/// their readable roots remain usable. An empty snapshot allows callers to
+/// retain their configured private CA fallback.
 /// The first load and retry can perform blocking OS I/O; async callers should
-/// call this from a blocking worker. Restart to reload an already usable store.
+/// call this from a blocking worker. Restart to reload an already complete store.
 pub fn platform_root_certificates() -> Result<RootCertStore> {
     PLATFORM_ROOTS.load(rustls_native_certs::load_native_certs)
 }
@@ -195,5 +197,44 @@ mod tests {
             cache.load(|| native_certificates(test_ca())).unwrap().len(),
             1
         );
+    }
+
+    #[test]
+    fn partial_platform_store_recovers_after_retry_delay() {
+        let cache = PlatformRootCache::default();
+        let now = Instant::now();
+        let mut partial = native_certificates(test_ca());
+        partial.errors.push(rustls_native_certs::Error {
+            context: "test partially readable platform store",
+            kind: rustls_native_certs::ErrorKind::Io {
+                inner: std::io::Error::new(std::io::ErrorKind::NotFound, "bundle being replaced"),
+                path: "test-platform-store.pem".into(),
+            },
+        });
+        let initial = cache.load_at(now, || partial).unwrap();
+        assert_eq!(initial.len(), 1, "readable roots must remain usable");
+        cache
+            .load_at(
+                now + UNAVAILABLE_STORE_RETRY_DELAY - Duration::from_nanos(1),
+                || panic!("partial stores must also respect the retry delay"),
+            )
+            .unwrap();
+
+        let repaired_ca = test_ca();
+        let repaired = parse_native_roots(native_certificates(repaired_ca.clone()));
+        let healed = cache
+            .load_at(now + UNAVAILABLE_STORE_RETRY_DELAY, || {
+                native_certificates(repaired_ca)
+            })
+            .unwrap();
+        assert!(
+            healed.roots[0].subject_public_key_info == repaired.roots[0].subject_public_key_info,
+            "the partial snapshot must be replaced after the retry delay"
+        );
+        cache
+            .load_at(now + UNAVAILABLE_STORE_RETRY_DELAY * 2, || {
+                panic!("a healthy repaired snapshot should remain cached")
+            })
+            .unwrap();
     }
 }
