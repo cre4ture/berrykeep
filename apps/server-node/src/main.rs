@@ -59,16 +59,20 @@ fn run_service_runtime(
     service: impl Future<Output = Result<()>>,
     shutdown_grace: Duration,
 ) -> Result<()> {
-    let result = runtime.block_on(service);
+    let outcome =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(service)));
     eprintln!(
         "berrykeep-server-node: service finished; draining Tokio runtime for up to {shutdown_grace:?}"
     );
-    // Runtime::drop waits indefinitely for started blocking tasks. The service
-    // has already shut down listeners and persisted its shutdown state, so a
-    // stalled background worker must not prevent process or SCM service exit.
+    // Runtime::drop waits indefinitely for started blocking tasks. Normal service
+    // shutdown has already closed listeners and persisted state. A stalled worker
+    // must also not prevent process exit after a startup error or panic.
     runtime.shutdown_timeout(shutdown_grace);
     eprintln!("berrykeep-server-node: Tokio runtime shutdown finished");
-    result
+    match outcome {
+        Ok(result) => result,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }
 
 fn build_runtime() -> Result<tokio::runtime::Runtime> {
@@ -296,6 +300,15 @@ mod tests {
 
     #[test]
     fn runtime_shutdown_is_bounded_when_background_blocking_work_stalls() {
+        assert_bounded_runtime_shutdown(false);
+    }
+
+    #[test]
+    fn runtime_shutdown_is_bounded_when_the_service_panics() {
+        assert_bounded_runtime_shutdown(true);
+    }
+
+    fn assert_bounded_runtime_shutdown(service_panics: bool) {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let (drained_tx, drained_rx) = std::sync::mpsc::channel();
         let (finished_tx, finished_rx) = std::sync::mpsc::channel();
@@ -312,10 +325,24 @@ mod tests {
                     drained_tx.send(()).unwrap();
                 });
                 started_rx.await.unwrap();
+                if service_panics {
+                    panic!("expected server panic");
+                }
                 Err(anyhow::anyhow!("expected server error"))
             };
-            let result = run_service_runtime(runtime, service, Duration::from_millis(25))
-                .map_err(|error| error.to_string());
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_service_runtime(runtime, service, Duration::from_millis(25))
+            }));
+            let result = match outcome {
+                Ok(result) => result.map_err(|error| format!("returned: {error}")),
+                Err(payload) => Err(format!(
+                    "panicked: {}",
+                    payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .unwrap_or("unexpected panic payload")
+                )),
+            };
             finished_tx.send(result).unwrap();
         });
         let finished = finished_rx.recv_timeout(Duration::from_secs(3));
@@ -324,6 +351,11 @@ mod tests {
         worker.join().unwrap();
         let result =
             finished.expect("runtime teardown must not wait indefinitely for blocking work");
-        assert_eq!(result.unwrap_err(), "expected server error");
+        let expected = if service_panics {
+            "panicked: expected server panic"
+        } else {
+            "returned: expected server error"
+        };
+        assert_eq!(result.unwrap_err(), expected);
     }
 }

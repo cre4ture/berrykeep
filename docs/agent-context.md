@@ -65,6 +65,7 @@ Purpose: fast bootstrap for coding sessions without replaying full tool/chat his
 - Web/CLI browsing and snapshot/version flows expanded.
 - Server binaries bound the final Tokio runtime drain to five seconds after
   service shutdown, so stalled blocking work cannot hold process exit indefinitely.
+  The same bound applies before propagating service errors or panic payloads.
   Shutdown logs distinguish listener, network, persistence, and runtime teardown.
 - Linux Server Node releases use one verified static musl binary per CPU ABI.
   The current portable variants are generic x86_64 and AArch64; client, FUSE,
