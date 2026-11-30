@@ -52,6 +52,13 @@ Authoritative snapshots schedule folder work; retry passes only drain persisted
 jobs. They never infer deletions from a cached snapshot or replace upload-known
 remote state. Unchanged completed jobs retain their original payload, so an
 unrelated remote update cannot recreate a local deletion before it is observed.
+Each fetch carries its starting local-mutation epoch. Observations overlapping
+local mutations defer their changed paths into a forced fresh fetch, including
+an unchanged-snapshot delivery. After three consecutive overlaps, local sync
+passes and queued keep-local RPCs yield until a current observation arrives.
+Failed fetches retain this pause; the event loop keeps its bounded shutdown wait.
+This gives remote application a quiet window during continuous local writes
+while preserving the guard against intermediate delete/create observations.
 An unchanged remote echo is recognized against the persisted synced content
 fingerprint (or directory kind) and durably classified as a no-op when scheduled.
 Completed work also retains its decision when the same object revision later

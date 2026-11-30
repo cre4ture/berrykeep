@@ -1367,7 +1367,9 @@ fn run_folder_agent_inner<B: FolderAgentLocalBackend>(
             combined_remote_outcome.accumulate(progress);
         }
 
-        if next_materialization_retry.is_some_and(|deadline| Instant::now() >= deadline) {
+        if !snapshot_freshness.local_writes_paused()
+            && next_materialization_retry.is_some_and(|deadline| Instant::now() >= deadline)
+        {
             let progress = materialization::drain_remote_work(
                 &materialization_journal,
                 backend,
@@ -1387,9 +1389,10 @@ fn run_folder_agent_inner<B: FolderAgentLocalBackend>(
             }
             combined_remote_outcome.accumulate(progress);
         }
-        if remote_plan_changed
-            || remote_updates_applied
-            || next_materialization_retry.is_some_and(|deadline| Instant::now() >= deadline)
+        if !snapshot_freshness.local_writes_paused()
+            && (remote_plan_changed
+                || remote_updates_applied
+                || next_materialization_retry.is_some_and(|deadline| Instant::now() >= deadline))
         {
             next_materialization_retry = materialization::next_deadline(&materialization_journal)?;
         }
@@ -1452,7 +1455,8 @@ fn run_folder_agent_inner<B: FolderAgentLocalBackend>(
             Instant::now(),
             next_local_scan,
             watch_hints_available,
-        );
+        )
+        .filter(|_| !snapshot_freshness.local_writes_paused());
 
         if let Some(local_scan_trigger) = local_scan_trigger {
             let local_scan_state = if matches!(local_scan_trigger, LocalScanTrigger::WatchHint) {
@@ -1603,8 +1607,12 @@ fn run_folder_agent_inner<B: FolderAgentLocalBackend>(
             && !wait_for_runtime_event(
                 &runtime_event_rx,
                 running.as_ref(),
-                next_materialization_retry
-                    .map_or(next_local_scan, |deadline| next_local_scan.min(deadline)),
+                runtime_work_deadline(
+                    Instant::now(),
+                    snapshot_freshness.local_writes_paused(),
+                    next_local_scan,
+                    next_materialization_retry,
+                ),
                 &mut pending_remote_updates,
                 &mut pending_local_scan_hint,
             )
@@ -2881,6 +2889,21 @@ fn drain_runtime_events(
     true
 }
 
+fn runtime_work_deadline(
+    now: Instant,
+    local_writes_paused: bool,
+    next_local_scan: Instant,
+    next_materialization_retry: Option<Instant>,
+) -> Instant {
+    if local_writes_paused {
+        // Both local passes and queued keep-local resolutions can issue RPCs.
+        // Ignore their overdue timers while waiting on the remote event channel.
+        now + IDLE_STOP_CHECK_INTERVAL
+    } else {
+        next_materialization_retry.map_or(next_local_scan, |deadline| next_local_scan.min(deadline))
+    }
+}
+
 fn idle_wait_timeout(now: Instant, next_local_scan: Instant) -> Duration {
     next_local_scan
         .saturating_duration_since(now)
@@ -3774,6 +3797,25 @@ mod tests {
         assert_eq!(
             idle_wait_timeout(now, now + Duration::from_secs(30)),
             IDLE_STOP_CHECK_INTERVAL
+        );
+    }
+
+    #[test]
+    fn sustained_local_writes_pause_ignores_overdue_work_deadlines() {
+        let now = Instant::now();
+        assert_eq!(
+            runtime_work_deadline(now, true, now, Some(now)),
+            now + IDLE_STOP_CHECK_INTERVAL,
+        );
+        assert_eq!(runtime_work_deadline(now, false, now, Some(now)), now);
+        assert_eq!(
+            runtime_work_deadline(
+                now,
+                false,
+                now + Duration::from_secs(5),
+                Some(now + Duration::from_secs(2)),
+            ),
+            now + Duration::from_secs(2),
         );
     }
 

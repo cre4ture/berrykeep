@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use sync_core::SyncSnapshot;
 
+const MAX_CONSECUTIVE_DEFERRALS: u64 = 3;
+
 /// A fetch may observe the gap between deleting an old kind and uploading its
 /// replacement. Never apply that observation after accepting the local write.
 #[derive(Clone, Default)]
@@ -14,6 +16,7 @@ struct FreshnessState {
     local_epoch: AtomicU64,
     fetch_epoch: AtomicU64,
     refresh_required: AtomicBool,
+    consecutive_deferrals: AtomicU64,
 }
 
 pub(super) struct RemoteObservation {
@@ -47,6 +50,10 @@ impl SnapshotFreshness {
         self.0.refresh_required.load(Ordering::SeqCst)
     }
 
+    pub fn local_writes_paused(&self) -> bool {
+        self.0.consecutive_deferrals.load(Ordering::SeqCst) >= MAX_CONSECUTIVE_DEFERRALS
+    }
+
     pub fn accept(
         &self,
         mut observation: RemoteObservation,
@@ -57,6 +64,16 @@ impl SnapshotFreshness {
             // its delta so unrelated changes survive the forced fresh fetch.
             deferred_paths.extend(observation.changed_paths);
             self.0.refresh_required.store(true, Ordering::SeqCst);
+            let deferrals = self.0.consecutive_deferrals.fetch_add(1, Ordering::SeqCst) + 1;
+            if deferrals == MAX_CONSECUTIVE_DEFERRALS {
+                // A busy local tree must yield a quiet fetch window. Accepting
+                // a stale snapshot here would revive the type-transition race.
+                tracing::warn!(
+                    deferrals,
+                    deferred_paths = deferred_paths.len(),
+                    "pausing local sync mutations until a fresh remote snapshot arrives"
+                );
+            }
             return None;
         }
         if !deferred_paths.is_empty() {
@@ -64,6 +81,9 @@ impl SnapshotFreshness {
             observation.changed_paths = std::mem::take(deferred_paths).into_iter().collect();
         }
         self.0.refresh_required.store(false, Ordering::SeqCst);
+        if self.0.consecutive_deferrals.swap(0, Ordering::SeqCst) >= MAX_CONSECUTIVE_DEFERRALS {
+            tracing::info!("fresh remote snapshot accepted; resuming local sync mutations");
+        }
         Some(observation)
     }
 }
@@ -139,5 +159,36 @@ mod tests {
                 .is_some()
         );
         assert!(!freshness.needs_refresh());
+    }
+
+    #[test]
+    fn sustained_local_writes_yield_until_a_current_snapshot_can_be_accepted() {
+        let freshness = SnapshotFreshness::default();
+        let mut deferred = BTreeSet::new();
+        for round in 0..3 {
+            assert!(!freshness.local_writes_paused());
+            freshness.begin_fetch();
+            freshness.local_mutations_committed();
+            let observation = freshness.tag(update(vec![], &["local", "remote"]));
+            assert!(freshness.accept(observation, &mut deferred).is_none());
+            assert_eq!(freshness.local_writes_paused(), round == 2);
+        }
+        // Main loop now yields both local scans and queued keep-local RPCs.
+        // Fetch failures neither reopen writes nor consume the forced refresh.
+        freshness.begin_fetch();
+        assert!(freshness.local_writes_paused());
+        assert!(freshness.needs_refresh());
+        freshness.begin_fetch();
+        let observation = freshness.tag(update(vec![NamespaceEntry::directory("remote")], &[]));
+        let accepted = freshness.accept(observation, &mut deferred).unwrap();
+        assert_eq!(accepted.changed_paths, vec!["local", "remote"]);
+        assert!(!freshness.local_writes_paused());
+        assert!(!freshness.needs_refresh());
+        // A later isolated overlap starts a fresh allowance instead of pausing immediately.
+        freshness.begin_fetch();
+        freshness.local_mutations_committed();
+        let observation = freshness.tag(update(vec![], &["local"]));
+        assert!(freshness.accept(observation, &mut deferred).is_none());
+        assert!(!freshness.local_writes_paused());
     }
 }
