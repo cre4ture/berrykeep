@@ -1,5 +1,6 @@
 #![cfg(windows)]
 
+pub mod namespace_plan;
 pub mod source_proof;
 
 use crate::auth::is_internal_client_identity_relative_path;

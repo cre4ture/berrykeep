@@ -127,6 +127,23 @@ pub struct SourceInventory {
 }
 
 impl SourceInventory {
+    #[cfg(test)]
+    pub(super) fn fixture(
+        sources: Vec<PhysicalSourceProof>,
+        ordinary_paths: BTreeSet<String>,
+    ) -> Self {
+        let mut object_sources: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (index, source) in sources.iter().enumerate() {
+            if let Some(id) = &source.object_id {
+                object_sources.entry(id.clone()).or_default().push(index);
+            }
+        }
+        Self {
+            sources,
+            object_sources,
+            ordinary_paths,
+        }
+    }
     pub fn scan(root: &Path) -> Result<Self> {
         if !std::fs::metadata(root)
             .context("inspect inventory root")?
@@ -202,7 +219,7 @@ fn known_absence(error: &std::io::Error) -> bool {
     )
 }
 
-fn checked_relative_path(path: &str) -> Result<String> {
+pub(super) fn checked_relative_path(path: &str) -> Result<String> {
     let path = path.replace('\\', "/");
     if path.is_empty()
         || path.contains([':', '\0'])

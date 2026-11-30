@@ -262,3 +262,28 @@ duplicate object IDs remain ambiguous and ordinary paths remain collision
 evidence. A completed scan is not an atomic filesystem snapshot. This read-only
 foundation does not yet replace the existing provider reconciliation executor;
 durable pre-effect origin publication and recovery are the next integration step.
+
+The staged namespace planner is pure: it accepts a complete inventory, explicit
+expected source revisions, resolved object facts and selected local-intent/causal
+protections. Missing snapshots and `NotFound` never become deletion authority;
+removal requires a positive tombstone with the matching predecessor. It preserves
+ambiguous identities, local namespace divergence, dirty/partial data and occupied
+destinations. Files with complete resident bytes require later content
+verification; a cold capture does not excuse checking newly hydrated bytes.
+Directory placement/removal waits for its child effects, and empty source cleanup
+is a separate dependent operation so a transient cleanup failure can retain its
+own retry. Unhandled children block cleanup. Case-only directory moves remain
+conflicted pending scoped descendant identity repair; case-only file moves have
+no directory cleanup. Operation keys use physical/namespace/target identity,
+excluding cache counters and optional metadata. Protected-path ancestor/range and
+direct-child indexes avoid scanning every protection or the whole tree per
+directory. These candidates still require fresh exclusive-handle containment,
+identity, collision, content and emptiness checks; the planner neither journals
+nor executes them, and the existing runtime is not switched in this slice.
+Verifying cached bytes against the source revision does not prove they match a
+different target revision: execution also needs exact target metadata and safe
+cache invalidation/rebinding before advertising target-revision content.
+Executor integration must insert an immutable intent only if its operation key
+is absent, preserving the first frozen payload and progress on later plans.
+Ordinary queue upserts are unsuitable: observed cache/content-check enrichment
+can change the candidate payload while its causal operation key stays the same.
