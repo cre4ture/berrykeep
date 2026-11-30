@@ -70,6 +70,39 @@ fn upload_cancellation_requires_confirmed_absence_and_preserves_metadata_errors(
     assert_eq!(remaining[0].key, unknown);
 }
 
+#[test]
+fn upload_kind_cancellation_rechecks_replacements_under_the_path_gate() {
+    for queued_dir in [false, true] {
+        let work = work();
+        let full = work.root.join("entry");
+        let key = if queued_dir { "entry/" } else { "entry" };
+        if queued_dir {
+            std::fs::write(&full, b"replacement").unwrap();
+        } else {
+            std::fs::create_dir(&full).unwrap();
+        }
+        let changed = HashMap::from([(
+            "entry".into(),
+            snapshot_entry(&work.root, "entry", &full, !queued_dir),
+        )]);
+        work.enqueue_upload(key, None, None, 5).unwrap();
+        work.cancel_missing_uploads(&changed).unwrap();
+        assert!(work.pending_uploads().unwrap().is_empty());
+
+        // A newer replacement can restore the queued kind after the scan.
+        if queued_dir {
+            std::fs::remove_file(&full).unwrap();
+            std::fs::create_dir(&full).unwrap();
+        } else {
+            std::fs::remove_dir(&full).unwrap();
+            std::fs::write(&full, b"restored").unwrap();
+        }
+        work.enqueue_upload(key, None, None, 5).unwrap();
+        work.cancel_missing_uploads(&changed).unwrap();
+        assert!(work.pending_uploads().unwrap().contains("entry"));
+    }
+}
+
 struct PausedUploader {
     entered: mpsc::Sender<()>,
     release: Mutex<mpsc::Receiver<()>>,

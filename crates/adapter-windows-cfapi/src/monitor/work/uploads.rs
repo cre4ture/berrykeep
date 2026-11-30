@@ -31,7 +31,11 @@ impl CfapiWork {
     ) -> Result<()> {
         for job in self.store.work(UPLOAD_SCOPE)? {
             let path = job.key.trim_end_matches('/');
-            if !current.contains_key(path) {
+            let expected_dir = job.key.ends_with('/');
+            if current
+                .get(path)
+                .is_none_or(|entry| entry.is_dir != expected_dir)
+            {
                 // A close callback can enqueue/claim an upload after the scan.
                 // Reconfirm absence after its entire finalizer, using the same
                 // canonical gate as every other provider operation on this path.
@@ -40,6 +44,12 @@ impl CfapiWork {
                 let _path_operation = gate.lock().unwrap_or_else(|e| e.into_inner());
                 match sync_agent_core::local_entry_state_for_path(&self.root, path) {
                     Ok(None) => self.store.cancel(UPLOAD_SCOPE, &job.key)?,
+                    Ok(Some(entry))
+                        if (entry.kind == sync_agent_core::LocalEntryKind::Directory)
+                            != expected_dir =>
+                    {
+                        self.store.cancel(UPLOAD_SCOPE, &job.key)?;
+                    }
                     Ok(Some(_)) => {}
                     Err(error) => {
                         tracing::warn!(path, error = %error, "retaining upload because current absence could not be confirmed")

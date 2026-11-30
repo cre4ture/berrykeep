@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod startup;
 mod work;
 pub(crate) use work::{CfapiWork, ResolutionStrategy};
 
@@ -550,47 +551,16 @@ impl SyncRootMonitor {
         self.prior_paths.extend(self.work.prior());
         let snapshot = self.snapshot_entries();
         let mut current = snapshot.entries;
-        for (path, entry) in &current {
-            if !entry.is_placeholder
-                && !entry.is_dir
-                && self
-                    .prior_paths
-                    .get(path)
-                    .is_some_and(|prior| prior.object_id.is_some())
-            {
-                self.pending_uploads.insert(path.clone());
-            }
-        }
         let previous = self.prior_paths.clone();
+        self.stage_local_uploads(&mut current, snapshot.walk_error_count == 0)?;
         if snapshot.walk_error_count == 0 {
             self.work.cancel_missing_uploads(&current)?;
             let renamed = self.handle_local_object_renames(&mut current)?;
             self.handle_deleted_entries(&mut current, &renamed)?;
-            self.prior_paths = current
-                .iter()
-                .map(|(path, entry)| {
-                    (
-                        path.clone(),
-                        PriorPath::advance(
-                            entry,
-                            self.prior_paths.get(path),
-                            self.pending_uploads.contains(path),
-                        ),
-                    )
-                })
-                .collect();
+            self.prior_paths = self.observed_prior_paths(&current);
         } else {
             let mut retained = self.prior_paths.clone();
-            retained.extend(current.iter().map(|(path, entry)| {
-                (
-                    path.clone(),
-                    PriorPath::advance(
-                        entry,
-                        self.prior_paths.get(path),
-                        self.pending_uploads.contains(path),
-                    ),
-                )
-            }));
+            retained.extend(self.observed_prior_paths(&current));
             self.prior_paths = retained;
         }
         if !self.startup_prepared {
@@ -679,19 +649,7 @@ impl SyncRootMonitor {
     }
 
     fn replace_observation_baseline(&mut self, entries: &HashMap<String, ObservedEntry>) {
-        self.prior_paths = entries
-            .iter()
-            .map(|(path, entry)| {
-                (
-                    path.clone(),
-                    PriorPath::advance(
-                        entry,
-                        self.prior_paths.get(path),
-                        self.pending_uploads.contains(path),
-                    ),
-                )
-            })
-            .collect();
+        self.prior_paths = self.observed_prior_paths(entries);
         self.upload_observations = entries
             .iter()
             .filter_map(|(path, entry)| {
@@ -733,6 +691,7 @@ impl SyncRootMonitor {
             walk_error_samples,
         } = self.snapshot_entries();
         let mut current = current;
+        let deferred_directories = self.stage_local_uploads(&mut current, walk_error_count == 0)?;
         let handled_renames = if walk_error_count == 0 {
             self.handle_local_object_renames(&mut current)?
         } else {
@@ -741,7 +700,7 @@ impl SyncRootMonitor {
         let dehydrate_summary = summarize_dehydrate_scan(&current);
         let paths = current.keys().cloned().collect::<Vec<_>>();
         for rel_path in paths {
-            if handled_renames.contains(&rel_path) {
+            if handled_renames.contains(&rel_path) || deferred_directories.contains(&rel_path) {
                 continue;
             }
             let path = self
@@ -781,19 +740,7 @@ impl SyncRootMonitor {
         current: &HashMap<String, ObservedEntry>,
         handled_renames: &HashSet<String>,
     ) -> usize {
-        let mut prior_paths = current
-            .iter()
-            .map(|(path, entry)| {
-                (
-                    path.clone(),
-                    PriorPath::advance(
-                        entry,
-                        self.prior_paths.get(path),
-                        self.pending_uploads.contains(path),
-                    ),
-                )
-            })
-            .collect::<HashMap<_, _>>();
+        let mut prior_paths = self.observed_prior_paths(current);
         let mut upload_observations = current
             .iter()
             .filter_map(|(path, entry)| {
@@ -1868,6 +1815,10 @@ fn snapshot_entry_with_placeholder_state(
     placeholder_state: anyhow::Result<u32>,
 ) -> ObservedEntry {
     let metadata = std::fs::metadata(path).ok();
+    // A gated re-probe may follow an enumeration that saw the previous kind.
+    let is_dir = metadata
+        .as_ref()
+        .map_or(is_dir, |metadata| metadata.is_dir());
     let (mut placeholder_state_bits, classification_error) = match placeholder_state {
         Ok(state) => (state, None),
         Err(error) => (
@@ -2035,6 +1986,7 @@ fn parent_directories_for_path(path: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    mod startup_uploads;
     use super::*;
 
     #[test]

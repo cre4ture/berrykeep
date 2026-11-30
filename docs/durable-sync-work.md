@@ -154,6 +154,16 @@ prefix. Endpoint labels and same-cluster failover do not select another journal.
 compares actual placeholders with persisted observations and records local
 deletions/moves. Existing roots with no journal are seeded from the filesystem;
 there is no legacy scheduler switch or compatibility runtime.
+New local directories receive durable upload intents before observation advances,
+including directories created while startup is fetching its first snapshot.
+Restart before the first walk therefore cannot suppress their marker uploads.
+Positive provider-child evidence retains ordinary implicit parents without
+promoting them to directory markers. Incomplete traversal or uncertain descendant
+inspection defers directory authority until a later walk, while independently
+verified siblings can progress. Failed inspection preserves the entire prior
+kind/binding and never acknowledges a previously unknown path. Gated re-probes
+use the current kind; stale marker jobs are cancelled only after gated proof of
+absence or a kind mismatch.
 
 Remote materialization is grouped by parent into batches of at most 64 entries.
 The worker executes at most eight batches per turn, between five-second local
