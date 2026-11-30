@@ -1,5 +1,6 @@
 use super::*;
 mod controls;
+mod fences;
 mod materialization;
 mod namespace;
 #[cfg(test)]
@@ -90,7 +91,6 @@ pub(crate) struct CfapiWork {
     tracker: RemoteAppliedTracker,
     inventory: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
     baseline: Arc<Mutex<HashMap<String, PriorPath>>>,
-    fences: Arc<Mutex<HashMap<String, RevisionFence>>>,
     wake: Arc<(Mutex<u64>, std::sync::Condvar)>,
 }
 
@@ -149,7 +149,6 @@ impl CfapiWork {
         tracker: RemoteAppliedTracker,
     ) -> Result<Self> {
         let baseline = store.path_observations(BASELINE_SCOPE)?;
-        let fences = store.path_observations(FENCE_SCOPE)?;
         let inventory = crate::placeholder_metadata::local_placeholder_paths_by_object_id(&root);
         Ok(Self {
             store,
@@ -158,7 +157,6 @@ impl CfapiWork {
             tracker,
             inventory: Arc::new(Mutex::new(inventory)),
             baseline: Arc::new(Mutex::new(baseline)),
-            fences: Arc::new(Mutex::new(fences)),
             wake: Arc::default(),
         })
     }
@@ -228,15 +226,6 @@ fn fence_lookup_key(object_id: Option<&str>, revision: Option<&str>) -> Option<S
     object_id
         .zip(revision)
         .map(|(id, revision)| format!("{}:{id}:{revision}", id.len()))
-}
-
-fn fence_suppresses(
-    fence: &RevisionFence,
-    object_id: Option<&str>,
-    revision: Option<&str>,
-    _path: &str,
-) -> bool {
-    object_id == Some(fence.object_id.as_str()) && revision == Some(fence.revision.as_str())
 }
 
 fn action_path(action: &CfapiAction) -> &str {

@@ -1543,11 +1543,16 @@ impl SyncRootMonitor {
         current: &mut HashMap<String, ObservedEntry>,
         handled_renames: &HashSet<String>,
     ) -> anyhow::Result<()> {
+        let superseded =
+            self.work
+                .superseded_namespace_observations(self.prior_paths.iter().filter(
+                    |(path, _)| !current.contains_key(*path) && !handled_renames.contains(*path),
+                ))?;
         let mut intents = Vec::new();
         for (path, entry) in &self.prior_paths {
             if current.contains_key(path)
                 || handled_renames.contains(path)
-                || self.work.superseded_namespace_observation(path, entry)
+                || superseded.contains(path)
                 || is_internal_client_identity_relative_path(path)
                 || is_internal_connection_bootstrap_relative_path(path)
                 || is_internal_remote_snapshot_relative_path(path)

@@ -2,28 +2,6 @@ use super::*;
 mod rename;
 
 impl CfapiWork {
-    /// A completed/rebased choice can remove a durable observation between
-    /// monitor walks. Its older in-memory alias must not become a new intent.
-    /// A newly established durable baseline at the same revision remains valid.
-    pub(in crate::monitor) fn superseded_namespace_observation(
-        &self,
-        path: &str,
-        prior: &PriorPath,
-    ) -> bool {
-        if self
-            .baseline
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(path)
-            == Some(prior)
-        {
-            return false;
-        }
-        let fences = self.fences.lock().unwrap_or_else(|e| e.into_inner());
-        fence_lookup_key(prior.object_id.as_deref(), prior.revision.as_deref())
-            .is_some_and(|key| fences.contains_key(&key))
-    }
-
     /// Persist the old namespace removal before allowing
     /// a kind change to advance the scan baseline. Called while the path gate is
     /// held; execution remains with the complete-topology namespace worker.
@@ -85,45 +63,6 @@ impl CfapiWork {
             .collect())
     }
 
-    pub(crate) fn protected_snapshot_ids(
-        &self,
-        snapshot: &sync_core::SyncSnapshot,
-    ) -> Result<BTreeSet<String>> {
-        let mut ids = self.protected_object_ids()?;
-        let fences = self.fences.lock().unwrap_or_else(|err| err.into_inner());
-        for entry in &snapshot.remote {
-            if fence_lookup_key(entry.object_id.as_deref(), entry.version.as_deref())
-                .and_then(|key| fences.get(&key))
-                .is_some_and(|intent| {
-                    fence_suppresses(
-                        intent,
-                        entry.object_id.as_deref(),
-                        entry.version.as_deref(),
-                        &entry.path,
-                    )
-                })
-                && let Some(id) = entry.object_id.as_ref()
-            {
-                ids.insert(id.clone());
-            }
-        }
-        Ok(ids)
-    }
-
-    pub(super) fn suppressed_by_fence(&self, action: &CfapiAction) -> bool {
-        let fences = self.fences.lock().unwrap_or_else(|err| err.into_inner());
-        fence_lookup_key(action_object_id(action), action_revision(action))
-            .and_then(|key| fences.get(&key))
-            .is_some_and(|intent| {
-                fence_suppresses(
-                    intent,
-                    action_object_id(action),
-                    action_revision(action),
-                    action_path(action),
-                )
-            })
-    }
-
     fn completed_mutation(&self, intent: &LocalMutation) -> WorkResult {
         let revision = match intent {
             LocalMutation::Delete { revision, .. } | LocalMutation::Rename { revision, .. } => {
@@ -169,16 +108,6 @@ impl CfapiWork {
                 WorkResult::Retry(format!("persisting completed mutation state: {error:#}"))
             }
         }
-    }
-
-    pub(super) fn record_fence(&self, key: String, fence: RevisionFence) -> Result<()> {
-        self.store
-            .observe_paths(FENCE_SCOPE, &[(key.clone(), fence.clone())], &[])?;
-        self.fences
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .insert(key, fence);
-        Ok(())
     }
 
     pub(in crate::monitor) fn protected_paths(&self) -> Result<BTreeSet<String>> {

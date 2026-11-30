@@ -133,9 +133,22 @@ track subsequent local moves by stable ID while their original rename remains
 pending; deleting a pending destination becomes a guarded delete of that same
 object. A complete topology pass enqueues child dependencies before replaying
 directory-marker removal. These updates retain the original revision precondition.
-Accepted mutations leave revision fences so a snapshot fetched before replay cannot recreate or
-revert the old revision. Newer remote restores remain eligible. Upload bytes
-still use the guarded CFAPI transfer executor; its shared uploader boundary
+Accepted mutations leave revision fences so a snapshot fetched before replay
+cannot recreate or revert the old revision. Newer remote restores remain eligible.
+The executor never loads or caches permanent fence history at startup. Snapshot
+protection, plan filtering, execution, and obsolete-observation checks read only
+their current object/revision keys through indexed selections of at most 512
+keys. Execution reads again while holding its path gates. Temporary proof data
+is bounded by that chunk; action references and protected-ID results scale with
+the current input tree, not historical mutations. Malformed selected proof fails
+closed; unrelated proof is neither loaded nor decoded.
+
+Fence storage deliberately grows with accepted mutation revisions. There is no
+authoritative revision watermark proving that an older snapshot can never
+return, so TTL pruning could resurrect a deleted or renamed object. Historical
+work-row retention does not expire causal fences.
+
+Upload bytes still use the guarded CFAPI transfer executor; its shared uploader boundary
 journals upload intent and accepted receipts before returning success. Receipt
 repair is separate durable work and advances only the upload's own source
 identity, preserving local bytes that changed during transfer. Newly accepted

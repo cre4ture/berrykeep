@@ -9,12 +9,11 @@ impl CfapiWork {
         *self.inventory.lock().unwrap_or_else(|err| err.into_inner()) = inventory.clone();
         let protected_ids = self.protected_object_ids()?;
         let plan = CfapiActionPlan {
-            actions: plan
-                .actions
-                .iter()
+            actions: self
+                .unfenced_actions(&plan.actions)?
+                .into_iter()
                 .filter(|action| {
-                    !self.suppressed_by_fence(action)
-                        && !action_object_id(action).is_some_and(|id| protected_ids.contains(id))
+                    !action_object_id(action).is_some_and(|id| protected_ids.contains(id))
                 })
                 .cloned()
                 .collect(),
@@ -88,13 +87,10 @@ impl CfapiWork {
             .collect::<BTreeSet<_>>();
         let mut conflicts = Vec::new();
         let mut waiting = None;
-        let actions = work
-            .actions
-            .iter()
+        let actions = self
+            .unfenced_actions(&work.actions)?
+            .into_iter()
             .filter_map(|action| {
-                if self.suppressed_by_fence(action) {
-                    return None;
-                }
                 let path = action_path(action);
                 if is_protected(path, &protected)
                     || action_object_id(action).is_some_and(|id| protected_ids.contains(id))
