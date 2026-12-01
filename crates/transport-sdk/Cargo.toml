@@ -28,6 +28,7 @@ tokio.workspace = true
 tokio-rustls = "0.26"
 tokio-tungstenite = "0.24"
 tokio-util = { version = "0.7", features = ["compat"] }
+tracing.workspace = true
 x509-parser = "0.16"
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std", "ring"] }
 yamux = "0.13.8"
@@ -36,6 +37,7 @@ uuid.workspace = true
 [dev-dependencies]
 axum.workspace = true
 rcgen = { version = "0.14", features = ["crypto", "pem", "ring"] }
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

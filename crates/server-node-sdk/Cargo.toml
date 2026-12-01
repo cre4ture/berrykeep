@@ -42,7 +42,6 @@ rcgen = { version = "0.14", features = ["crypto", "pem", "ring", "x509-parser"] 
 rendezvous-server = { path = "../rendezvous-server" }
 rusqlite.workspace = true
 rustls = { version = "0.23", features = ["ring"] }
-rustls-native-certs = "0.8"
 rustls-pki-types = { version = "1.9", features = ["std"] }
 webpki = { package = "rustls-webpki", version = "0.103.9", features = ["ring", "std"] }
 serde.workspace = true
