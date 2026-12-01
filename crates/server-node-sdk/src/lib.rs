@@ -25364,9 +25364,12 @@ async fn issue_client_bootstrap_impl(
     let endpoints = {
         let mut cluster = state.cluster.lock().await;
         cluster.update_health_and_detect_offline_transition();
+        // Local enrollment and offline-first access remain available during catch-up.
+        // Pending remote peers still need admission before client discovery uses them.
         let mut endpoints = cluster
-            .list_nodes()
+            .peer_candidates()
             .into_iter()
+            .filter(|node| node.node_id == state.node_id || cluster.node(node.node_id).is_some())
             .flat_map(|node| {
                 let node_id = node.node_id;
                 let node_hostname = node.hostname.clone();

@@ -8341,6 +8341,53 @@ async fn issue_bootstrap_bundle_keeps_cluster_endpoints_when_client_auth_is_requ
 }
 
 #[tokio::test]
+async fn bootstrap_bundle_keeps_local_enrollment_endpoint_while_membership_is_pending() {
+    let state = build_test_state(2, false, MainTestBackend::Sqlite).await;
+    let remote_node_id = {
+        let mut cluster = state.cluster.lock().await;
+        let remote = cluster
+            .list_nodes()
+            .into_iter()
+            .find(|node| node.node_id != state.node_id)
+            .unwrap()
+            .node_id;
+        cluster.require_membership_sync(state.node_id);
+        cluster.require_membership_sync(remote);
+        remote
+    };
+    let (bootstrap, _) = super::issue_client_bootstrap_impl(
+        &state,
+        super::PairingTokenIssueRequest {
+            label: Some("offline-first enrollment".into()),
+            expires_in_secs: Some(600),
+            preferred_rendezvous_url: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        bootstrap
+            .direct_endpoints
+            .iter()
+            .any(|endpoint| endpoint.node_id == Some(state.node_id)),
+        "membership catch-up must not hide this node's local enrollment endpoint"
+    );
+    assert!(
+        bootstrap
+            .direct_endpoints
+            .iter()
+            .all(|endpoint| endpoint.node_id != Some(remote_node_id)),
+        "a pending peer must not be advertised as an admitted cluster endpoint"
+    );
+    let cluster = state.cluster.lock().await;
+    assert!(!cluster.membership_ready());
+    assert!(!cluster.has_metadata_commit_quorum());
+    assert!(cluster.placement_for_key("file").selected_nodes.is_empty());
+    drop(cluster);
+    cleanup_test_state(&state).await;
+}
+
+#[tokio::test]
 async fn bootstrap_bundle_builds_client_that_reaches_remote_authenticated_node() {
     let mut source = build_test_state(1, false, MainTestBackend::Sqlite).await;
     let mut target = build_test_state(1, false, MainTestBackend::Sqlite).await;
