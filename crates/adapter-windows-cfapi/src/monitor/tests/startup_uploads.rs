@@ -208,7 +208,13 @@ fn unreadable_or_unenumerated_provider_children_defer_parent_marker_authority() 
             child.placeholder_revision = None;
             child.placeholder_identity_path = None;
         }
-        monitor.stage_local_uploads(&mut entries, !partial).unwrap();
+        monitor
+            .stage_local_uploads(
+                &mut entries,
+                !partial,
+                &RootProbeContext::new(&root.root_path),
+            )
+            .unwrap();
         let expected = if partial {
             HashSet::new()
         } else {
@@ -300,7 +306,9 @@ fn accepted_directory_receipt_is_not_reinterpreted_as_new_local_creation() {
         .unwrap();
     monitor.prior_paths.extend(monitor.work.prior());
     let mut entries = monitor.snapshot_entries().entries;
-    monitor.stage_local_uploads(&mut entries, true).unwrap();
+    monitor
+        .stage_local_uploads(&mut entries, true, &RootProbeContext::new(&root.root_path))
+        .unwrap();
     assert!(monitor.work.pending_uploads().unwrap().is_empty());
     monitor.work.drain_upload_receipts().unwrap();
     monitor.try_walk().unwrap();

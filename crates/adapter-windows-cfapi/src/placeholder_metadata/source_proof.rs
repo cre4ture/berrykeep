@@ -6,6 +6,7 @@ use crate::cfapi_safe_wrap::{
     local_file_identity, open_read_attributes_file, placeholder_state_for_file,
 };
 use crate::helpers::decode_placeholder_file_identity;
+use crate::monitor::RootProbeContext;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,17 +56,22 @@ impl PhysicalSourceProof {
         relative_path: &str,
         file: &std::fs::File,
     ) -> Result<Option<Self>> {
+        Self::capture_from_handle_with_context(relative_path, file, &RootProbeContext::new(root))
+    }
+
+    fn capture_from_handle_with_context(
+        relative_path: &str,
+        file: &std::fs::File,
+        probes: &RootProbeContext<'_>,
+    ) -> Result<Option<Self>> {
         let relative_path = checked_relative_path(relative_path)?;
         let metadata = file.metadata().context("read source handle metadata")?;
         let state = placeholder_state_for_file(file).context("classify source placeholder")?;
         let info = match cf_get_placeholder_standard_info_with_identity(file) {
             Ok(info) => info,
             Err(error)
-                if crate::monitor::ordinary_probe_failure_for_root(
-                    &error,
-                    state & CF_PLACEHOLDER_STATE_PLACEHOLDER != 0,
-                    root,
-                ) =>
+                if probes
+                    .ordinary_failure(&error, state & CF_PLACEHOLDER_STATE_PLACEHOLDER != 0) =>
             {
                 return Ok(None);
             }
@@ -166,6 +172,7 @@ impl SourceInventory {
             physical_paths: BTreeMap::new(),
         };
         let mut entries = WalkDir::new(root).follow_links(false).into_iter();
+        let probes = RootProbeContext::new(root);
         while let Some(entry) = entries.next() {
             let entry = entry.context("incomplete source inventory traversal")?;
             if entry.depth() == 0 {
@@ -192,8 +199,12 @@ impl SourceInventory {
                 .entry(local_file_identity(&file)?)
                 .or_default()
                 .insert(relative_path.clone());
-            match PhysicalSourceProof::capture_from_handle(root, &relative_path, &file)
-                .with_context(|| format!("inspect inventory path {relative_path}"))?
+            match PhysicalSourceProof::capture_from_handle_with_context(
+                &relative_path,
+                &file,
+                &probes,
+            )
+            .with_context(|| format!("inspect inventory path {relative_path}"))?
             {
                 Some(proof) => {
                     if let Some(object_id) = &proof.object_id {

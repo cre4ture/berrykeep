@@ -443,3 +443,13 @@ Large pending placeholder queues, growing upload intents and accepted receipt
 backlogs therefore do not force complete schema reclassification on each file or
 batch. Valid receipts retain their existing accepted-baseline/CAS and repair
 checks rather than becoming a new global namespace reservation set.
+
+Each CFAPI monitor observation shares a lazy root-registration probe across its
+enumeration, startup upload staging and gated entry rechecks. Source inventories
+likewise use one context per complete walk; standalone captures create a fresh
+context. Registered, unregistered and unknown/error results are retained only
+within that observation. Every eligible file still receives a metadata-only
+CFAPI placeholder probe, including negative attribute hints and formerly ordinary
+files; this context caches no per-file classification or content eligibility.
+Materialization borrows a supplied object-path inventory instead of cloning the
+entire tree for each bounded batch, and scans an owned fallback only when needed.

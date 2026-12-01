@@ -27,6 +27,7 @@ impl SyncRootMonitor {
         &mut self,
         current: &mut HashMap<String, ObservedEntry>,
         namespace_complete: bool,
+        probes: &RootProbeContext<'_>,
     ) -> anyhow::Result<HashSet<String>> {
         // Existing roots may have provider files inside ordinary implicit
         // parents, before any journal exists. Those parents are namespace
@@ -128,7 +129,13 @@ impl SyncRootMonitor {
                     continue;
                 }
             };
-            let fresh = snapshot_entry(&self.sync_root, &path, &full, metadata.is_dir());
+            let fresh = snapshot_entry_with_context(
+                &self.sync_root,
+                &path,
+                &full,
+                metadata.is_dir(),
+                probes,
+            );
             if fresh.is_dir && !fresh.is_placeholder && fresh.placeholder_inspection_error.is_none()
             {
                 let (id, revision) = upload_identity(&fresh, previous.as_ref());

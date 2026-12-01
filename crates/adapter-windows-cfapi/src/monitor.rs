@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod root_probe;
 mod startup;
+pub(crate) use root_probe::RootProbeContext;
 mod work;
 pub(crate) use work::{CfapiWork, ResolutionStrategy};
 
@@ -554,10 +556,12 @@ impl SyncRootMonitor {
         }
         self.work.drain_resolutions(self.uploader.as_ref())?;
         self.merge_durable_prior()?;
-        let snapshot = self.snapshot_entries();
+        let observation_root = self.sync_root.clone();
+        let probes = RootProbeContext::new(&observation_root);
+        let snapshot = snapshot_entries_under_with_context(&self.sync_root, &probes);
         let mut current = snapshot.entries;
         let previous = self.prior_paths.clone();
-        self.stage_local_uploads(&mut current, snapshot.walk_error_count == 0)?;
+        self.stage_local_uploads(&mut current, snapshot.walk_error_count == 0, &probes)?;
         if snapshot.walk_error_count == 0 {
             self.work.cancel_missing_uploads(&current)?;
             let renamed = self.handle_local_object_renames(&mut current)?;
@@ -695,13 +699,16 @@ impl SyncRootMonitor {
         self.work.drain_resolutions(self.uploader.as_ref())?;
         self.merge_durable_prior()?;
         let previous = self.prior_paths.clone();
+        let observation_root = self.sync_root.clone();
+        let probes = RootProbeContext::new(&observation_root);
         let SnapshotEntries {
             entries: current,
             walk_error_count,
             walk_error_samples,
-        } = self.snapshot_entries();
+        } = snapshot_entries_under_with_context(&self.sync_root, &probes);
         let mut current = current;
-        let deferred_directories = self.stage_local_uploads(&mut current, walk_error_count == 0)?;
+        let deferred_directories =
+            self.stage_local_uploads(&mut current, walk_error_count == 0, &probes)?;
         let handled_renames = if walk_error_count == 0 {
             self.handle_local_object_renames(&mut current)?
         } else {
@@ -716,7 +723,7 @@ impl SyncRootMonitor {
             let path = self
                 .sync_root
                 .join(rel_path.replace('/', std::path::MAIN_SEPARATOR.to_string().as_str()));
-            self.handle_entry(&path, rel_path, &mut current);
+            self.handle_entry_with_context(&path, rel_path, &mut current, &probes);
         }
 
         self.log_dehydrate_scan_summary(dehydrate_summary);
@@ -958,6 +965,7 @@ impl SyncRootMonitor {
         );
     }
 
+    #[cfg(test)]
     fn snapshot_entries(&self) -> SnapshotEntries {
         snapshot_entries_under(&self.sync_root)
     }
@@ -995,11 +1003,23 @@ impl SyncRootMonitor {
         );
     }
 
+    #[cfg(test)]
     fn handle_entry(
         &mut self,
         path: &std::path::Path,
         rel_path: String,
         current: &mut HashMap<String, ObservedEntry>,
+    ) {
+        let root = self.sync_root.clone();
+        self.handle_entry_with_context(path, rel_path, current, &RootProbeContext::new(&root));
+    }
+
+    fn handle_entry_with_context(
+        &mut self,
+        path: &std::path::Path,
+        rel_path: String,
+        current: &mut HashMap<String, ObservedEntry>,
+        probes: &RootProbeContext<'_>,
     ) {
         if rel_path.is_empty() {
             return;
@@ -1014,7 +1034,7 @@ impl SyncRootMonitor {
         let _path_operation = path_gate.lock().unwrap_or_else(|e| e.into_inner());
         let entry = match current.get(&rel_path).cloned() {
             Some(entry) if path.exists() => {
-                snapshot_entry(&self.sync_root, &rel_path, path, entry.is_dir)
+                snapshot_entry_with_context(&self.sync_root, &rel_path, path, entry.is_dir, probes)
             }
             Some(entry) => entry,
             None => return,
@@ -1616,6 +1636,13 @@ impl SyncRootMonitor {
 }
 
 fn snapshot_entries_under(sync_root: &std::path::Path) -> SnapshotEntries {
+    snapshot_entries_under_with_context(sync_root, &RootProbeContext::new(sync_root))
+}
+
+fn snapshot_entries_under_with_context(
+    sync_root: &std::path::Path,
+    probes: &RootProbeContext<'_>,
+) -> SnapshotEntries {
     let mut snapshot = SnapshotEntries::default();
     let walker = walkdir::WalkDir::new(sync_root).into_iter();
     for entry in walker {
@@ -1655,7 +1682,13 @@ fn snapshot_entries_under(sync_root: &std::path::Path) -> SnapshotEntries {
 
         snapshot.entries.insert(
             rel_path.clone(),
-            snapshot_entry(sync_root, &rel_path, path, entry.file_type().is_dir()),
+            snapshot_entry_with_context(
+                sync_root,
+                &rel_path,
+                path,
+                entry.file_type().is_dir(),
+                probes,
+            ),
         );
     }
 
@@ -1876,21 +1909,57 @@ fn snapshot_entry(
     path: &std::path::Path,
     is_dir: bool,
 ) -> ObservedEntry {
-    snapshot_entry_with_placeholder_state(
+    snapshot_entry_with_context(
+        sync_root,
+        rel_path,
+        path,
+        is_dir,
+        &RootProbeContext::new(sync_root),
+    )
+}
+
+fn snapshot_entry_with_context(
+    sync_root: &std::path::Path,
+    rel_path: &str,
+    path: &std::path::Path,
+    is_dir: bool,
+    probes: &RootProbeContext<'_>,
+) -> ObservedEntry {
+    snapshot_entry_with_placeholder_state_and_context(
         sync_root,
         rel_path,
         path,
         is_dir,
         path_placeholder_state(path),
+        probes,
     )
 }
 
+#[cfg(test)]
 fn snapshot_entry_with_placeholder_state(
     sync_root: &std::path::Path,
     rel_path: &str,
     path: &std::path::Path,
     is_dir: bool,
     placeholder_state: anyhow::Result<u32>,
+) -> ObservedEntry {
+    snapshot_entry_with_placeholder_state_and_context(
+        sync_root,
+        rel_path,
+        path,
+        is_dir,
+        placeholder_state,
+        &RootProbeContext::new(sync_root),
+    )
+}
+
+fn snapshot_entry_with_placeholder_state_and_context(
+    sync_root: &std::path::Path,
+    rel_path: &str,
+    path: &std::path::Path,
+    is_dir: bool,
+    placeholder_state: anyhow::Result<u32>,
+    probes: &RootProbeContext<'_>,
 ) -> ObservedEntry {
     let metadata = std::fs::metadata(path).ok();
     // A gated re-probe may follow an enumeration that saw the previous kind.
@@ -1929,9 +1998,7 @@ fn snapshot_entry_with_placeholder_state(
                 .then(|| PlaceholderSnapshot::from_info(info.info(), placeholder_state_bits));
             (identity, state, None)
         }
-        Some(Err(error))
-            if ordinary_probe_failure_for_root(&error, attribute_placeholder, sync_root) =>
-        {
+        Some(Err(error)) if probes.ordinary_failure(&error, attribute_placeholder) => {
             (None, None, None)
         }
         Some(Err(error)) => (None, None, Some(format!("{error:#}"))),
@@ -1966,25 +2033,6 @@ fn snapshot_entry_with_placeholder_state(
             })
             .flatten(),
     }
-}
-
-pub(crate) fn ordinary_probe_failure_for_root(
-    error: &anyhow::Error,
-    attribute_placeholder: bool,
-    root: &std::path::Path,
-) -> bool {
-    let registered = if !attribute_placeholder
-        && error_chain_has_win32_hresult(
-            error,
-            windows_sys::Win32::Foundation::ERROR_INVALID_FUNCTION,
-        ) {
-        crate::sync_root_identity::load_registered_sync_root_context(root)
-            .ok()
-            .map(|context| context.is_some())
-    } else {
-        None
-    };
-    probe_error_is_ordinary(error, attribute_placeholder, registered)
 }
 
 fn probe_error_is_ordinary(

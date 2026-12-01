@@ -1152,11 +1152,16 @@ pub(crate) fn apply_action_plan_with_observed_placeholder_paths(
     allow_empty_directories: bool,
     observed_placeholder_paths_by_object_id: Option<&BTreeMap<String, BTreeSet<String>>>,
 ) -> ActionPlanReport {
-    let existing_placeholder_paths = observed_placeholder_paths_by_object_id
-        .cloned()
-        .unwrap_or_else(|| local_placeholder_paths_by_object_id(root_path));
+    let fallback;
+    let existing_placeholder_paths = match observed_placeholder_paths_by_object_id {
+        Some(observed) => observed,
+        None => {
+            fallback = local_placeholder_paths_by_object_id(root_path);
+            &fallback
+        }
+    };
     let mut report =
-        action_report::inspect_action_plan(root_path, plan, &existing_placeholder_paths);
+        action_report::inspect_action_plan(root_path, plan, existing_placeholder_paths);
     let approved = CfapiActionPlan {
         actions: plan
             .actions
@@ -1177,7 +1182,7 @@ pub(crate) fn apply_action_plan_with_observed_placeholder_paths(
         &approved,
         provider_instance_id,
         allow_empty_directories,
-        &existing_placeholder_paths,
+        existing_placeholder_paths,
         &mut report.retry_paths,
     )
     .err();
