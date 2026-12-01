@@ -20,13 +20,17 @@ use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_CLOUD;
 mod anchor;
+mod parents;
+use parents::ParentSet;
+#[cfg(test)]
+pub(crate) use parents::ParentTransition;
 mod projection;
 mod warm;
-pub(crate) use anchor::DirectoryAnchor;
+pub(crate) use anchor::AnchoredMoveGuard;
 pub(crate) use projection::{OwnedStage, StageOpen};
 
 pub(crate) struct HeldNamespaceParents {
-    _held: Vec<File>,
+    _held: ParentSet,
 }
 
 #[derive(Debug)]
@@ -68,10 +72,11 @@ pub struct NamespacePathGuard {
     metadata_write: bool,
     directory_listing: bool,
     root_index: usize,
+    parent_index: usize,
     warm_verified: Option<String>,
     // Close the source before releasing its containing directories.
     _source_handle: File,
-    _held: Vec<File>,
+    _held: ParentSet,
 }
 
 impl NamespacePathGuard {
@@ -132,8 +137,9 @@ impl NamespacePathGuard {
             .map(checked_relative_path)
             .transpose()
             .map_err(|error| NamespacePathError::Conflict(error.to_string()))?;
-        let (mut held, root_index) = open_root(root)?;
-        let (parent, leaf) = open_parent(&mut held, root_index, &source_path)?;
+        let mut held = ParentSet::acquire(root)?;
+        let root_index = held.root;
+        let (parent, leaf) = held.open_parent(&source_path)?;
         let source_handle = open_relative(
             &held[parent],
             &leaf,
@@ -187,7 +193,7 @@ impl NamespacePathGuard {
             if case_alias {
                 target_alias = true;
             } else {
-                let (parent, leaf) = open_parent(&mut held, root_index, &target)?;
+                let (parent, leaf) = held.open_parent(&target)?;
                 match open_relative(
                     &held[parent],
                     &leaf,
@@ -223,6 +229,7 @@ impl NamespacePathGuard {
             metadata_write,
             directory_listing,
             root_index,
+            parent_index: parent,
             warm_verified: None,
             _source_handle: source_handle,
             _held: held,
@@ -240,8 +247,22 @@ impl NamespacePathGuard {
     }
 
     pub fn revalidate_ancestry(&self) -> GuardResult<()> {
-        for directory in &self._held {
-            check_reparse(directory, true)?;
+        self._held.validate()?;
+        if self.exclusive {
+            let expected = format!(
+                "{}\\{}",
+                self._held.name(self.parent_index).trim_end_matches('\\'),
+                self.source
+                    .relative_path
+                    .rsplit('/')
+                    .next()
+                    .expect("checked source path")
+            );
+            if final_handle_name(&self._source_handle)? != expected {
+                return Err(NamespacePathError::Conflict(
+                    "held source no longer has its exact parent/name binding".into(),
+                ));
+            }
         }
         Ok(())
     }

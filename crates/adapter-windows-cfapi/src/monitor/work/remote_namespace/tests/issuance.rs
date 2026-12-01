@@ -780,7 +780,7 @@ fn stale_selected_diagnostic_cannot_retire_a_concurrent_newer_refusal() {
 }
 
 #[test]
-fn unsupported_route_defers_its_dependents_without_suppressing_a_disjoint_move() {
+fn unrepresentable_binding_defers_its_dependents_without_suppressing_a_disjoint_move() {
     let (root, work, mut plan) = files(
         "issuance-route-dependency",
         &["dir/bad", "dependent", "healthy"],
@@ -792,8 +792,16 @@ fn unsupported_route_defers_its_dependents_without_suppressing_a_disjoint_move()
         .find(|effect| effect.source.relative_path == "dir/bad")
         .unwrap();
     let bad_key = bad.key.clone();
-    if let NamespaceEffectKind::MoveFile { target_path, .. } = &mut bad.kind {
+    // Root-target moves are supported. Use a genuinely unrepresentable
+    // required binding to retain the transitive issuance-isolation contract.
+    let revision = "r".repeat(5000);
+    if let NamespaceEffectKind::MoveFile {
+        target_path,
+        target_revision,
+    } = &mut bad.kind
+    {
         *target_path = "bad-new".into();
+        *target_revision = revision.clone();
     }
     let target = metadata
         .remote
@@ -801,6 +809,7 @@ fn unsupported_route_defers_its_dependents_without_suppressing_a_disjoint_move()
         .find(|entry| entry.path == "dir/bad-new")
         .unwrap();
     target.path = "bad-new".into();
+    target.version = Some(revision);
     target.content_fingerprint = Some("fingerprint-dir/bad".into());
     plan.effects
         .iter_mut()
@@ -810,6 +819,12 @@ fn unsupported_route_defers_its_dependents_without_suppressing_a_disjoint_move()
     let report = work.issue_namespace(&plan, &metadata).unwrap();
     assert_eq!(report.accepted.len(), 1, "{report:?}");
     assert_eq!(report.deferred.len(), 2);
+    assert!(
+        report
+            .deferred
+            .iter()
+            .any(|entry| entry.effect.key == bad_key && entry.reason.contains("identity limit"))
+    );
     let dependent = report
         .deferred
         .iter()

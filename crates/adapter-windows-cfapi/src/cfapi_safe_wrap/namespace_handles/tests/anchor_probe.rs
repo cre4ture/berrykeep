@@ -96,56 +96,28 @@ pub(crate) fn run(
     std::fs::write(root.join("attacker-file"), b"attacker bytes").unwrap();
     std::fs::create_dir(root.join("attacker-directory")).unwrap();
 
-    let guard =
-        NamespacePathGuard::acquire(root, source, Some(&identity.path), true, true, false).unwrap();
-    let mut guard = guard.verify_warm_file(root, fingerprint).unwrap();
-    let (strong, _) = open_parent(&mut guard._held, guard.root_index, &identity.path).unwrap();
-    let b_identity = local_file_identity(&guard._held[strong]).unwrap();
-    let b_name = final_handle_name(&guard._held[strong]).unwrap();
+    let source_guard = NamespacePathGuard::open_for_move(root, source, None)
+        .unwrap()
+        .verify_warm_file(root, fingerprint)
+        .unwrap();
     let nonce = uuid::Uuid::new_v4();
-    let key = b"anchor-probe";
-    let name = b"BERRYKEEP.ORIGIN";
-    let mut ea = vec![0u8; 8 + name.len() + 1 + 20 + key.len()];
-    ea[5] = name.len() as u8;
-    ea[6..8].copy_from_slice(&((20 + key.len()) as u16).to_le_bytes());
-    ea[8..8 + name.len()].copy_from_slice(name);
-    let value = &mut ea[9 + name.len()..];
-    value[..4].copy_from_slice(b"BKO1");
-    value[4..20].copy_from_slice(nonce.as_bytes());
-    value[20..].copy_from_slice(key);
-    let anchor = open_relative_with_ea(
-        &guard._held[strong],
-        anchor_leaf,
-        FILE_READ_ATTRIBUTES | FILE_READ_EA | DELETE | FILE_LIST_DIRECTORY,
-        0,
-        true,
-        Some(&ea),
-    )
-    .unwrap();
-    let anchor_identity = local_file_identity(&anchor).unwrap();
-    let owner = OwnedStage::owner_at(&root.join(target_parent).join(anchor_leaf))
+    let relative = format!("{target_parent}/{anchor_leaf}");
+    let mut guard =
+        AnchoredMoveGuard::prepare(root, source_guard, &relative, nonce, "anchor-probe", None)
+            .unwrap();
+    let created = std::cell::Cell::new(false);
+    guard.open(StageOpen::Create(&created)).unwrap();
+    let b_identity = guard.parent_identity();
+    let anchor_identity = guard.anchor_identity().unwrap();
+    let owner = OwnedStage::owner_at(&root.join(&relative))
         .unwrap()
         .unwrap();
     assert_eq!(owner.key, "anchor-probe");
     assert_eq!(owner.nonce, nonce);
-    assert!(anchor.metadata().unwrap().is_dir());
-    let weak = open_relative(
-        &guard._held[guard.root_index],
-        target_parent,
-        FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        true,
-    )
-    .unwrap();
-    assert_eq!(local_file_identity(&weak).unwrap(), b_identity);
-    assert_eq!(final_handle_name(&weak).unwrap(), b_name);
-    // The exact named directory anchor is live before the last strong B closes.
-    guard
-        ._held
-        .retain(|held| local_file_identity(held).unwrap() != b_identity);
+    guard.allow_rename().unwrap();
     for (is_dir, attacker) in [(false, "attacker-file"), (true, "attacker-directory")] {
         let attacker = open_relative(
-            &guard._held[guard.root_index],
+            &guard.source()._held[guard.source().root_index],
             attacker,
             FILE_READ_ATTRIBUTES | DELETE,
             0,
@@ -158,14 +130,14 @@ pub(crate) fn run(
             (FileLinkInformation, 1),
             (FileLinkInformationEx, 3),
         ] {
-            let status = set_name(&attacker, &weak, anchor_leaf, class, flags);
+            let status = set_name(&attacker, guard.parent_handle(), anchor_leaf, class, flags);
             eprintln!(
                 "anchor replacement directory={is_dir} class={class} flags={flags} NT={status:08x} Win32={}",
                 unsafe { RtlNtStatusToDosError(status) }
             );
             assert!(status < 0, "held directory anchor must remain named");
             let named = open_relative(
-                &weak,
+                guard.parent_handle(),
                 anchor_leaf,
                 FILE_READ_ATTRIBUTES,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -185,7 +157,7 @@ pub(crate) fn run(
     assert!(std::fs::remove_dir(root.join(target_parent).join(anchor_leaf)).is_err());
     assert!(
         open_relative(
-            &weak,
+            guard.parent_handle(),
             anchor_leaf,
             DELETE,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -195,7 +167,7 @@ pub(crate) fn run(
     );
     assert!(std::fs::rename(root.join(target_parent), root.join("DESTINATION")).is_err());
     let writer = open_relative(
-        &guard._held[guard.root_index],
+        &guard.source()._held[guard.source().root_index],
         target_parent,
         FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | FILE_WRITE_DATA,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -220,7 +192,10 @@ pub(crate) fn run(
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(local_file_identity(&weak).unwrap(), b_identity);
+        assert_eq!(
+            local_file_identity(guard.parent_handle()).unwrap(),
+            b_identity
+        );
     }
     for code in [FSCTL_SET_REPARSE_POINT, FSCTL_SET_REPARSE_POINT_EX] {
         let input = if code == FSCTL_SET_REPARSE_POINT_EX {
@@ -233,7 +208,7 @@ pub(crate) fn run(
         let error = reparse_ioctl(&writer, code, &input, &mut []).unwrap_err();
         eprintln!("B reparse code={code:x} error={error}");
         assert_eq!(error.raw_os_error(), Some(145));
-        check_reparse(&weak, true).unwrap();
+        check_reparse(guard.parent_handle(), true).unwrap();
     }
     let basic = FILE_BASIC_INFO {
         LastWriteTime: 132537600000000000,
@@ -253,8 +228,8 @@ pub(crate) fn run(
     drop(writer);
     std::fs::write(root.join("destination/sentinel"), b"collision sentinel").unwrap();
     let collision = set_name(
-        &guard._source_handle,
-        &weak,
+        &guard.source()._source_handle,
+        guard.parent_handle(),
         "sentinel",
         FileRenameInformationEx,
         FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE,
@@ -265,37 +240,18 @@ pub(crate) fn run(
         std::fs::read(root.join("destination/sentinel")).unwrap(),
         b"collision sentinel"
     );
-    let status = set_name(
-        &guard._source_handle,
-        &weak,
-        "B",
-        FileRenameInformationEx,
-        FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE,
-    );
-    eprintln!("anchored rename NT={status:08x} Win32={}", unsafe {
-        RtlNtStatusToDosError(status)
-    });
-    assert!(status >= 0);
-    guard.source.relative_path = identity.path.clone();
+    guard.rename(&identity.path).unwrap();
     guard
+        .source_mut()
         .bind_same_content_moved_file(identity, source.logical_size)
         .unwrap();
     assert_eq!(
-        local_file_identity(&guard._source_handle).unwrap(),
+        local_file_identity(&guard.source()._source_handle).unwrap(),
         source.physical_identity
     );
-    // Re-strengthen B with overlap before releasing/deleting the anchor.
-    let strong = open_relative(
-        &guard._held[guard.root_index],
-        target_parent,
-        FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ,
-        true,
-    )
-    .unwrap();
-    assert_eq!(local_file_identity(&strong).unwrap(), b_identity);
-    drop(weak);
-    assert!(directory_is_empty(&anchor).unwrap());
+    guard.source_mut()._held.strengthen().unwrap();
+    assert_eq!(guard.parent_identity(), b_identity);
+    assert!(directory_is_empty(guard.anchor_handle()).unwrap());
     std::fs::write(
         root.join(target_parent)
             .join(anchor_leaf)
@@ -303,14 +259,14 @@ pub(crate) fn run(
         b"preserved child",
     )
     .unwrap();
-    assert!(!directory_is_empty(&anchor).unwrap());
+    assert!(!directory_is_empty(guard.anchor_handle()).unwrap());
     let disposition = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     };
     assert_eq!(
         unsafe {
             SetFileInformationByHandle(
-                anchor.as_raw_handle().cast(),
+                guard.anchor_handle().as_raw_handle().cast(),
                 FileDispositionInfoEx,
                 (&disposition as *const FILE_DISPOSITION_INFO_EX).cast(),
                 std::mem::size_of_val(&disposition) as u32,
@@ -335,20 +291,9 @@ pub(crate) fn run(
             .join("late-child"),
     )
     .unwrap();
-    assert_ne!(
-        unsafe {
-            SetFileInformationByHandle(
-                anchor.as_raw_handle().cast(),
-                FileDispositionInfoEx,
-                (&disposition as *const FILE_DISPOSITION_INFO_EX).cast(),
-                std::mem::size_of_val(&disposition) as u32,
-            )
-        },
-        0
-    );
-    drop(anchor);
+    guard.cleanup().unwrap();
     assert!(!root.join(target_parent).join(anchor_leaf).exists());
-    drop(strong);
+
     drop(guard);
     assert_eq!(
         std::fs::read(root.join("destination/B")).unwrap(),

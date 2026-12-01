@@ -185,7 +185,7 @@ fn durable_warm_anchor_hashes_multichunk_bytes_and_adapts_to_clean_cache_evictio
 }
 
 #[test]
-fn durable_anchor_refuses_source_ancestor_target_before_creating_origin() {
+fn durable_anchor_supports_source_ancestor_without_leaving_an_origin() {
     let (root, work, _, _, _) = super::recovery::fixture();
     std::fs::create_dir(root.root_path.join("destination/sub")).unwrap();
     let source = "destination/sub/source";
@@ -216,17 +216,17 @@ fn durable_anchor_refuses_source_ancestor_target_before_creating_origin() {
     work.enqueue_remote_file_moves(&plan, &snapshot).unwrap();
     work.drain_remote_namespace().unwrap();
     assert_eq!(
-        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().conflicts,
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().completed,
         1
     );
-    assert!(root.root_path.join(source).exists());
-    assert!(!root.root_path.join("destination/B").exists());
+    assert!(!root.root_path.join(source).exists());
+    assert!(root.root_path.join("destination/B").exists());
     assert_eq!(
         std::fs::read_dir(root.root_path.join("destination"))
             .unwrap()
             .count(),
-        1,
-        "no directory origin may be created for an unsupported overlapping parent"
+        2,
+        "only the original subdirectory and accepted target may remain"
     );
 }
 

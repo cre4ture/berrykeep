@@ -5,101 +5,70 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE, FileRenameInformationEx,
 };
 
-pub(crate) struct DirectoryAnchor {
-    held: Vec<File>,
+#[derive(Debug)]
+pub(super) struct DirectoryOrigin {
     root: PathBuf,
-    parent_of_b: usize,
-    parent: File,
-    parent_path: String,
+    pub(super) parent: usize,
+    pub(super) selector: ParentSelector,
     relative: String,
     nonce: uuid::Uuid,
     key: String,
-    weak: bool,
     anchor: Option<File>,
     parent_identity: (u32, u64),
     anchor_identity: Option<(u32, u64)>,
 }
 
-impl DirectoryAnchor {
-    pub(crate) fn parent(
+#[derive(Debug)]
+pub(super) enum ParentSelector {
+    Root,
+    Relative(String),
+}
+impl DirectoryOrigin {
+    fn prepare(
         root: &Path,
         relative: &str,
         nonce: uuid::Uuid,
         key: &str,
         expected_parent: Option<(u32, u64)>,
-        source: Option<&NamespacePathGuard>,
+        parents: &mut ParentSet,
     ) -> GuardResult<Self> {
         let relative = checked_relative_path(relative).map_err(|e| conflict(e.to_string()))?;
-        let parent_path = relative
-            .rsplit_once('/')
-            .map(|(parent, _)| parent)
-            .filter(|p| !p.is_empty())
-            .ok_or_else(|| conflict("anchor requires a non-root target parent"))?
-            .to_owned();
         if nonce.is_nil() || key.is_empty() || key.len() > 512 {
             return Err(conflict("invalid directory origin ownership"));
         }
-        let (mut held, root_index) = open_root(root)?;
-        let (parent_of_b, leaf) = open_parent(&mut held, root_index, &parent_path)?;
-        let parent = open_relative(
-            &held[parent_of_b],
-            &leaf,
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ,
-            true,
-        )?;
-        check_reparse(&parent, true)?;
-        let parent_identity = local_file_identity(&parent).map_err(NamespacePathError::Retry)?;
-        if expected_parent.is_some_and(|id| id != parent_identity) {
+        let (parent, _) = parents.open_parent(&relative)?;
+        let selector = match relative.rsplit_once('/') {
+            Some((path, _)) => ParentSelector::Relative(path.into()),
+            None => ParentSelector::Root,
+        };
+        let parent_identity = parents.identity(parent);
+        if expected_parent.is_some_and(|expected| expected != parent_identity) {
             return Err(conflict("frozen target parent physical identity changed"));
         }
-        if let Some(source) = source {
-            for ancestor in &source._held {
-                if local_file_identity(ancestor).map_err(NamespacePathError::Retry)?
-                    == parent_identity
-                {
-                    return Err(conflict(
-                        "target parent is root/source ancestor; overlapping capability is not supported yet",
-                    ));
-                }
-            }
-        }
-        let actual = final_handle_name(&parent)?;
-        let expected = format!(
-            "{}\\{}",
-            final_handle_name(&held[root_index])?.trim_end_matches('\\'),
-            parent_path.replace('/', "\\")
-        );
-        if actual != expected {
-            return Err(conflict("target parent exact spelling changed"));
-        }
         Ok(Self {
-            held,
-            root: root.to_owned(),
-            parent_of_b,
+            root: root.into(),
             parent,
-            parent_path,
+            selector,
             relative,
             nonce,
-            key: key.to_owned(),
-            weak: false,
+            key: key.into(),
             anchor: None,
             parent_identity,
             anchor_identity: None,
         })
     }
-    pub(crate) fn parent_identity(&self) -> (u32, u64) {
-        self.parent_identity
+    pub(super) fn is_live(&self) -> bool {
+        self.anchor.is_some()
     }
     pub(crate) fn anchor_identity(&self) -> Option<(u32, u64)> {
         self.anchor_identity
     }
-    pub(crate) fn open(&mut self, mode: StageOpen<'_>) -> GuardResult<()> {
+    fn open(&mut self, parents: &ParentSet, mode: StageOpen<'_>) -> GuardResult<()> {
         let create = matches!(mode, StageOpen::Create(_));
         let ea = super::projection::origin_ea(self.nonce, &self.key)?;
         let leaf = self.relative.rsplit('/').next().expect("checked path");
         let anchor = open_relative_with_ea(
-            &self.parent,
+            &parents[self.parent],
             leaf,
             FILE_READ_ATTRIBUTES | FILE_READ_EA | FILE_LIST_DIRECTORY | DELETE,
             0,
@@ -117,18 +86,15 @@ impl DirectoryAnchor {
         }
         self.anchor_identity = Some(physical);
         self.anchor = Some(anchor);
-        self.validate()?;
+        self.validate(parents)?;
         if !directory_is_empty(self.anchor.as_ref().expect("opened"))? {
             return Err(conflict("directory origin contains a user child; retained"));
         }
         Ok(())
     }
-    fn validate(&self) -> GuardResult<()> {
-        for held in &self.held {
-            check_reparse(held, true)?;
-        }
-        check_reparse(&self.parent, true)?;
-        if local_file_identity(&self.parent).map_err(NamespacePathError::Retry)?
+    pub(super) fn validate(&self, parents: &ParentSet) -> GuardResult<()> {
+        check_reparse(&parents[self.parent], true)?;
+        if local_file_identity(&parents[self.parent]).map_err(NamespacePathError::Retry)?
             != self.parent_identity
         {
             return Err(conflict("target directory binding changed"));
@@ -146,7 +112,7 @@ impl DirectoryAnchor {
             }
             let expected = format!(
                 "{}\\{}",
-                final_handle_name(&self.parent)?.trim_end_matches('\\'),
+                final_handle_name(&parents[self.parent])?.trim_end_matches('\\'),
                 self.relative.rsplit('/').next().unwrap()
             );
             if final_handle_name(anchor)? != expected {
@@ -163,41 +129,8 @@ impl DirectoryAnchor {
         }
         Ok(())
     }
-    pub(crate) fn allow_rename(&mut self) -> GuardResult<()> {
-        self.validate()?;
-        if self.anchor.is_none() {
-            return Err(conflict(
-                "write-sharing requires a live named directory origin",
-            ));
-        }
-        let leaf = self.parent_path.rsplit('/').next().unwrap();
-        let weak = open_relative(
-            &self.held[self.parent_of_b],
-            leaf,
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            true,
-        )?;
-        if local_file_identity(&weak).map_err(NamespacePathError::Retry)? != self.parent_identity
-            || final_handle_name(&weak)? != final_handle_name(&self.parent)?
-        {
-            return Err(conflict("target parent changed during capability handoff"));
-        }
-        self.parent = weak;
-        self.weak = true;
-        self.validate()
-    }
-    pub(crate) fn rename(&self, source: &mut NamespacePathGuard, target: &str) -> GuardResult<()> {
-        if !self.weak
-            || !source.exclusive
-            || !source.metadata_write
-            || source.source.is_dir
-            || target.rsplit_once('/').map(|(p, _)| p) != Some(self.parent_path.as_str())
-        {
-            return Err(conflict("invalid anchored rename capability"));
-        }
-        self.validate()?;
-        source.revalidate_ancestry()?;
+    fn rename(&self, parents: &ParentSet, source: &File, target: &str) -> GuardResult<()> {
+        self.validate(parents)?;
         let leaf = target.rsplit('/').next().unwrap();
         let units: Vec<u16> = leaf.encode_utf16().collect();
         let length = (std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName) + units.len() * 2)
@@ -206,7 +139,7 @@ impl DirectoryAnchor {
         let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
         unsafe {
             (*info).Anonymous.Flags = FILE_RENAME_SUPPRESS_PIN_STATE_INHERITANCE;
-            (*info).RootDirectory = self.parent.as_raw_handle().cast();
+            (*info).RootDirectory = parents[self.parent].as_raw_handle().cast();
             (*info).FileNameLength = (units.len() * 2) as u32;
             std::ptr::copy_nonoverlapping(
                 units.as_ptr(),
@@ -217,7 +150,7 @@ impl DirectoryAnchor {
         let mut io = IO_STATUS_BLOCK::default();
         let status = unsafe {
             NtSetInformationFile(
-                source._source_handle.as_raw_handle().cast(),
+                source.as_raw_handle().cast(),
                 &mut io,
                 info.cast(),
                 length as u32,
@@ -233,30 +166,13 @@ impl DirectoryAnchor {
                 NamespacePathError::Retry(error.into())
             });
         }
-        source.source.relative_path = target.to_owned();
         Ok(())
     }
-    pub(crate) fn cleanup(&mut self) -> GuardResult<()> {
-        self.validate()?;
-        if self.weak {
-            let leaf = self.parent_path.rsplit('/').next().unwrap();
-            let strong = open_relative(
-                &self.held[self.parent_of_b],
-                leaf,
-                FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ,
-                true,
-            )?;
-            if local_file_identity(&strong).map_err(NamespacePathError::Retry)?
-                != self.parent_identity
-                || final_handle_name(&strong)? != final_handle_name(&self.parent)?
-            {
-                return Err(conflict("target parent changed before strengthening"));
-            }
-            self.parent = strong;
-            self.weak = false;
+    fn cleanup(&mut self, parents: &ParentSet) -> GuardResult<()> {
+        self.validate(parents)?;
+        if parents.is_weak(self.parent) {
+            return Err(conflict("anchor cleanup requires restored strong parent"));
         }
-        self.validate()?;
         let anchor = self
             .anchor
             .as_ref()
@@ -288,11 +204,11 @@ impl DirectoryAnchor {
         drop(self.anchor.take());
         Ok(())
     }
-    pub(crate) fn confirm_cleaned(&self) -> GuardResult<()> {
-        self.validate()?;
+    fn confirm_cleaned(&self, parents: &ParentSet) -> GuardResult<()> {
+        self.validate(parents)?;
         let leaf = self.relative.rsplit('/').next().unwrap();
         match open_relative(
-            &self.parent,
+            &parents[self.parent],
             leaf,
             FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -313,6 +229,106 @@ impl DirectoryAnchor {
         }
     }
 }
+/// Owns the verified file, complete deduplicated ancestry and directory origin.
+/// Every source method sees the same anchor-aware ParentSet during weak sharing.
+pub(crate) struct AnchoredMoveGuard {
+    source: NamespacePathGuard,
+    parent: usize,
+}
+impl AnchoredMoveGuard {
+    pub(crate) fn prepare(
+        root: &Path,
+        mut source: NamespacePathGuard,
+        path: &str,
+        nonce: uuid::Uuid,
+        key: &str,
+        expected: Option<(u32, u64)>,
+    ) -> GuardResult<Self> {
+        source.revalidate_ancestry()?;
+        let origin = DirectoryOrigin::prepare(root, path, nonce, key, expected, &mut source._held)?;
+        let parent = origin.parent;
+        source._held.origin = Some(origin);
+        source.revalidate_ancestry()?;
+        Ok(Self { source, parent })
+    }
+    pub(crate) fn source(&self) -> &NamespacePathGuard {
+        &self.source
+    }
+    pub(crate) fn source_mut(&mut self) -> &mut NamespacePathGuard {
+        &mut self.source
+    }
+    pub(crate) fn parent_identity(&self) -> (u32, u64) {
+        self.source._held.identity(self.parent)
+    }
+    pub(crate) fn anchor_identity(&self) -> Option<(u32, u64)> {
+        self.source
+            ._held
+            .origin
+            .as_ref()
+            .and_then(|origin| origin.anchor_identity())
+    }
+    pub(crate) fn open(&mut self, mode: StageOpen<'_>) -> GuardResult<()> {
+        self.source
+            ._held
+            .with_origin(|origin, parents| origin.open(parents, mode))
+    }
+    pub(crate) fn allow_rename(&mut self) -> GuardResult<()> {
+        self.source._held.allow_rename()
+    }
+    pub(crate) fn rename(&mut self, target: &str) -> GuardResult<()> {
+        self.source.revalidate_ancestry()?;
+        let target = checked_relative_path(target).map_err(|e| conflict(e.to_string()))?;
+        let origin = self.source._held.origin.as_ref().expect("prepared");
+        let target_selector = target.rsplit_once('/').map(|(parent, _)| parent);
+        let matches = match &origin.selector {
+            ParentSelector::Root => target_selector.is_none(),
+            ParentSelector::Relative(path) => target_selector == Some(path.as_str()),
+        };
+        if !matches
+            || !self.source._held.is_weak(self.parent)
+            || !self.source.exclusive
+            || !self.source.metadata_write
+            || self.source.source.is_dir
+        {
+            return Err(conflict("invalid anchored rename capability"));
+        }
+        origin.rename(&self.source._held, &self.source._source_handle, &target)?;
+        self.source.source.relative_path = target;
+        self.source.parent_index = self.parent;
+        Ok(())
+    }
+    pub(crate) fn cleanup(&mut self) -> GuardResult<()> {
+        self.source._held.strengthen()?;
+        self.source
+            ._held
+            .with_origin(|origin, parents| origin.cleanup(parents))
+    }
+    pub(crate) fn confirm_cleaned(&self) -> GuardResult<()> {
+        self.source.revalidate_ancestry()?;
+        self.source
+            ._held
+            .origin
+            .as_ref()
+            .expect("prepared")
+            .confirm_cleaned(&self.source._held)
+    }
+    #[cfg(test)]
+    pub(super) fn parent_handle(&self) -> &File {
+        &self.source._held[self.parent]
+    }
+    #[cfg(test)]
+    pub(super) fn anchor_handle(&self) -> &File {
+        self.source
+            ._held
+            .origin
+            .as_ref()
+            .unwrap()
+            .anchor
+            .as_ref()
+            .unwrap()
+    }
+}
+
 fn conflict(reason: impl Into<String>) -> NamespacePathError {
     NamespacePathError::Conflict(reason.into())
 }

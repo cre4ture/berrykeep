@@ -1764,22 +1764,41 @@ pub(crate) mod tests {
     /// provider-managed placeholders as it does in production.
     pub(crate) struct RegisteredTestSyncRoot {
         pub(crate) root_path: PathBuf,
+        cleanup_root: PathBuf,
         _registration_lock: std::sync::MutexGuard<'static, ()>,
     }
 
     impl Drop for RegisteredTestSyncRoot {
         fn drop(&mut self) {
             let _ = unregister_sync_root(&self.root_path);
-            let _ = fs::remove_dir_all(&self.root_path);
+            let _ = fs::remove_dir_all(&self.cleanup_root);
         }
     }
 
     pub(crate) fn registered_test_sync_root(test_name: &str) -> (RegisteredTestSyncRoot, Uuid) {
+        registered_sync_root_location(test_name, false)
+    }
+    pub(crate) fn registered_nested_test_sync_root(
+        test_name: &str,
+    ) -> (RegisteredTestSyncRoot, Uuid) {
+        registered_sync_root_location(test_name, true)
+    }
+    fn registered_sync_root_location(
+        test_name: &str,
+        nested: bool,
+    ) -> (RegisteredTestSyncRoot, Uuid) {
         let registration_lock = crate::lock_sync_root_registration_tests();
         let unique = Uuid::new_v4();
-        let root_path = std::env::temp_dir().join(format!(
+        // Both locations are beneath this newly reserved UUID-named fixture.
+        // Nested roots let tests attack an owned above-root ancestor safely.
+        let cleanup_root = std::env::temp_dir().join(format!(
             "berrykeep-placeholder-metadata-{test_name}-{unique}"
         ));
+        let root_path = if nested {
+            cleanup_root.join("sync")
+        } else {
+            cleanup_root.clone()
+        };
         let registration = SyncRootRegistration::new(
             format!("test-placeholder-metadata-{test_name}-{unique}"),
             "BerryKeep Placeholder Metadata Test",
@@ -1787,12 +1806,22 @@ pub(crate) mod tests {
             Uuid::new_v4(),
             None,
         );
+        if nested {
+            eprintln!("nested fixture registration begin {}", root_path.display());
+        }
         let identity =
             register_sync_root(&registration).expect("test sync root registration should succeed");
+        if nested {
+            eprintln!(
+                "nested fixture registration complete {}",
+                root_path.display()
+            );
+        }
 
         (
             RegisteredTestSyncRoot {
                 root_path,
+                cleanup_root,
                 _registration_lock: registration_lock,
             },
             identity.provider_instance_id,

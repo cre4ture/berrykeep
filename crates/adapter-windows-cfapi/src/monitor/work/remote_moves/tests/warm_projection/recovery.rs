@@ -3,7 +3,7 @@ use super::super::super::{
     anchored::{AnchorPhase, AnchorProgress},
 };
 use super::*;
-use crate::cfapi_safe_wrap::namespace_handles::{DirectoryAnchor, StageOpen};
+use crate::cfapi_safe_wrap::namespace_handles::{AnchoredMoveGuard, StageOpen};
 use crate::placeholder_metadata::NamespacePathGuard;
 
 pub(super) fn fixture() -> (
@@ -30,19 +30,13 @@ pub(super) fn stop_at(work: &CfapiWork, step: usize) -> String {
     if step == 0 {
         return path.clone();
     }
-    let mut source = NamespacePathGuard::open_for_move(&work.root, &job.effect.source, None)
+    let source = NamespacePathGuard::open_for_move(&work.root, &job.effect.source, None)
         .unwrap()
         .verify_warm_file(&work.root, job.warm_fingerprint.as_deref().unwrap())
         .unwrap();
-    let mut anchor = DirectoryAnchor::parent(
-        &work.root,
-        path,
-        *nonce,
-        &lease.work.key,
-        None,
-        Some(&source),
-    )
-    .unwrap();
+    let mut anchor =
+        AnchoredMoveGuard::prepare(&work.root, source, path, *nonce, &lease.work.key, None)
+            .unwrap();
     let checkpoint = |phase, id| {
         assert!(
             work.store
@@ -95,7 +89,7 @@ pub(super) fn stop_at(work: &CfapiWork, step: usize) -> String {
     if step == 4 {
         return path.clone();
     }
-    anchor.rename(&mut source, &job.target.path).unwrap();
+    anchor.rename(&job.target.path).unwrap();
     if step == 5 {
         return path.clone();
     }
@@ -103,7 +97,8 @@ pub(super) fn stop_at(work: &CfapiWork, step: usize) -> String {
     if step == 6 {
         return path.clone();
     }
-    source
+    anchor
+        .source_mut()
         .bind_same_content_moved_file(
             &job.target_identity().unwrap(),
             job.effect.source.logical_size,

@@ -616,7 +616,7 @@ The bounded cross-directory executor therefore creates a separate, named directo
 anchor with an atomic immutable-key/nonce EA. Its exclusive handle and exact
 physical/name proof keep the target parent nonempty. Only that target parent
 temporarily permits write sharing, while continuing to deny delete sharing; the
-root, other ancestors and source remain strongly held. Native tests verify that
+other ancestors and source remain strongly held. Native tests verify that
 file/directory replacement (including POSIX forms), hardlinks, renaming and
 deleting cannot remove the directory anchor, and both reparse-set APIs refuse the
 nonempty parent. This also holds after another caller reverts a bound cloud
@@ -636,11 +636,16 @@ Missing receipts remain visible ambiguity. Moved EA-owned anchor directories and
 their descendants remain reserved by active key/nonce, including unknown retained
 job schemas; a filename prefix never authorizes suppression or deletion.
 
-This executor currently requires an existing target parent physically disjoint
-from every held source ancestor/root. Overlapping/root target parents are refused
-before anchor creation. Those topologies, directory effects and final production
-planner cutover remain subsequent work. Native coverage includes all three source
-pin preferences with opposite parent policies, actual AlwaysFull on/off behavior,
+Existing target parents may also be a source ancestor or the sync root. A single
+physical-identity-indexed parent set owns each ancestor once, with stable root,
+source-parent and target-parent selectors. Only the target parent changes sharing;
+every ancestry-dependent source check validates its live exact owned anchor.
+Each sharing transition opens the held actual directory name while the old handle
+and protected resolution chain remain live, checks the new physical identity and
+exact name, then replaces that one owner. Re-strengthening precedes anchor cleanup.
+Directory effects and final production planner cutover remain subsequent work.
+Native coverage includes all three source pin preferences, opposite directory
+parent policies, actual AlwaysFull on/off behavior,
 nonaligned multichunk files, cache eviction, restart/effect gaps, user collisions,
 source/target/anchor replacements, independent observations and repeated same-
 revision move occurrences with immutable completed history.

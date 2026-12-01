@@ -2,6 +2,7 @@ use super::*;
 mod interference;
 mod policy;
 mod recovery;
+mod topology;
 
 #[test]
 fn native_directory_anchor_tests_same_inode_warm_cross_directory_capability() {

@@ -3,6 +3,7 @@ use crate::placeholder_metadata::tests::{
     create_clean_provider_placeholder, registered_test_sync_root,
 };
 pub(crate) mod anchor_probe;
+pub(crate) mod parent_transitions;
 
 struct RestoreDirectory {
     link: std::path::PathBuf,

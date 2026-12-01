@@ -143,7 +143,6 @@ impl journal::JournalPayload for FileMove {
                 anyhow::ensure!(
                     self.warm_fingerprint.is_some()
                         && parent(&source.relative_path) != parent(target_path)
-                        && parent(target_path).is_some()
                         && journal::path(path).as_deref() == Some(path.as_str())
                         && parent(path) == parent(target_path)
                         && path != target_path
@@ -300,11 +299,11 @@ impl CfapiWork {
             MoveRoute::SameParent
         } else if warm_fingerprint.is_some() {
             let nonce = uuid::Uuid::new_v4();
-            let parent = parent(target_path).ok_or_else(|| {
-                anyhow::anyhow!("same-content cross-directory target parent cannot be root yet")
-            })?;
             MoveRoute::Anchored {
-                path: format!("{parent}/.berrykeep-anchor-{nonce}"),
+                path: parent(target_path).map_or_else(
+                    || format!(".berrykeep-anchor-{nonce}"),
+                    |parent| format!("{parent}/.berrykeep-anchor-{nonce}"),
+                ),
                 nonce,
             }
         } else {

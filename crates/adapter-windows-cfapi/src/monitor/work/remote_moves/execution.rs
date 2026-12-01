@@ -7,7 +7,7 @@ pub(in crate::monitor::work) type RecoveryInventory =
 pub(super) struct MoveHolds {
     pub(super) same_parent: Option<NamespacePathGuard>,
     pub(super) projection: Option<super::projection::ProjectionHold>,
-    pub(super) anchor: Option<crate::cfapi_safe_wrap::namespace_handles::DirectoryAnchor>,
+    pub(super) anchored: Option<crate::cfapi_safe_wrap::namespace_handles::AnchoredMoveGuard>,
     pub(super) recovery: RecoveryInventory,
 }
 
@@ -61,7 +61,7 @@ impl CfapiWork {
         let held = std::cell::RefCell::new(MoveHolds {
             same_parent: None,
             projection: None,
-            anchor: None,
+            anchored: None,
             recovery: recovery.clone(),
         });
         let accepted = std::cell::RefCell::new(None);

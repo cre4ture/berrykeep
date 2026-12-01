@@ -2,7 +2,7 @@
 //! housekeeping. A missing source or missing anchor is never a positive receipt.
 use super::execution::MoveHolds;
 use super::*;
-use crate::cfapi_safe_wrap::namespace_handles::{DirectoryAnchor, StageOpen};
+use crate::cfapi_safe_wrap::namespace_handles::{AnchoredMoveGuard, StageOpen};
 type EffectResult<T> = std::result::Result<T, NamespacePathError>;
 fn conflict(reason: impl Into<String>) -> NamespacePathError {
     NamespacePathError::Conflict(reason.into())
@@ -124,13 +124,13 @@ impl CfapiWork {
         {
             return Err(conflict("anchored source cache/dirty policy changed"));
         }
-        let mut anchor = DirectoryAnchor::parent(
+        let mut anchor = AnchoredMoveGuard::prepare(
             &self.root,
+            guard,
             path,
             *nonce,
             &lease.work.key,
             progress.as_ref().map(|p| p.parent_identity),
-            (!receipted).then_some(&guard),
         )?;
         let parent_identity = anchor.parent_identity();
         let checkpoint = |phase, anchor_identity| -> EffectResult<()> {
@@ -195,21 +195,23 @@ impl CfapiWork {
         if !receipted {
             anchor.allow_rename()?;
             checkpoint(AnchorPhase::Prepared, anchor.anchor_identity())?;
-            anchor.rename(&mut guard, &target.path)?;
+            anchor.rename(&target.path)?;
             checkpoint(AnchorPhase::Renamed, anchor.anchor_identity())?;
         }
-        let fresh = guard.refresh_proof(&self.root)?;
+        let fresh = anchor.source_mut().refresh_proof(&self.root)?;
         let already_bound = fresh.identity_path == target.path
             && fresh.revision == target.version
             && fresh.in_sync
             && fresh.modified_data_size == 0
             && fresh.logical_size == source.logical_size
-            && guard.matches_encoded_identity(&identity)?;
+            && anchor.source().matches_encoded_identity(&identity)?;
         if !already_bound {
             if phase.is_some_and(|phase| phase >= AnchorPhase::Bound) {
                 return Err(conflict("bound anchored target changed after receipt"));
             }
-            guard.bind_same_content_moved_file(&identity, source.logical_size)?;
+            anchor
+                .source_mut()
+                .bind_same_content_moved_file(&identity, source.logical_size)?;
         }
         if phase != Some(AnchorPhase::Deleted) {
             checkpoint(AnchorPhase::Bound, anchor.anchor_identity())?;
@@ -219,8 +221,7 @@ impl CfapiWork {
         // Strong B, source's same inode capability and FETCH admission survive
         // atomic observation publication and infallible RAM/inventory update.
         let mut holds = held.borrow_mut();
-        holds.same_parent = Some(guard);
-        holds.anchor = Some(anchor);
+        holds.anchored = Some(anchor);
         Ok(())
     }
 }

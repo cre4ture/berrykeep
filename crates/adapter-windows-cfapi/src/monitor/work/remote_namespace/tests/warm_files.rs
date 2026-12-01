@@ -20,7 +20,27 @@ pub(in crate::monitor::work) fn warm_fixture_size(
     NamespacePlan,
     String,
 ) {
-    let (root, provider) = registered_test_sync_root(name);
+    warm_fixture_location(name, size, false)
+}
+pub(in crate::monitor::work) fn warm_fixture_location(
+    name: &str,
+    size: usize,
+    nested: bool,
+) -> (
+    crate::placeholder_metadata::tests::RegisteredTestSyncRoot,
+    CfapiWork,
+    NamespacePlan,
+    String,
+) {
+    let (root, provider) = if nested {
+        crate::placeholder_metadata::tests::registered_nested_test_sync_root(name)
+    } else {
+        registered_test_sync_root(name)
+    };
+
+    if nested {
+        eprintln!("nested warm fixture registered");
+    }
     let bytes = vec![0x5a; size];
     let path = root.root_path.join("cold");
     let mut builder =
@@ -40,6 +60,9 @@ pub(in crate::monitor::work) fn warm_fixture_size(
         }],
     };
     crate::runtime::apply_action_plan(&root.root_path, &action_plan, provider, true).unwrap();
+    if nested {
+        eprintln!("nested warm fixture placeholder created");
+    }
     struct WarmHydrator(Vec<u8>);
     impl crate::runtime::Hydrator for WarmHydrator {
         fn hydrate(&self, _: &str, _: &str, _: &str) -> anyhow::Result<Vec<u8>> {
@@ -61,7 +84,13 @@ pub(in crate::monitor::work) fn warm_fixture_size(
         Arc::new(crate::runtime::DemoUploader),
     )
     .unwrap();
+    if nested {
+        eprintln!("nested warm fixture connected, reading");
+    }
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    if nested {
+        eprintln!("nested warm fixture hydrated");
+    }
     drop(connection);
     let metadata = crate::cfapi_safe_wrap::open_read_attributes_file(&path).unwrap();
     assert!(
