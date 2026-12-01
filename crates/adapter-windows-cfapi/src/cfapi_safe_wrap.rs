@@ -186,7 +186,7 @@ pub(crate) fn connect_sync_root(
             root_path.as_ptr(),
             callback_table.as_ptr(),
             Arc::as_ptr(callback_context).cast_mut().cast::<c_void>(),
-            CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,
+            CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO | CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH,
             &mut connection_key,
         )
     };
@@ -724,6 +724,8 @@ fn clone_callback_context(callback_info: &CF_CALLBACK_INFO) -> Option<Arc<Callba
 
 struct OwnedFetchCallbackInfo {
     connection_key: CF_CONNECTION_KEY,
+    volume_serial_number: u32,
+    sync_root_file_id: i64,
     file_id: i64,
     file_size: i64,
     file_identity: Vec<u8>,
@@ -1034,6 +1036,8 @@ impl OwnedFetchCallbackInfo {
         };
         Self {
             connection_key: callback_info.ConnectionKey,
+            volume_serial_number: callback_info.VolumeSerialNumber,
+            sync_root_file_id: callback_info.SyncRootFileId,
             file_id: callback_info.FileId,
             file_size: callback_info.FileSize,
             file_identity,
@@ -1057,6 +1061,8 @@ impl OwnedFetchCallbackInfo {
         let callback_info = CF_CALLBACK_INFO {
             StructSize: size_of::<CF_CALLBACK_INFO>() as u32,
             ConnectionKey: self.connection_key,
+            VolumeSerialNumber: self.volume_serial_number,
+            SyncRootFileId: self.sync_root_file_id,
             FileId: self.file_id,
             FileSize: self.file_size,
             FileIdentity: if self.file_identity.is_empty() {
@@ -1103,6 +1109,7 @@ fn execute_fetch_work(mut work: FetchWorkItem) {
             work.context.as_ref(),
             work.fetch_data,
             work.cancel_flag.clone(),
+            &work._namespace_admission,
         )
     })) {
         Ok(failure_response) => failure_response,
@@ -1333,6 +1340,20 @@ unsafe extern "system" fn callback_file_close_completion(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn owned_fetch_retains_physical_root_and_volume_authority() {
+        let original = super::CF_CALLBACK_INFO {
+            VolumeSerialNumber: 123,
+            SyncRootFileId: 456,
+            FileId: 789,
+            ..Default::default()
+        };
+        let mut owned = super::OwnedFetchCallbackInfo::capture(&original);
+        let (restored, _) = owned.as_callback_info();
+        assert_eq!(restored.VolumeSerialNumber, 123);
+        assert_eq!(restored.SyncRootFileId, 456);
+        assert_eq!(restored.FileId, 789);
+    }
     #[test]
     fn rejected_fetch_retains_admission_through_failure_publication() {
         let registry = crate::namespace_fetches::NamespaceFetches::for_root(std::path::Path::new(

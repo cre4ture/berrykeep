@@ -24,14 +24,16 @@ use std::sync::{Arc, Mutex};
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct RangeChunkCacheKey {
     path: String,
+    object_id: String,
     remote_version: String,
     chunk_index: u64,
 }
 
 impl RangeChunkCacheKey {
-    fn new(path: &str, remote_version: &str, chunk_index: u64) -> Self {
+    fn new(path: &str, object_id: &str, remote_version: &str, chunk_index: u64) -> Self {
         Self {
             path: path.to_string(),
+            object_id: object_id.to_string(),
             remote_version: remote_version.to_string(),
             chunk_index,
         }
@@ -82,10 +84,11 @@ impl ServerNodeHydrator {
     fn read_cached_range_chunk(
         &self,
         path: &str,
+        object_id: &str,
         remote_version: &str,
         chunk_index: u64,
     ) -> Result<Option<Arc<CachedRangeChunk>>> {
-        let key = RangeChunkCacheKey::new(path, remote_version, chunk_index);
+        let key = RangeChunkCacheKey::new(path, object_id, remote_version, chunk_index);
         let mut cache = self
             .range_chunk_cache
             .lock()
@@ -96,6 +99,7 @@ impl ServerNodeHydrator {
     fn cache_range_chunk(
         &self,
         path: &str,
+        object_id: &str,
         remote_version: &str,
         chunk_index: u64,
         chunk: CachedRangeChunk,
@@ -104,7 +108,7 @@ impl ServerNodeHydrator {
             return Ok(Arc::new(chunk));
         }
 
-        let key = RangeChunkCacheKey::new(path, remote_version, chunk_index);
+        let key = RangeChunkCacheKey::new(path, object_id, remote_version, chunk_index);
         let mut cache = self
             .range_chunk_cache
             .lock()
@@ -115,6 +119,8 @@ impl ServerNodeHydrator {
     fn download_range_chunk(
         &self,
         path: &str,
+        object_id: &str,
+        remote_version: &str,
         chunk_start: u64,
         chunk_length: u64,
         should_cancel: &dyn Fn() -> bool,
@@ -126,8 +132,9 @@ impl ServerNodeHydrator {
             .download_range_to_writer_with_progress_blocking(
                 DownloadRangeRequest {
                     key: path,
+                    object_id: Some(object_id),
                     snapshot: None,
-                    version: None,
+                    version: Some(remote_version),
                     range: client_sdk::RequestedRange {
                         offset: chunk_start,
                         length: chunk_length,
@@ -151,14 +158,14 @@ impl ServerNodeHydrator {
 }
 
 impl Hydrator for ServerNodeHydrator {
-    fn hydrate(&self, path: &str, _remote_version: &str) -> Result<Vec<u8>> {
+    fn hydrate(&self, path: &str, object_id: &str, remote_version: &str) -> Result<Vec<u8>> {
         tracing::info!("hydrating path {path} from server");
         let mut bytes = Vec::new();
         self.sdk
-            .download_to_writer_resumable_staged(
+            .download_object_to_writer_resumable_staged(
                 path,
-                None,
-                None,
+                object_id,
+                remote_version,
                 &mut bytes,
                 &self.download_stage_root,
             )
@@ -203,19 +210,25 @@ impl Hydrator for ServerNodeHydrator {
             }
 
             let chunk_start = chunk_index.saturating_mul(chunk_size);
-            let chunk = if let Some(chunk) =
-                self.read_cached_range_chunk(request.path, request.remote_version, chunk_index)?
-            {
+            let chunk = if let Some(chunk) = self.read_cached_range_chunk(
+                request.path,
+                request.object_id,
+                request.remote_version,
+                chunk_index,
+            )? {
                 chunk
             } else {
                 let downloaded = self.download_range_chunk(
                     request.path,
+                    request.object_id,
+                    request.remote_version,
                     chunk_start,
                     chunk_size,
                     should_cancel,
                 )?;
                 self.cache_range_chunk(
                     request.path,
+                    request.object_id,
                     request.remote_version,
                     chunk_index,
                     downloaded,
@@ -458,6 +471,7 @@ fn windows_download_stage_base_root(base: PathBuf) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    mod hydration;
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;

@@ -1008,12 +1008,11 @@ mod tests {
         assert_eq!(uploads[0].2, payload.len() as u64);
         drop(uploads);
 
-        let hydrated = worker
+        let revision = worker
             .runtime
-            .handle_fetch_data("docs/photo.jpg", &crate::runtime::DemoHydrator)
+            .resolve_remote_version("docs/photo.jpg")
             .expect("remote version should still be updated after upload");
-        let hydrated_text = String::from_utf8(hydrated).expect("demo hydrator emits utf8 payload");
-        assert!(hydrated_text.contains(&format!("version:size={}", payload.len())));
+        assert_eq!(revision, format!("version:size={}", payload.len()));
         let expected_fingerprint = format!("cfp-upload-{}", payload.len());
         assert_eq!(
             receipt.in_sync_content_fingerprint.as_deref(),

@@ -16,6 +16,11 @@ pub(crate) struct FetchAdmission {
     id: u64,
     exclusive: bool,
 }
+impl FetchAdmission {
+    pub(crate) fn covers_fetch(&self, registry: &Arc<NamespaceFetches>, id: u64) -> bool {
+        !self.exclusive && self.id == id && Arc::ptr_eq(&self.registry, registry)
+    }
+}
 impl Drop for FetchAdmission {
     fn drop(&mut self) {
         let mut state = self.registry.0.lock().unwrap_or_else(|e| e.into_inner());

@@ -348,7 +348,15 @@ fn open_root(root: &Path) -> GuardResult<(Vec<File>, usize)> {
     Ok((held, root_index))
 }
 
-fn final_handle_name(file: &File) -> GuardResult<String> {
+pub(crate) fn final_handle_name(file: &File) -> GuardResult<String> {
+    final_handle_name_with_flags(file, 0)
+}
+
+pub(crate) fn nt_handle_name(file: &File) -> GuardResult<String> {
+    final_handle_name_with_flags(file, VOLUME_NAME_NT)
+}
+
+fn final_handle_name_with_flags(file: &File, flags: u32) -> GuardResult<String> {
     let mut buffer = vec![0u16; 512];
     loop {
         let length = unsafe {
@@ -356,7 +364,7 @@ fn final_handle_name(file: &File) -> GuardResult<String> {
                 file.as_raw_handle().cast(),
                 buffer.as_mut_ptr(),
                 buffer.len() as u32,
-                0,
+                flags,
             )
         };
         if length == 0 {

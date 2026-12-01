@@ -470,3 +470,23 @@ CFAPI placeholder probe, including negative attribute hints and formerly ordinar
 files; this context caches no per-file classification or content eligibility.
 Materialization borrows a supplied object-path inventory instead of cloning the
 entire tree for each bounded batch, and scans an owned fallback only when needed.
+
+FETCH_DATA hydration requires the callback's bound provider, stable object ID,
+revision and canonical relative path. Under its existing namespace admission,
+attribute-only held root/source handles verify volume, root/file IDs, current
+placeholder binding and exact actual path spelling/containment. Known DOS,
+volume-relative and NT-device name representations are compared to those held
+handles. Unbound, malformed or stale callbacks fail for reconciliation; the
+runtime path map cannot supply substitute hydration authority. The provider
+requests `CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH` so the platform
+supplies the path needed for that validation. The metadata proof
+does not require clean/in-sync state, read content, or request hydration itself.
+Metadata handles remain held during transfer; namespace admissions survive through
+transfer/failure finalization.
+
+Full and ranged server hydration select both stable object ID and exact revision
+on HEAD and GET. Staged full downloads and the range cache isolate object IDs as
+well as versions: a replacement object at the same path with an explicitly reused
+revision cannot inherit bytes from the previous object. Existing range alignment,
+cached overlap, cancellation and zero-range behavior remain in the separate
+deadline-driven hydration path.

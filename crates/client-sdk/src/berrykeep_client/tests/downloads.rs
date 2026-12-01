@@ -7,6 +7,9 @@ struct InterruptedRangeServer {
     failures_remaining: Arc<AtomicUsize>,
     failure_status: StatusCode,
     ranges: Arc<Mutex<Vec<(usize, usize)>>>,
+    exact_objects: Arc<std::sync::atomic::AtomicBool>,
+    accept_ranges: Arc<std::sync::atomic::AtomicBool>,
+    requests: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 async fn interrupted_range_ws(
@@ -35,6 +38,25 @@ async fn interrupted_range_ws(
                 let request = read_buffered_transport_request(&mut stream)
                     .await
                     .expect("download request should decode");
+                state
+                    .requests
+                    .lock()
+                    .await
+                    .push((request.method.clone(), request.path.clone()));
+                let url =
+                    reqwest::Url::parse(&format!("http://download.test{}", request.path)).unwrap();
+                let query = url
+                    .query_pairs()
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                let payload = if state.exact_objects.load(Ordering::SeqCst)
+                    && (query.get("object_id").map(|value| value.as_ref()) != Some("object-A")
+                        || query.get("version").map(|value| value.as_ref())
+                            != Some("shared-version"))
+                {
+                    Arc::new(vec![255; state.payload.len()])
+                } else {
+                    state.payload.clone()
+                };
                 let mut headers = vec![
                     TransportHeader {
                         name: ACCEPT_RANGES.to_string(),
@@ -45,10 +67,13 @@ async fn interrupted_range_ws(
                         value: "\"download-etag\"".to_string(),
                     },
                 ];
+                if !state.accept_ranges.load(Ordering::SeqCst) {
+                    headers.retain(|header| header.name != ACCEPT_RANGES.as_str());
+                }
                 let (status, body) = if request.method == "HEAD" {
                     headers.push(TransportHeader {
                         name: CONTENT_LENGTH.to_string(),
-                        value: state.payload.len().to_string(),
+                        value: payload.len().to_string(),
                     });
                     (StatusCode::OK, Vec::new())
                 } else if let Some(range) = request
@@ -56,7 +81,7 @@ async fn interrupted_range_ws(
                     .iter()
                     .find(|header| header.name.eq_ignore_ascii_case("range"))
                 {
-                    let (start, end) = parse_range_header(&range.value, state.payload.len());
+                    let (start, end) = parse_range_header(&range.value, payload.len());
                     state.ranges.lock().await.push((start, end));
                     assert!(request.headers.iter().any(|header| {
                         header.name.eq_ignore_ascii_case(IF_RANGE.as_str())
@@ -69,7 +94,7 @@ async fn interrupted_range_ws(
                         },
                         TransportHeader {
                             name: CONTENT_RANGE.to_string(),
-                            value: format!("bytes {start}-{end}/{}", state.payload.len()),
+                            value: format!("bytes {start}-{end}/{}", payload.len()),
                         },
                     ]);
                     let interrupted = start >= state.failing_offset
@@ -98,11 +123,17 @@ async fn interrupted_range_ws(
                         };
                         (
                             StatusCode::PARTIAL_CONTENT,
-                            state.payload[start..body_end].to_vec(),
+                            payload[start..body_end].to_vec(),
                         )
                     }
                 } else if request.path == "/api/v1/health" {
                     (StatusCode::OK, Vec::new())
+                } else if request.method == "GET" {
+                    headers.push(TransportHeader {
+                        name: CONTENT_LENGTH.to_string(),
+                        value: payload.len().to_string(),
+                    });
+                    (StatusCode::OK, payload.as_ref().clone())
                 } else {
                     (StatusCode::NOT_FOUND, Vec::new())
                 };
@@ -159,6 +190,9 @@ async fn spawn_range_response_server(
         failures_remaining: Arc::new(AtomicUsize::new(failures)),
         failure_status,
         ranges: Arc::new(Mutex::new(Vec::new())),
+        exact_objects: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        accept_ranges: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        requests: Arc::new(Mutex::new(Vec::new())),
     };
     let mut identity = ClientIdentityMaterial::generate(Uuid::now_v7(), None, None)
         .expect("download identity should generate");
@@ -180,6 +214,175 @@ async fn spawn_range_response_server(
 }
 
 #[tokio::test]
+async fn bound_range_download_never_reads_the_replacement_at_the_same_path_and_version() {
+    let (client, state, server) = spawn_interrupted_range_server(0).await;
+    state.exact_objects.store(true, Ordering::SeqCst);
+    let mut output = Vec::new();
+    client
+        .download_range_to_writer_with_progress(
+            DownloadRangeRequest {
+                key: "reused",
+                snapshot: None,
+                version: Some("shared-version"),
+                object_id: Some("object-A"),
+                range: RequestedRange {
+                    offset: 3,
+                    length: 8,
+                },
+            },
+            &mut output,
+            &mut |_| {},
+            &|| false,
+        )
+        .await
+        .unwrap();
+    assert!(
+        output == state.payload[3..11],
+        "path/version lookup hydrated replacement object B instead of bound A"
+    );
+    assert_bound_requests(&state, "object-A").await;
+    server.abort();
+}
+
+async fn assert_bound_requests(state: &InterruptedRangeServer, object_id: &str) {
+    let requests = state.requests.lock().await;
+    let mut head = false;
+    let mut get = false;
+    for (method, path) in requests.iter() {
+        let url = reqwest::Url::parse(&format!("http://download.test{path}")).unwrap();
+        if !url.path().ends_with("/reused") {
+            continue;
+        }
+        let query = url
+            .query_pairs()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(
+            query.get("object_id").map(|value| value.as_ref()),
+            Some(object_id)
+        );
+        assert_eq!(
+            query.get("version").map(|value| value.as_ref()),
+            Some("shared-version")
+        );
+        head |= method == "HEAD";
+        get |= method == "GET";
+    }
+    assert!(
+        head && get,
+        "download did not validate metadata and fetch data: {requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn bound_staged_download_pins_head_and_every_get_to_the_original_object() {
+    for range_support in [false, true] {
+        let (client, state, server) = spawn_interrupted_range_server(0).await;
+        state.exact_objects.store(true, Ordering::SeqCst);
+        state.accept_ranges.store(range_support, Ordering::SeqCst);
+        let stage =
+            std::env::temp_dir().join(format!("berrykeep-bound-download-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&stage).unwrap();
+        let expected = state.payload.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut output = Vec::new();
+            client
+                .download_object_to_writer_resumable_staged(
+                    "reused",
+                    "object-A",
+                    "shared-version",
+                    &mut output,
+                    &stage,
+                )
+                .unwrap();
+            assert!(
+                output == *expected,
+                "staged hydration downloaded replacement B instead of bound A"
+            );
+        })
+        .await
+        .unwrap();
+        assert_bound_requests(&state, "object-A").await;
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn bound_staged_download_discards_another_objects_partial_even_with_the_same_etag() {
+    let (client, state, server) = spawn_interrupted_range_server(0).await;
+    state.exact_objects.store(true, Ordering::SeqCst);
+    let stage = std::env::temp_dir().join(format!("berrykeep-bound-resume-{}", Uuid::new_v4()));
+    fs::create_dir_all(&stage).unwrap();
+    let source = ObjectReadSource {
+        key: "reused",
+        snapshot: None,
+        version: Some("shared-version"),
+        object_id: Some("object-B"),
+    };
+    let (_, partial, metadata) = source.staged_paths(&stage).unwrap();
+    fs::write(&partial, b"AA").unwrap();
+    fs::write(&metadata,serde_json::to_vec(&serde_json::json!({"key":"reused","snapshot":null,"version":"shared-version","object_id":"object-A","expected_size_bytes":state.payload.len(),"etag":"\"download-etag\""})).unwrap()).unwrap();
+    tokio::task::spawn_blocking(move || {
+        let mut output = Vec::new();
+        client
+            .download_object_to_writer_resumable_staged(
+                "reused",
+                "object-B",
+                "shared-version",
+                &mut output,
+                &stage,
+            )
+            .unwrap();
+        assert!(
+            output.iter().all(|byte| *byte == 255),
+            "partial bytes from object A contaminated B"
+        );
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        state.ranges.lock().await.first().map(|range| range.0),
+        Some(0)
+    );
+    assert_bound_requests(&state, "object-B").await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn bound_download_rejects_incomplete_or_mixed_selectors_before_network_access() {
+    let (client, state, server) = spawn_interrupted_range_server(0).await;
+    for (object_id, version, snapshot) in [
+        ("", Some("v"), None),
+        ("A", None, None),
+        ("A", Some(" "), None),
+        ("A", Some("v"), Some("snapshot")),
+    ] {
+        let result = client
+            .download_range_to_writer_with_progress(
+                DownloadRangeRequest {
+                    key: "reused",
+                    object_id: Some(object_id),
+                    version,
+                    snapshot,
+                    range: RequestedRange {
+                        offset: 0,
+                        length: 1,
+                    },
+                },
+                &mut Vec::new(),
+                &mut |_| {},
+                &|| false,
+            )
+            .await;
+        assert!(
+            result.is_err(),
+            "invalid selector fell back to a mutable path read"
+        );
+    }
+    assert!(state.requests.lock().await.is_empty());
+    server.abort();
+}
+
+#[tokio::test]
 async fn interrupted_range_retries_only_the_failed_segment_without_duplicate_bytes() {
     let (client, state, server) = spawn_interrupted_range_server(1).await;
     let mut output = Vec::new();
@@ -190,6 +393,7 @@ async fn interrupted_range_retries_only_the_failed_segment_without_duplicate_byt
                 key: "large.bin",
                 snapshot: None,
                 version: None,
+                object_id: None,
                 range: RequestedRange {
                     offset: 0,
                     length: state.payload.len() as u64,
@@ -317,6 +521,7 @@ async fn interrupted_range_retry_backoff_remains_cancellable() {
                 key: "large.bin",
                 snapshot: None,
                 version: None,
+                object_id: None,
                 range: RequestedRange {
                     offset: 0,
                     length: state.payload.len() as u64,
@@ -562,6 +767,7 @@ async fn rejected_full_response_for_a_partial_range_never_reaches_the_writer() {
                 key: "large.bin",
                 snapshot: None,
                 version: None,
+                object_id: None,
                 range: RequestedRange {
                     offset: 0,
                     length: 4,
@@ -697,10 +903,13 @@ async fn interrupted_range_without_an_object_validator_cannot_resume_partial_out
     );
     let mut output = Vec::new();
     client
-        .stream_object_request_to_writer(
-            "large.bin",
-            None,
-            None,
+        .stream_object_source_to_writer(
+            ObjectReadSource {
+                key: "large.bin",
+                snapshot: None,
+                version: None,
+                object_id: None,
+            },
             ObjectReadOptions::range((0, DOWNLOAD_SEGMENT_SIZE_BYTES as u64 - 1), true),
             None,
             &mut output,

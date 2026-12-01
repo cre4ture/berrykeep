@@ -1,6 +1,8 @@
+mod download_source;
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use common::{NodeId, StorageObjectMeta};
+use download_source::ObjectReadSource;
 use futures_util::future::join_all;
 use futures_util::io::{
     AsyncRead, AsyncReadExt as FuturesAsyncReadExt, AsyncWrite,
@@ -3466,6 +3468,9 @@ pub struct DownloadRangeRequest<'a> {
     pub key: &'a str,
     pub snapshot: Option<&'a str>,
     pub version: Option<&'a str>,
+    /// Pin historical bytes to this object, even after the path is reused.
+    /// Requires an explicit version and cannot be combined with a snapshot.
+    pub object_id: Option<&'a str>,
     pub range: RequestedRange,
 }
 
@@ -3549,6 +3554,8 @@ struct ResumableDownloadFileState {
     key: String,
     snapshot: Option<String>,
     version: Option<String>,
+    #[serde(default)]
+    object_id: Option<String>,
     expected_size_bytes: u64,
     etag: String,
 }
@@ -7189,9 +7196,23 @@ impl BerryKeepClient {
         snapshot: Option<&str>,
         version: Option<&str>,
     ) -> Result<ObjectHeadResponse> {
-        let mut url = self.store_key_url(key)?;
-        append_optional_query(&mut url, "snapshot", snapshot);
-        append_optional_query(&mut url, "version", version);
+        self.head_object_source_response(ObjectReadSource {
+            key,
+            snapshot,
+            version,
+            object_id: None,
+        })
+        .await
+    }
+
+    async fn head_object_source_response(
+        &self,
+        source: ObjectReadSource<'_>,
+    ) -> Result<ObjectHeadResponse> {
+        let key = source.key;
+        let snapshot = source.snapshot;
+        let version = source.version;
+        let url = source.url(self)?;
 
         let routed = self
             .execute_buffered_request_with_route(Method::HEAD, url, Vec::new(), None)
@@ -7250,19 +7271,18 @@ impl BerryKeepClient {
         Ok(head_response)
     }
 
-    async fn stream_object_request_to_writer(
+    async fn stream_object_source_to_writer(
         &self,
-        key: &str,
-        snapshot: Option<&str>,
-        version: Option<&str>,
+        source: ObjectReadSource<'_>,
         mut options: ObjectReadOptions,
         if_range: Option<&str>,
         writer: &mut dyn Write,
     ) -> Result<StreamedTransportResponseMeta> {
+        let key = source.key;
+        let snapshot = source.snapshot;
+        let version = source.version;
         let range = options.range;
-        let mut url = self.store_key_url(key)?;
-        append_optional_query(&mut url, "snapshot", snapshot);
-        append_optional_query(&mut url, "version", version);
+        let mut url = source.url(self)?;
         let snapshot_owner_node_id = normalize_client_snapshot_selector_in_url(&mut url)?;
         let route_ids = match snapshot_owner_node_id {
             Some(node_id) => self.route_ids_for_target_node(node_id)?,
@@ -7481,7 +7501,25 @@ impl BerryKeepClient {
         version: Option<&str>,
         writer: &mut dyn Write,
     ) -> Result<()> {
-        let head = self.head_object_response(key, snapshot, version).await?;
+        self.download_source_with_range_requests(
+            ObjectReadSource {
+                key,
+                snapshot,
+                version,
+                object_id: None,
+            },
+            writer,
+        )
+        .await
+    }
+
+    async fn download_source_with_range_requests(
+        &self,
+        source: ObjectReadSource<'_>,
+        writer: &mut dyn Write,
+    ) -> Result<()> {
+        let key = source.key;
+        let head = self.head_object_source_response(source).await?;
         if head.total_size_bytes == 0 {
             writer
                 .flush()
@@ -7491,14 +7529,7 @@ impl BerryKeepClient {
 
         if !head.accept_ranges {
             let response = self
-                .stream_object_request_to_writer(
-                    key,
-                    snapshot,
-                    version,
-                    ObjectReadOptions::FULL,
-                    None,
-                    writer,
-                )
+                .stream_object_source_to_writer(source, ObjectReadOptions::FULL, None, writer)
                 .await?;
             if response.status != StatusCode::OK {
                 bail!(
@@ -7516,10 +7547,8 @@ impl BerryKeepClient {
                 head.total_size_bytes - 1,
             );
             let response = self
-                .stream_object_request_to_writer(
-                    key,
-                    snapshot,
-                    version,
+                .stream_object_source_to_writer(
+                    source,
                     ObjectReadOptions::range((offset, end_inclusive), offset == 0),
                     head.etag.as_deref(),
                     writer,
@@ -7573,10 +7602,14 @@ impl BerryKeepClient {
         should_cancel: &dyn Fn() -> bool,
     ) -> Result<DownloadRangeResult> {
         let key = request.key;
-        let snapshot = request.snapshot;
-        let version = request.version;
+        let source = ObjectReadSource {
+            key,
+            snapshot: request.snapshot,
+            version: request.version,
+            object_id: request.object_id,
+        };
         let head = await_download_with_cancellation(
-            self.head_object_response(key, snapshot, version),
+            self.head_object_source_response(source),
             should_cancel,
             format!("download canceled for key={key}"),
         )
@@ -7622,14 +7655,7 @@ impl BerryKeepClient {
             }
 
             let response = await_download_with_cancellation(
-                self.stream_object_request_to_writer(
-                    key,
-                    snapshot,
-                    version,
-                    ObjectReadOptions::FULL,
-                    None,
-                    writer,
-                ),
+                self.stream_object_source_to_writer(source, ObjectReadOptions::FULL, None, writer),
                 should_cancel,
                 format!("download canceled for key={key}"),
             )
@@ -7673,10 +7699,8 @@ impl BerryKeepClient {
                 range_end_exclusive - 1,
             );
             let response = await_download_with_cancellation(
-                self.stream_object_request_to_writer(
-                    key,
-                    snapshot,
-                    version,
+                self.stream_object_source_to_writer(
+                    source,
                     ObjectReadOptions::range(
                         (offset, end_inclusive),
                         offset == 0 && range_length == head.total_size_bytes,
@@ -8011,19 +8035,34 @@ impl BerryKeepClient {
         temp_path: impl AsRef<Path>,
         state_path: impl AsRef<Path>,
     ) -> Result<()> {
-        let key = key.as_ref();
-        let target_path = target_path.as_ref();
-        let temp_path = temp_path.as_ref();
-        let state_path = state_path.as_ref();
+        self.download_file_resumable_from_source(
+            ObjectReadSource {
+                key: key.as_ref(),
+                snapshot,
+                version,
+                object_id: None,
+            },
+            target_path.as_ref(),
+            temp_path.as_ref(),
+            state_path.as_ref(),
+        )
+    }
+
+    fn download_file_resumable_from_source(
+        &self,
+        source: ObjectReadSource<'_>,
+        target_path: &Path,
+        temp_path: &Path,
+        state_path: &Path,
+    ) -> Result<()> {
+        let key = source.key;
+        let snapshot = source.snapshot;
+        let version = source.version;
         let snapshot_owned = snapshot.map(ToString::to_string);
         let version_owned = version.map(ToString::to_string);
 
         let runtime = blocking_runtime()?;
-        let head = runtime.block_on(self.head_object_response(
-            key,
-            snapshot_owned.as_deref(),
-            version_owned.as_deref(),
-        ))?;
+        let head = runtime.block_on(self.head_object_source_response(source))?;
 
         if head.total_size_bytes == 0 {
             if let Some(parent) = target_path.parent() {
@@ -8046,12 +8085,7 @@ impl BerryKeepClient {
                 .write(true)
                 .open(temp_path)
                 .with_context(|| format!("failed to create temp file {}", temp_path.display()))?;
-            runtime.block_on(self.download_with_range_requests(
-                key,
-                snapshot_owned.as_deref(),
-                version_owned.as_deref(),
-                &mut file,
-            ))?;
+            runtime.block_on(self.download_source_with_range_requests(source, &mut file))?;
             file.sync_all()
                 .with_context(|| format!("failed to flush temp file {}", temp_path.display()))?;
             place_downloaded_file(temp_path, target_path)?;
@@ -8067,6 +8101,7 @@ impl BerryKeepClient {
             key: key.to_string(),
             snapshot: snapshot_owned.clone(),
             version: version_owned.clone(),
+            object_id: source.object_id.map(ToString::to_string),
             expected_size_bytes: head.total_size_bytes,
             etag: current_etag.clone(),
         };
@@ -8122,10 +8157,8 @@ impl BerryKeepClient {
                 offset + DOWNLOAD_SEGMENT_SIZE_BYTES as u64 - 1,
                 head.total_size_bytes - 1,
             );
-            let response = runtime.block_on(self.stream_object_request_to_writer(
-                key,
-                snapshot_owned.as_deref(),
-                version_owned.as_deref(),
+            let response = runtime.block_on(self.stream_object_source_to_writer(
+                source,
                 ObjectReadOptions::range((offset, end_inclusive), offset == 0),
                 Some(current_etag.as_str()),
                 &mut file,
@@ -8178,30 +8211,68 @@ impl BerryKeepClient {
         writer: &mut dyn Write,
         staging_root: impl AsRef<Path>,
     ) -> Result<()> {
-        let key = key.as_ref();
-        let snapshot_owned = snapshot.map(ToString::to_string);
-        let version_owned = version.map(ToString::to_string);
-        let staging_root = staging_root.as_ref();
+        self.download_to_writer_resumable_staged_from_source(
+            ObjectReadSource {
+                key: key.as_ref(),
+                snapshot,
+                version,
+                object_id: None,
+            },
+            writer,
+            staging_root.as_ref(),
+        )
+    }
 
-        let (target_path, temp_path, state_path) = staged_download_paths(
-            staging_root,
-            key,
-            snapshot_owned.as_deref(),
-            version_owned.as_deref(),
-        );
+    /// Stream exactly this object's immutable version, regardless of path reuse.
+    pub fn download_object_to_writer_resumable_staged(
+        &self,
+        key: impl AsRef<str>,
+        object_id: &str,
+        version: &str,
+        writer: &mut dyn Write,
+        staging_root: impl AsRef<Path>,
+    ) -> Result<()> {
+        self.download_to_writer_resumable_staged_from_source(
+            ObjectReadSource {
+                key: key.as_ref(),
+                snapshot: None,
+                version: Some(version),
+                object_id: Some(object_id),
+            },
+            writer,
+            staging_root.as_ref(),
+        )
+    }
+
+    fn download_to_writer_resumable_staged_from_source(
+        &self,
+        source: ObjectReadSource<'_>,
+        writer: &mut dyn Write,
+        staging_root: &Path,
+    ) -> Result<()> {
+        let (target_path, temp_path, state_path) = source.staged_paths(staging_root)?;
+        fs::create_dir_all(staging_root).with_context(|| {
+            format!(
+                "failed to create download staging directory {}",
+                staging_root.display()
+            )
+        })?;
         coordinate_staged_download(&target_path, || {
-            self.download_file_resumable(
-                key,
-                snapshot_owned.as_deref(),
-                version_owned.as_deref(),
+            self.download_file_resumable_from_source(
+                source,
                 &target_path,
                 &temp_path,
                 &state_path,
             )?;
-            stream_staged_download_and_cleanup(&target_path, &temp_path, &state_path, writer, key)
+            stream_staged_download_and_cleanup(
+                &target_path,
+                &temp_path,
+                &state_path,
+                writer,
+                source.key,
+            )
         })
     }
-
     pub async fn load_snapshot_from_server(
         &self,
         prefix: Option<&str>,
@@ -8446,12 +8517,14 @@ impl BerryKeepClient {
         let key_owned = request.key.to_string();
         let snapshot_owned = request.snapshot.map(ToString::to_string);
         let version_owned = request.version.map(ToString::to_string);
+        let object_id_owned = request.object_id.map(ToString::to_string);
         let runtime = blocking_runtime()?;
         runtime.block_on(self.download_range_to_writer_with_progress(
             DownloadRangeRequest {
                 key: key_owned.as_str(),
                 snapshot: snapshot_owned.as_deref(),
                 version: version_owned.as_deref(),
+                object_id: object_id_owned.as_deref(),
                 range: request.range,
             },
             writer,

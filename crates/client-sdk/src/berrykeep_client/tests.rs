@@ -6681,10 +6681,13 @@ async fn qualified_snapshot_stream_targets_owner_and_strips_qualifier() {
     let mut payload = Vec::new();
 
     let response = client
-        .stream_object_request_to_writer(
-            "photo.jpg",
-            Some(&selector),
-            None,
+        .stream_object_source_to_writer(
+            ObjectReadSource {
+                key: "photo.jpg",
+                snapshot: Some(&selector),
+                version: None,
+                object_id: None,
+            },
             ObjectReadOptions::FULL,
             None,
             &mut payload,
@@ -8221,6 +8224,7 @@ async fn direct_transport_keeps_small_rpcs_responsive_during_streamed_downloads(
                     key: "large.bin",
                     snapshot: None,
                     version: None,
+                    object_id: None,
                     range: RequestedRange {
                         offset: 0,
                         length: payload_len as u64,
@@ -8416,6 +8420,7 @@ async fn direct_transport_cancels_streamed_download_promptly() {
                 key: "large.bin",
                 snapshot: None,
                 version: None,
+                object_id: None,
                 range: RequestedRange {
                     offset: 0,
                     length: payload_len as u64,
@@ -8569,6 +8574,7 @@ fn blocking_downloads_handle_concurrent_range_and_staged_requests() {
                             key: "photos/test.jpg",
                             snapshot: None,
                             version: None,
+                            object_id: None,
                             range: RequestedRange {
                                 offset: start,
                                 length,
