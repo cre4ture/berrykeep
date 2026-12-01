@@ -2112,6 +2112,7 @@ fn parent_directories_for_path(path: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    mod returned_rename;
     mod startup_uploads;
     use super::*;
 

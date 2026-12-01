@@ -486,7 +486,11 @@ impl CfapiWork {
                 if let Err(error) = self.store.observe_paths(
                     BASELINE_SCOPE,
                     &[(to.clone(), entry.clone())],
-                    std::slice::from_ref(from),
+                    if from != to {
+                        std::slice::from_ref(from)
+                    } else {
+                        &[]
+                    },
                 ) {
                     return WorkResult::Retry(format!("persisting rename receipt: {error:#}"));
                 }
