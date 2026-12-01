@@ -8,6 +8,7 @@ pub mod identity;
 pub mod multiplex_transport;
 pub mod mux;
 pub mod peer;
+mod platform_roots;
 pub mod relay;
 pub mod relay_security;
 pub mod relay_tunnel;
@@ -19,6 +20,8 @@ pub mod session;
 pub mod transport_protocol;
 pub mod websocket_client;
 pub mod ws_stream;
+
+pub use platform_roots::platform_root_certificates;
 
 pub use bootstrap::{
     BootstrapEndpoint, BootstrapEndpointUse, BootstrapMutualTlsMaterial, BootstrapServerTlsFiles,
