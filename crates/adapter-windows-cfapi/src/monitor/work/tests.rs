@@ -1,6 +1,8 @@
 use super::*;
 mod materialization_refusals;
 mod materialization_reporting;
+mod payload_isolation;
+mod schema_cache;
 
 struct ResolutionUploader {
     revision: Mutex<String>,

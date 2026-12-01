@@ -382,3 +382,45 @@ positive receipt, the intent can remain conflicted: native NTFS file-ID lookup c
 return `STATUS_INVALID_PARAMETER` for a deleted ID, which is not treated as proof
 of absence. This explicit ambiguity preserves local move provenance. It does not
 claim a cross-filesystem/SQLite power-loss transaction.
+
+Unsupported CFAPI journal payloads are isolated per row. Valid JSON with an
+unsupported adapter schema becomes Conflict through its exact owned lease;
+payload, progress, resource and dependencies remain intact. Ready malformed rows
+can be quarantined without filesystem/network effects, at most 64 per scope per
+turn. A dependency-blocked Pending row or live Running row also appears in conflict
+listing as an unsupported diagnostic without a resolution token; listing never
+steals its lease. Raw SQLite/JSON corruption repair is outside this contract.
+
+Read-side partitioning preserves unknown rows rather than dropping their
+authority. Reservations include validated path hints (including externally tagged
+variants), trusted key/resource identities, and current baseline/inventory aliases.
+Windows path comparisons use the same canonical convention as provider path gates.
+Related paths and known identities remain protected from inferred mutation,
+receipt replay, materialization, upload and explicit-choice execution. Unknown
+receipts cannot publish fences or advance identities; both changed and removed
+scan observations remain reserved. A reservation with no bounded in-root evidence
+defers namespace work conservatively. Proven-disjoint healthy work still proceeds.
+
+Canonical-path and object-ID baseline indices are maintained under the existing
+baseline mutex on every insert, replacement, extension and removal. Read-only
+map access cannot bypass this maintenance. Protection expansion selects relevant
+bindings without scanning unrelated baseline entries or overlapping the baseline
+and physical inventory locks.
+
+Schema classification is cached separately from authority. Scope envelope stamps
+change for actual payload/resource/dependency or explicit membership changes,
+including reactivation, but not leases, renewals, progress or ordinary completion.
+The shared connection publishes its local epoch after commit while its mutex is
+still held. A bounded local changed-key log supports exact-key incremental
+classification: at most 64 events, 2,048 keys and 128 KiB of key bytes are retained;
+an event exceeding 1,024 keys or 64 KiB becomes an explicit full-refresh boundary.
+External control commits and unavailable history also require a full refresh.
+Before/after stamps protect classification reads from concurrent commits.
+
+Only unsupported candidates are cached. Every use freshly selects their active
+exact-key envelopes and checks the complete stored work; current binding expansion
+is separate. This avoids re-reading healthy siblings sharing a grouped resource.
+Large pending placeholder queues, growing upload intents and accepted receipt
+backlogs therefore do not force complete schema reclassification on each file or
+batch. Valid receipts retain their existing accepted-baseline/CAS and repair
+checks rather than becoming a new global namespace reservation set.

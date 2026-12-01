@@ -1,6 +1,9 @@
 use super::*;
+mod baseline;
 mod controls;
 mod fences;
+mod journal;
+use baseline::NamespaceBaseline;
 mod materialization;
 mod namespace;
 mod remote_namespace;
@@ -92,9 +95,10 @@ pub(crate) struct CfapiWork {
     provider: uuid::Uuid,
     tracker: RemoteAppliedTracker,
     inventory: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
-    baseline: Arc<Mutex<HashMap<String, PriorPath>>>,
+    baseline: Arc<Mutex<NamespaceBaseline>>,
     wake: Arc<(Mutex<u64>, std::sync::Condvar)>,
     reported_materialization_conflicts: Arc<std::sync::atomic::AtomicU64>,
+    schema_cache: Arc<Mutex<journal::SchemaCache>>,
 }
 
 impl CfapiWork {
@@ -157,7 +161,7 @@ impl CfapiWork {
         store: WorkStore,
         tracker: RemoteAppliedTracker,
     ) -> Result<Self> {
-        let baseline = store.path_observations(BASELINE_SCOPE)?;
+        let baseline: HashMap<String, PriorPath> = store.path_observations(BASELINE_SCOPE)?;
         let inventory = crate::placeholder_metadata::local_placeholder_paths_by_object_id(&root);
         Ok(Self {
             store,
@@ -165,9 +169,10 @@ impl CfapiWork {
             provider,
             tracker,
             inventory: Arc::new(Mutex::new(inventory)),
-            baseline: Arc::new(Mutex::new(baseline)),
+            baseline: Arc::new(Mutex::new(NamespaceBaseline::from(baseline))),
             wake: Arc::default(),
             reported_materialization_conflicts: Arc::default(),
+            schema_cache: Arc::default(),
         })
     }
 
@@ -183,6 +188,7 @@ impl CfapiWork {
         previous: &HashMap<String, PriorPath>,
         current: &HashMap<String, PriorPath>,
     ) -> Result<()> {
+        let unknown = self.journal_protection()?.unknown;
         let origin = self.remote_namespace_protection()?;
         let reserved_paths = origin
             .sources
@@ -191,11 +197,11 @@ impl CfapiWork {
             .collect::<HashSet<_>>();
         let reserved = |path: &str| origin.unknown || reserved_paths.contains(path);
         let receipts = self
-            .store
-            .work(RECEIPT_SCOPE)?
+            .retained::<ReceiptWork>(RECEIPT_SCOPE)?
+            .known
             .into_iter()
-            .map(|job| Ok((job.key, serde_json::from_value::<ReceiptWork>(job.payload)?)))
-            .collect::<Result<HashMap<_, _>>>()?;
+            .map(|(job, receipt)| (job.key, receipt))
+            .collect::<HashMap<_, _>>();
         let mut baseline = self.baseline.lock().unwrap_or_else(|err| err.into_inner());
         // Receipt callbacks can advance identities while a monitor scan is running.
         // Never overwrite or remove an observation newer than the scan's baseline.
@@ -203,6 +209,7 @@ impl CfapiWork {
             .iter()
             .filter(|(path, value)| {
                 !reserved(path)
+                    && !unknown.blocks(path, value.object_id.as_deref())
                     && baseline.get(*path) == previous.get(*path)
                     && baseline.get(*path) != Some(*value)
                     && !receipts.get(*path).is_some_and(|receipt| {
@@ -218,6 +225,13 @@ impl CfapiWork {
             .keys()
             .filter(|path| {
                 !reserved(path)
+                    && !unknown.blocks(
+                        path,
+                        baseline
+                            .get(*path)
+                            .and_then(|entry| entry.object_id.as_deref()),
+                    )
+                    && !receipts.contains_key(*path)
                     && !current.contains_key(*path)
                     && baseline.get(*path) == previous.get(*path)
             })
@@ -234,12 +248,14 @@ impl CfapiWork {
 }
 
 pub(super) fn is_protected(path: &str, protected: &BTreeSet<String>) -> bool {
+    let path = crate::path_operations::canonical_key(std::path::Path::new(path));
     protected.iter().any(|ancestor| {
+        let ancestor = crate::path_operations::canonical_key(std::path::Path::new(ancestor));
         ancestor.is_empty()
             || path == ancestor
             || path
-                .strip_prefix(ancestor)
-                .is_some_and(|suffix| suffix.starts_with('/'))
+                .strip_prefix(&ancestor)
+                .is_some_and(|suffix| suffix.starts_with('\\'))
     })
 }
 

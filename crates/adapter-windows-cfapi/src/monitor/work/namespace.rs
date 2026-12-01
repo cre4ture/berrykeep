@@ -12,6 +12,9 @@ impl CfapiWork {
     ) -> Result<bool> {
         let normalized = normalize_path(path);
         let path = normalized.trim_end_matches('/');
+        if self.journal_protection()?.unknown.blocks(path, None) {
+            return Ok(false);
+        }
         let deletes = {
             let baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
             let Some(old) = baseline.get(path).filter(|old| {
@@ -48,19 +51,22 @@ impl CfapiWork {
         Ok(true)
     }
     pub(in crate::monitor) fn local_intents(&self) -> Result<Vec<LocalMutation>> {
-        self.store
-            .work(LOCAL_SCOPE)?
+        Ok(self
+            .retained::<LocalMutation>(LOCAL_SCOPE)?
+            .known
             .into_iter()
-            .map(|work| serde_json::from_value(work.payload).map_err(Into::into))
-            .collect()
+            .map(|(_, intent)| intent)
+            .collect())
     }
 
     pub(crate) fn protected_object_ids(&self) -> Result<BTreeSet<String>> {
+        let view = self.journal_protection()?;
         let mut ids = self
             .local_intents()?
-            .iter()
+            .into_iter()
             .map(|intent| intent.object_id().to_owned())
             .collect::<BTreeSet<_>>();
+        ids.extend(view.unknown.object_ids);
         ids.extend(
             self.remote_namespace_protection()?
                 .sources
@@ -118,11 +124,20 @@ impl CfapiWork {
     }
 
     pub(in crate::monitor) fn protected_paths(&self) -> Result<BTreeSet<String>> {
+        let view = self.journal_protection()?;
+        let global = view.unknown.global;
         let mut paths = self
             .local_intents()?
-            .iter()
-            .flat_map(|intent| intent.paths().into_iter().map(ToOwned::to_owned))
+            .into_iter()
+            .flat_map(|intent| {
+                intent
+                    .paths()
+                    .into_iter()
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<_>>()
+            })
             .collect::<BTreeSet<_>>();
+        paths.extend(view.unknown.paths);
         let protection = self.remote_namespace_protection()?;
         paths.extend(
             protection
@@ -130,7 +145,7 @@ impl CfapiWork {
                 .into_iter()
                 .map(|source| source.relative_path),
         );
-        if protection.unknown {
+        if protection.unknown || global {
             paths.insert(String::new());
         }
         Ok(paths)
@@ -142,8 +157,15 @@ impl CfapiWork {
     }
 
     pub(in crate::monitor) fn enqueue_intents(&self, intents: &[LocalMutation]) -> Result<()> {
+        let unknown = self.journal_protection()?.unknown;
         let jobs = intents
             .iter()
+            .filter(|intent| {
+                !intent
+                    .paths()
+                    .iter()
+                    .any(|path| unknown.blocks(path, Some(intent.object_id())))
+            })
             .map(|intent| {
                 Ok(PlannedWork::new(
                     intent.object_id(),
@@ -158,15 +180,28 @@ impl CfapiWork {
     }
 
     pub(in crate::monitor) fn enqueue_deletes(&self, intents: &[LocalMutation]) -> Result<()> {
-        let existing = self.store.work(LOCAL_SCOPE)?;
+        let retained = self.retained::<LocalMutation>(LOCAL_SCOPE)?;
+        let unknown = self.journal_protection()?.unknown;
+        let mut existing = retained
+            .known
+            .iter()
+            .map(|(job, _)| job.clone())
+            .collect::<Vec<_>>();
+        existing.extend(retained.unknown.iter().map(|row| row.job.clone()));
         let mut all = BTreeMap::new();
-        for job in &existing {
-            let intent: LocalMutation = serde_json::from_value(job.payload.clone())?;
+        for (_, intent) in retained.known {
             if matches!(intent, LocalMutation::Delete { .. }) {
                 all.insert(intent.object_id().to_owned(), intent);
             }
         }
         for intent in intents {
+            if intent
+                .paths()
+                .iter()
+                .any(|path| unknown.blocks(path, Some(intent.object_id())))
+            {
+                continue;
+            }
             all.insert(intent.object_id().to_owned(), intent.clone());
         }
         let intents = all.into_values().collect::<Vec<_>>();
@@ -277,11 +312,28 @@ impl CfapiWork {
     }
 
     pub(in crate::monitor) fn drain_mutations(&self, uploader: &dyn Uploader) -> Result<()> {
+        let protection = self.journal_protection()?;
         for _ in 0..64 {
             let Some(lease) = self.store.claim_next(LOCAL_SCOPE, now_ms(), 120_000)? else {
                 break;
             };
-            let intent: LocalMutation = serde_json::from_value(lease.work.payload.clone())?;
+            let Some(intent) = self.decode_lease::<LocalMutation>(&lease)? else {
+                continue;
+            };
+            if intent
+                .paths()
+                .iter()
+                .any(|path| protection.unknown.blocks(path, Some(intent.object_id())))
+            {
+                self.store.finish(
+                    &lease,
+                    WorkResult::Retry(
+                        "unsupported journal reservation protects this namespace mutation".into(),
+                    ),
+                    now_ms(),
+                )?;
+                continue;
+            }
             let (result, applied) = self
                 .store
                 .execute(&lease, || self.apply_mutation(uploader, &intent, &lease))?;

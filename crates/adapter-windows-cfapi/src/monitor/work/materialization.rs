@@ -6,6 +6,8 @@ impl CfapiWork {
         plan: &CfapiActionPlan,
         inventory: &BTreeMap<String, BTreeSet<String>>,
     ) -> Result<()> {
+        let retained = self.retained::<Materialization>(MATERIALIZATION_SCOPE)?;
+        let reservations = self.journal_protection()?;
         *self.inventory.lock().unwrap_or_else(|err| err.into_inner()) = inventory.clone();
         let protected_ids = self.protected_object_ids()?;
         let plan = CfapiActionPlan {
@@ -14,14 +16,22 @@ impl CfapiWork {
                 .into_iter()
                 .filter(|action| {
                     !action_object_id(action).is_some_and(|id| protected_ids.contains(id))
+                        && !reservations
+                            .unknown
+                            .blocks(action_path(action), action_object_id(action))
                 })
                 .cloned()
                 .collect(),
         };
-        self.store.reconcile(
-            MATERIALIZATION_SCOPE,
-            &materialization_plan(&plan, &self.protected_paths()?)?,
-        )?;
+        let mut desired = materialization_plan(&plan, &self.protected_paths()?)?;
+        desired.retain(|job| {
+            !retained
+                .unknown
+                .iter()
+                .any(|unknown| unknown.job.key == job.key || unknown.job.resource == job.resource)
+        });
+        desired.extend(retained.unknown.into_iter().map(|unknown| unknown.job));
+        self.store.reconcile(MATERIALIZATION_SCOPE, &desired)?;
         self.notify();
         Ok(())
     }
@@ -34,7 +44,9 @@ impl CfapiWork {
             else {
                 break;
             };
-            let work: Materialization = serde_json::from_value(lease.work.payload.clone())?;
+            let Some(work) = self.decode_lease::<Materialization>(&lease)? else {
+                continue;
+            };
             let (result, applied) =
                 self.store
                     .execute(&lease, || match self.apply_materialization(&work) {
@@ -67,7 +79,8 @@ impl CfapiWork {
     }
 
     pub(super) fn apply_materialization(&self, work: &Materialization) -> Result<WorkResult> {
-        if self.remote_namespace_protection()?.unknown {
+        let journal = self.journal_protection()?;
+        if self.remote_namespace_protection()?.unknown || journal.unknown.global {
             return Ok(WorkResult::Retry(
                 "unknown durable provider-origin reservation requires review".into(),
             ));
@@ -84,13 +97,13 @@ impl CfapiWork {
             .iter()
             .map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner()))
             .collect::<Vec<_>>();
-        let local_intents = self.local_intents()?;
         let protected = self.protected_paths()?;
-        let mut protected_ids = local_intents
-            .iter()
-            .map(LocalMutation::object_id)
-            .map(ToOwned::to_owned)
+        let mut protected_ids = self
+            .local_intents()?
+            .into_iter()
+            .map(|intent| intent.object_id().to_owned())
             .collect::<BTreeSet<_>>();
+        protected_ids.extend(journal.unknown.object_ids.iter().cloned());
         protected_ids.extend(
             self.remote_namespace_protection()?
                 .sources
@@ -106,6 +119,7 @@ impl CfapiWork {
                 let path = action_path(action);
                 if is_protected(path, &protected)
                     || action_object_id(action).is_some_and(|id| protected_ids.contains(id))
+                    || journal.unknown.blocks(path, action_object_id(action))
                 {
                     // Protection is temporary: acknowledging this batch would
                     // lose desired work when the intent later resolves without

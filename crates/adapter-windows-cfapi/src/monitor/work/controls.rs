@@ -17,6 +17,32 @@ struct ResolutionRequest {
     reviewed: PlannedWork,
 }
 
+fn payload_error(scope: &str, job: &PlannedWork) -> Option<String> {
+    let decoded = match scope {
+        LOCAL_SCOPE => journal::decode::<LocalMutation>(job).map(|_| ()),
+        UPLOAD_SCOPE => journal::decode::<journal::UploadWork>(job).map(|_| ()),
+        RECEIPT_SCOPE => journal::decode::<ReceiptWork>(job).map(|_| ()),
+        MATERIALIZATION_SCOPE => journal::decode::<Materialization>(job).map(|_| ()),
+        REMOTE_NAMESPACE_SCOPE => remote_namespace::validate_payload(job),
+        RESOLUTION_SCOPE => serde_json::from_value::<ResolutionRequest>(job.payload.clone())
+            .map(|_| ())
+            .map_err(Into::into),
+        _ => Ok(()),
+    };
+    decoded
+        .err()
+        .map(|error| format!("unsupported {scope} journal payload: {error:#}"))
+}
+
+fn unsupported_description(scope: &str, job: &PlannedWork, reason: String) -> ConflictDescription {
+    ConflictDescription {
+        path: journal::diagnostic_path(scope, job),
+        operation: "unsupported journal operation".into(),
+        reason,
+        review_token: None,
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct FrozenUploadHead {
     object_id: String,
@@ -99,6 +125,7 @@ impl CfapiWork {
         );
         match scope {
             UPLOAD_SCOPE => {
+                journal::decode::<journal::UploadWork>(reviewed)?;
                 anyhow::ensure!(
                     reviewed.key == path
                         && reviewed.payload["path"].as_str() == Some(path.as_str()),
@@ -107,7 +134,7 @@ impl CfapiWork {
                 upload_binding(reviewed)?;
             }
             LOCAL_SCOPE => {
-                let intent: LocalMutation = serde_json::from_value(reviewed.payload.clone())?;
+                let intent = journal::decode::<LocalMutation>(reviewed)?;
                 anyhow::ensure!(
                     intent.object_id() == reviewed.key && namespace::mutation_path(&intent) == path,
                     "reviewed namespace intent does not match the requested path"
@@ -150,6 +177,9 @@ impl CfapiWork {
         let path = validated_resolution_path(path)?;
         for scope in [UPLOAD_SCOPE, LOCAL_SCOPE] {
             for conflict in store.conflict_details(scope)? {
+                if payload_error(scope, &conflict.work).is_some() {
+                    continue;
+                }
                 if review_token(scope, &conflict.work)? == token {
                     return Self::request_resolution(store, &path, strategy, scope, &conflict.work);
                 }
@@ -213,6 +243,11 @@ impl CfapiWork {
         let full = self.root.join(path.replace('/', "\\"));
         let gate = crate::path_operations::gate(&full);
         let _operation = gate.lock().unwrap_or_else(|e| e.into_inner());
+        if self.journal_protection()?.unknown.blocks(&path, Some(id)) {
+            return Ok(WorkResult::Retry(
+                "unsupported journal reservation protects this reviewed upload choice".into(),
+            ));
+        }
         if !self
             .store
             .conflict_detail(UPLOAD_SCOPE, &path)?
@@ -385,7 +420,26 @@ impl CfapiWork {
             RESOLUTION_SCOPE,
             REMOTE_NAMESPACE_SCOPE,
         ] {
+            // A malformed dependency-blocked Pending or live Running row can
+            // reserve a branch before it is eligible for quarantine. List it
+            // read-only, without stealing ownership or offering authorization.
+            let mut unsupported = store
+                .work(scope)?
+                .into_iter()
+                .filter_map(|job| {
+                    payload_error(scope, &job).map(|reason| (job.key.clone(), (job, reason)))
+                })
+                .collect::<HashMap<_, _>>();
             for conflict in store.conflict_details(scope)? {
+                unsupported.remove(&conflict.work.key);
+                if let Some(reason) = payload_error(scope, &conflict.work) {
+                    entries.push(unsupported_description(
+                        scope,
+                        &conflict.work,
+                        format!("{reason}; {}", conflict.reason),
+                    ));
+                    continue;
+                }
                 if scope == REMOTE_NAMESPACE_SCOPE {
                     entries.push(ConflictDescription {
                         path: conflict.work.payload["effect"]["source"]["relative_path"]
@@ -443,6 +497,11 @@ impl CfapiWork {
                     review_token: token,
                 });
             }
+            entries.extend(
+                unsupported
+                    .into_values()
+                    .map(|(job, reason)| unsupported_description(scope, &job, reason)),
+            );
         }
         entries.sort_by(|a, b| (&a.path, &a.operation).cmp(&(&b.path, &b.operation)));
         Ok(entries)

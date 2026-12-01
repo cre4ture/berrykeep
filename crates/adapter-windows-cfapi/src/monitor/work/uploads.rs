@@ -8,7 +8,7 @@ impl CfapiWork {
             .store
             .work(UPLOAD_SCOPE)?
             .into_iter()
-            .map(|work| work.key.trim_end_matches('/').to_owned())
+            .filter_map(|work| journal::path(&work.key))
             .collect())
     }
 
@@ -19,6 +19,13 @@ impl CfapiWork {
         revision: Option<&str>,
         length: u64,
     ) -> Result<()> {
+        let existing = self.unknown_rows::<journal::UploadWork>(UPLOAD_SCOPE)?;
+        anyhow::ensure!(
+            !existing.iter().any(|row| row.job.key == path
+                || row.job.resource == format!("upload:{}", object_id.unwrap_or(path))
+                || journal::paths_related(&row.job.key, path)),
+            "unsupported upload journal reservation retained for {path}"
+        );
         self.store.enqueue(UPLOAD_SCOPE, &[PlannedWork::new(path, format!("upload:{}", object_id.unwrap_or(path)),
             serde_json::json!({"path":path,"object_id":object_id,"revision":revision,"length":length}))])?;
         self.notify();
@@ -29,7 +36,7 @@ impl CfapiWork {
         &self,
         current: &HashMap<String, ObservedEntry>,
     ) -> Result<()> {
-        for job in self.store.work(UPLOAD_SCOPE)? {
+        for (job, _) in self.retained::<journal::UploadWork>(UPLOAD_SCOPE)?.known {
             let path = job.key.trim_end_matches('/');
             let expected_dir = job.key.ends_with('/');
             if current
@@ -79,6 +86,13 @@ impl CfapiWork {
         let is_dir = path.ends_with('/');
         let normalized = normalize_path(path);
         let path = normalized.trim_end_matches('/');
+        anyhow::ensure!(
+            !self
+                .journal_protection()?
+                .unknown
+                .blocks(path, receipt.object_id.as_deref()),
+            "unsupported journal reservation prevents replacing an accepted receipt at {path}"
+        );
         let (Some(object_id), Some(revision)) = (&receipt.object_id, &receipt.remote_version)
         else {
             anyhow::bail!("upload receipt lacks object identity/revision for {path}");
@@ -122,8 +136,13 @@ impl CfapiWork {
     }
 
     pub(in crate::monitor) fn recover_upload_observations(&self) -> Result<()> {
-        for job in self.store.work(RECEIPT_SCOPE)? {
-            let work: ReceiptWork = serde_json::from_value(job.payload)?;
+        let unknown = self.journal_protection()?.unknown;
+        for (job, work) in self.retained::<ReceiptWork>(RECEIPT_SCOPE)?.known {
+            if unknown.blocks(&job.key, work.receipt.object_id.as_deref())
+                || unknown.blocks(&job.key, work.source_object_id.as_deref())
+            {
+                continue;
+            }
             if let Some((id, revision)) = work
                 .source_object_id
                 .as_deref()
@@ -168,11 +187,26 @@ impl CfapiWork {
     }
 
     pub(crate) fn drain_upload_receipts(&self) -> Result<()> {
+        let unknown = self.journal_protection()?.unknown;
         for _ in 0..64 {
             let Some(lease) = self.store.claim_next(RECEIPT_SCOPE, now_ms(), 120_000)? else {
                 break;
             };
-            let work: ReceiptWork = serde_json::from_value(lease.work.payload.clone())?;
+            let Some(work) = self.decode_lease::<ReceiptWork>(&lease)? else {
+                continue;
+            };
+            if unknown.blocks(&lease.work.key, work.receipt.object_id.as_deref())
+                || unknown.blocks(&lease.work.key, work.source_object_id.as_deref())
+            {
+                self.store.finish(
+                    &lease,
+                    WorkResult::Retry(
+                        "unsupported journal reservation protects this accepted receipt".into(),
+                    ),
+                    now_ms(),
+                )?;
+                continue;
+            }
             let path = &lease.work.key;
             let (result, applied) = self.store.execute(&lease, || {
                 let full = self.root.join(path.replace('/', "\\"));
@@ -284,6 +318,14 @@ impl Uploader for JournaledUploader {
         reader: &mut dyn std::io::Read,
         length: u64,
     ) -> Result<crate::runtime::UploadReceipt> {
+        if self
+            .work
+            .journal_protection()?
+            .unknown
+            .blocks(path.trim_end_matches('/'), object_id)
+        {
+            return Err(client_sdk::ObjectMutationConflict::new("upload",format!("unsupported journal reservation protects {path}; repair/review the retained operation first")).into());
+        }
         if let Some(conflict) = self.work.store.conflict_detail(UPLOAD_SCOPE, path)? {
             return Err(client_sdk::ObjectMutationConflict::new(
                 "upload",
@@ -331,6 +373,17 @@ impl Uploader for JournaledUploader {
         else {
             anyhow::bail!("upload is leased or waiting for retry: {path}");
         };
+        if self
+            .work
+            .decode_lease::<journal::UploadWork>(&lease)?
+            .is_none()
+        {
+            return Err(client_sdk::ObjectMutationConflict::new(
+                "upload",
+                format!("unsupported upload journal payload at {path}"),
+            )
+            .into());
+        }
         let mut receipt = None;
         let mut upload_error = None;
         let (_, applied) = self.work.store.execute(&lease, || {

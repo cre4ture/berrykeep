@@ -23,7 +23,14 @@ impl CfapiWork {
         request: &ResolutionRequest,
         uploader: &dyn Uploader,
     ) -> Result<WorkResult> {
-        let intent: LocalMutation = serde_json::from_value(request.reviewed.payload.clone())?;
+        let intent = match journal::decode::<LocalMutation>(&request.reviewed) {
+            Ok(intent) => intent,
+            Err(error) => {
+                return Ok(WorkResult::Conflict(format!(
+                    "unsupported reviewed namespace payload: {error:#}"
+                )));
+            }
+        };
         if !matches!(request.strategy, ResolutionStrategy::KeepLocal)
             || mutation_path(&intent) != validated_resolution_path(&request.path)?
             || intent.object_id() != request.reviewed.key
@@ -42,6 +49,16 @@ impl CfapiWork {
             .iter()
             .map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner()))
             .collect::<Vec<_>>();
+        let unknown = self.journal_protection()?.unknown;
+        if intent
+            .paths()
+            .iter()
+            .any(|path| unknown.blocks(path, Some(intent.object_id())))
+        {
+            return Ok(WorkResult::Retry(
+                "unsupported journal reservation protects this reviewed namespace choice".into(),
+            ));
+        }
         if !self
             .store
             .conflict_detail(LOCAL_SCOPE, &request.reviewed.key)?
@@ -99,6 +116,13 @@ impl CfapiWork {
             }
             head
         };
+        if let FrozenNamespaceHead::Present(head) = &head
+            && unknown.blocks(&head.path, Some(&head.object_id))
+        {
+            return Ok(WorkResult::Retry(
+                "unsupported journal reservation protects the frozen namespace head".into(),
+            ));
+        }
         // A complete metadata-only walk proves absence/uniqueness without
         // touching file content. Partial topology never authorizes deletion.
         let topology = snapshot_entries_under(&self.root);

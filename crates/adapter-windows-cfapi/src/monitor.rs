@@ -545,6 +545,7 @@ impl SyncRootMonitor {
     /// Recover local intent from the persisted namespace BEFORE remote reconciliation
     /// can materialize an older snapshot over a deletion or move.
     pub(crate) fn prepare_startup(&mut self) -> anyhow::Result<()> {
+        self.work.quarantine_unsupported()?;
         self.work.recover_upload_observations()?;
         self.work.drain_upload_receipts()?;
         self.work.drain_remote_namespace()?;
@@ -684,6 +685,7 @@ impl SyncRootMonitor {
         let _refresh_gate = refresh_gate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.work.quarantine_unsupported()?;
         self.work.recover_upload_observations()?;
         self.work.drain_upload_receipts()?;
         self.work.drain_remote_namespace()?;
@@ -881,6 +883,21 @@ impl SyncRootMonitor {
             .iter()
             .flat_map(|intent| intent.paths().into_iter().map(ToOwned::to_owned))
             .collect();
+        let unknown = self.work.journal_protection()?.unknown;
+        handled.extend(
+            current
+                .iter()
+                .filter(|(path, entry)| {
+                    unknown.blocks(path, entry.placeholder_object_id.as_deref())
+                })
+                .map(|(path, _)| path.clone()),
+        );
+        handled.extend(
+            self.prior_paths
+                .iter()
+                .filter(|(path, entry)| unknown.blocks(path, entry.object_id.as_deref()))
+                .map(|(path, _)| path.clone()),
+        );
         handled.extend(
             origin
                 .sources

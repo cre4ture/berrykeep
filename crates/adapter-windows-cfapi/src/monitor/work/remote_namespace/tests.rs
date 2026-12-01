@@ -343,7 +343,9 @@ fn malformed_origin_is_quarantined_without_acknowledging_or_losing_unknown_reser
         CfapiWork::conflicts_in(&work.store)
             .unwrap()
             .iter()
-            .any(|entry| entry.operation == "apply remote delete")
+            .any(|entry| entry.operation == "unsupported journal operation"
+                && entry.review_token.is_none()
+                && entry.reason.contains("unsupported"))
     );
 }
 

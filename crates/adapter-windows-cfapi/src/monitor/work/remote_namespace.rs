@@ -14,6 +14,23 @@ struct FileDelete {
     before: PriorPath,
 }
 
+pub(super) fn validate_payload(job: &PlannedWork) -> Result<()> {
+    journal::decode::<FileDelete>(job).map(|_| ())
+}
+
+impl journal::JournalPayload for FileDelete {
+    fn validate(&self, _: &PlannedWork) -> Result<()> {
+        anyhow::ensure!(
+            binding_matches(&self.effect.source, &self.before)
+                && self.effect.kind == NamespaceEffectKind::RemoveFile
+                && journal::path(&self.effect.source.relative_path).as_deref()
+                    == Some(self.effect.source.relative_path.as_str()),
+            "unsupported remote file-delete source"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct PreparedDelete {
     source: PhysicalSourceProof,
@@ -77,7 +94,6 @@ impl CfapiWork {
     /// missing, previously checkpointed source; idle polls do not scan the tree.
     pub(crate) fn drain_remote_namespace(&self) -> Result<()> {
         let recovery = std::cell::OnceCell::<std::result::Result<SourceInventory, String>>::new();
-        let unknown_reservation = self.remote_namespace_protection()?.unknown;
         for _ in 0..64 {
             let Some(lease) = self
                 .store
@@ -92,6 +108,7 @@ impl CfapiWork {
                 .unwrap_or("");
             let gate = crate::path_operations::gate(&self.root.join(path));
             let _path = gate.lock().unwrap_or_else(|e| e.into_inner());
+            let protection = self.journal_protection()?;
             let fetches = crate::namespace_fetches::NamespaceFetches::for_root(&self.root);
             let file_id = lease.work.payload["effect"]["source"]["physical_identity"][1].as_u64();
             let fetch_exclusion = file_id.and_then(|id| fetches.exclude(id));
@@ -103,7 +120,7 @@ impl CfapiWork {
                         &baseline,
                         &recovery,
                         fetch_exclusion.is_some(),
-                        unknown_reservation,
+                        &protection,
                     ) {
                         Ok(changes) => (WorkResult::Complete, changes),
                         Err(NamespacePathError::Conflict(reason)) => {
@@ -174,7 +191,7 @@ impl CfapiWork {
         baseline: &HashMap<String, PriorPath>,
         recovery: &std::cell::OnceCell<std::result::Result<SourceInventory, String>>,
         fetch_excluded: bool,
-        unknown_reservation: bool,
+        protection: &journal::JournalProtection,
     ) -> std::result::Result<Vec<ObservationChange>, NamespacePathError> {
         let conflict = |error: serde_json::Error| {
             NamespacePathError::Conflict(format!("invalid durable file-delete schema: {error}"))
@@ -188,7 +205,7 @@ impl CfapiWork {
             .transpose()
             .map_err(conflict)?;
         let source = &job.effect.source;
-        if unknown_reservation {
+        if protection.blocks(&source.relative_path, source.object_id.as_deref()) {
             return Err(NamespacePathError::Retry(anyhow::anyhow!(
                 "unknown durable provider-origin reservation; effect not proven disjoint"
             )));
@@ -360,23 +377,20 @@ impl CfapiWork {
     pub(in crate::monitor) fn remote_namespace_protection(
         &self,
     ) -> Result<RemoteNamespaceProtection> {
-        let mut protection = RemoteNamespaceProtection::default();
-        for job in self.store.work(REMOTE_NAMESPACE_SCOPE)? {
-            match serde_json::from_value::<FileDelete>(job.payload) {
-                Ok(intent)
-                    if binding_matches(&intent.effect.source, &intent.before)
-                        && intent.effect.kind == NamespaceEffectKind::RemoveFile
-                        && crate::placeholder_metadata::source_proof::checked_relative_path(
-                            &intent.effect.source.relative_path,
-                        )
-                        .is_ok() =>
-                {
-                    protection.sources.push(intent.effect.source)
-                }
-                _ => protection.unknown = true,
-            }
-        }
-        Ok(protection)
+        let sources = self
+            .retained::<FileDelete>(REMOTE_NAMESPACE_SCOPE)?
+            .known
+            .into_iter()
+            .map(|(_, intent)| intent.effect.source)
+            .collect();
+        Ok(RemoteNamespaceProtection {
+            sources,
+            unknown: self.journal_protection()?.unknown.global,
+        })
+    }
+
+    pub(super) fn remote_namespace_unknown_rows(&self) -> Result<Vec<journal::UnknownRow>> {
+        self.unknown_rows::<FileDelete>(REMOTE_NAMESPACE_SCOPE)
     }
 }
 

@@ -53,7 +53,17 @@ impl SyncRootMonitor {
             .flat_map(|(path, _)| parent_directories_for_path(path))
             .collect::<HashSet<_>>();
         let mut deferred = HashSet::new();
+        let unknown = self.work.journal_protection()?.unknown;
         for path in current.keys().cloned().collect::<Vec<_>>() {
+            if unknown.blocks(&path, current[&path].placeholder_object_id.as_deref()) {
+                deferred.insert(path.clone());
+                current
+                    .get_mut(&path)
+                    .expect("observed reserved path")
+                    .placeholder_inspection_error =
+                    Some("namespace reserved by unsupported journal operation".into());
+                continue;
+            }
             let entry = &current[&path];
             if entry.placeholder_inspection_error.is_some() {
                 if entry.is_dir {
