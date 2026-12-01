@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod envelope;
 mod heartbeat;
+pub use envelope::WorkEnvelopeStamp;
 mod insertion;
 mod publication;
 mod selection;
@@ -85,6 +87,7 @@ pub struct WorkStore {
     path: PathBuf,
     executor_owner: Option<Arc<Mutex<Connection>>>,
     renewal: Arc<heartbeat::RenewalService>,
+    envelope_epochs: Arc<Mutex<std::collections::HashMap<String, envelope::ScopeEpoch>>>,
 }
 
 // Only eligible work is indexed here. Completed jobs and blocked descendants are
@@ -223,6 +226,7 @@ impl WorkStore {
             connection,
             path: path.to_path_buf(),
             executor_owner: None,
+            envelope_epochs: Arc::default(),
         })
     }
     pub fn path(&self) -> &Path {
@@ -270,6 +274,8 @@ impl WorkStore {
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let replace = !matches!(authority, PlanAuthority::Append);
+        let mut envelopes_changed = false;
+        let mut changed_keys = Some(Vec::new());
         let selected = match &authority {
             PlanAuthority::Resources(resources) => {
                 for item in work {
@@ -318,6 +324,11 @@ impl WorkStore {
                 WHERE sync_work.payload<>excluded.payload OR sync_work.dependencies<>excluded.dependencies OR sync_work.resource<>excluded.resource OR sync_work.state='cancelled'",
                 params![scope,item.key,item.resource,serde_json::to_string(&item.payload)?,serde_json::to_string(&item.depends_on)?])?;
             if changed != 0 {
+                envelopes_changed = true;
+                changed_keys
+                    .as_mut()
+                    .expect("known changes")
+                    .push(item.key.clone());
                 tx.execute(
                     "DELETE FROM sync_work_dependencies WHERE scope=?1 AND key=?2",
                     params![scope, item.key],
@@ -342,15 +353,27 @@ impl WorkStore {
                 .query_map(params![scope,selected], |row| row.get::<_,String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for key in obsolete {
+                envelopes_changed = true;
+                changed_keys
+                    .as_mut()
+                    .expect("known changes")
+                    .push(key.clone());
                 tx.execute("UPDATE sync_work SET state='cancelled',token=token+1,finished_at=?3 WHERE scope=?1 AND key=?2",params![scope,key,now_ms()])?;
                 refresh_ready(&tx, scope, &key)?;
                 refresh_dependents(&tx, scope, &key)?;
             }
         } else if replace {
-            tx.execute("UPDATE sync_work SET state='cancelled',token=token+1,finished_at=?2 WHERE scope=?1 AND state<>'cancelled' AND NOT EXISTS(SELECT 1 FROM sync_work_desired d WHERE d.scope=sync_work.scope AND d.key=sync_work.key)",params![scope,now_ms()])?;
+            let cancelled = tx.execute("UPDATE sync_work SET state='cancelled',token=token+1,finished_at=?2 WHERE scope=?1 AND state<>'cancelled' AND NOT EXISTS(SELECT 1 FROM sync_work_desired d WHERE d.scope=sync_work.scope AND d.key=sync_work.key)",params![scope,now_ms()])? != 0;
+            envelopes_changed |= cancelled;
+            if cancelled {
+                changed_keys = None;
+            }
             tx.execute("DELETE FROM sync_work_ready WHERE scope=?1 AND (EXISTS(SELECT 1 FROM sync_work w WHERE w.scope=sync_work_ready.scope AND w.key=sync_work_ready.key AND w.state NOT IN ('pending','running')) OR EXISTS(SELECT 1 FROM sync_work_dependencies d LEFT JOIN sync_work p ON p.scope=d.scope AND p.key=d.dependency WHERE d.scope=sync_work_ready.scope AND d.key=sync_work_ready.key AND (p.state IS NULL OR p.state<>'complete')))",[scope])?;
         }
         tx.commit()?;
+        if envelopes_changed {
+            self.bump_envelope(scope, changed_keys);
+        }
         Ok(())
     }
     pub fn claim_next(&self, scope: &str, now: i64, lease_ms: i64) -> Result<Option<WorkLease>> {
@@ -493,19 +516,25 @@ impl WorkStore {
     pub fn cancel(&self, scope: &str, key: &str) -> Result<()> {
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("UPDATE sync_work SET state='cancelled',token=token+1,finished_at=?3 WHERE scope=?1 AND key=?2 AND state IN ('pending','running','conflict')",params![scope,key,now_ms()])?;
+        let changed=tx.execute("UPDATE sync_work SET state='cancelled',token=token+1,finished_at=?3 WHERE scope=?1 AND key=?2 AND state IN ('pending','running','conflict')",params![scope,key,now_ms()])?;
         refresh_ready(&tx, scope, key)?;
         refresh_dependents(&tx, scope, key)?;
         tx.commit()?;
+        if changed != 0 {
+            self.bump_envelope(scope, Some(vec![key.to_owned()]));
+        }
         Ok(())
     }
     fn change_state(&self, scope: &str, key: &str, from: &str, to: &str) -> Result<()> {
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("UPDATE sync_work SET state=?4,generation=generation+1,token=token+1,attempts=0,available_at=0,finished_at=0,progress=NULL WHERE scope=?1 AND key=?2 AND state=?3",params![scope,key,from,to])?;
+        let changed=tx.execute("UPDATE sync_work SET state=?4,generation=generation+1,token=token+1,attempts=0,available_at=0,finished_at=0,progress=NULL WHERE scope=?1 AND key=?2 AND state=?3",params![scope,key,from,to])?;
         refresh_ready(&tx, scope, key)?;
         refresh_dependents(&tx, scope, key)?;
         tx.commit()?;
+        if changed != 0 {
+            self.bump_envelope(scope, Some(vec![key.to_owned()]));
+        }
         Ok(())
     }
     /// Clear a conflict only after the adapter proves the desired state already
@@ -518,6 +547,9 @@ impl WorkStore {
             refresh_dependents(&tx, scope, &work.key)?;
         }
         tx.commit()?;
+        if applied {
+            self.bump_envelope(scope, Some(vec![work.key.clone()]));
+        }
         Ok(applied)
     }
     /// Apply an explicit user resolution to exactly the conflict they reviewed.
@@ -534,6 +566,9 @@ impl WorkStore {
             refresh_ready(&tx, scope, &work.key)?;
         }
         tx.commit()?;
+        if applied {
+            self.bump_envelope(scope, Some(vec![work.key.clone()]));
+        }
         Ok(applied)
     }
     pub fn next_ready_at(&self, scope: &str) -> Result<Option<i64>> {
@@ -549,10 +584,7 @@ impl WorkStore {
         if retention_ms < 0 {
             bail!("work retention must not be negative");
         }
-        Ok(self.lock()?.execute("DELETE FROM sync_work WHERE state IN ('complete','cancelled') AND finished_at<?1
-            AND NOT EXISTS(SELECT 1 FROM sync_work_desired d WHERE d.scope=sync_work.scope AND d.key=sync_work.key)
-            AND NOT EXISTS(SELECT 1 FROM sync_work_resources r WHERE r.scope=sync_work.scope AND r.key=sync_work.key AND r.lease_until>?2)
-            AND NOT EXISTS(SELECT 1 FROM sync_work_dependencies d JOIN sync_work child ON child.scope=d.scope AND child.key=d.key WHERE d.scope=sync_work.scope AND d.dependency=sync_work.key AND child.state IN ('pending','running','conflict'))",params![now.saturating_sub(retention_ms),now])?)
+        self.prune_envelopes(now, retention_ms)
     }
     /// Bound terminal history during normal scheduling without an idle polling task.
     pub fn maintain(&self, now: i64) -> Result<()> {

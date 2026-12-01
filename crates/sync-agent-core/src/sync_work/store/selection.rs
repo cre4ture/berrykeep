@@ -18,6 +18,11 @@ fn selected_json(keys: &[String]) -> Result<String> {
 }
 
 impl WorkStore {
+    /// Exact keys avoid reading large healthy siblings sharing a grouped resource.
+    pub fn active_work_for_keys(&self, scope: &str, keys: &[String]) -> Result<Vec<PlannedWork>> {
+        let connection = self.lock()?;
+        read_work_rows(&mut connection.prepare("SELECT w.key,w.resource,w.payload,w.dependencies FROM json_each(?2) requested CROSS JOIN sync_work w WHERE w.scope=?1 AND w.key=requested.value AND w.state IN ('pending','running','conflict') ORDER BY w.key")?, params![scope,selected_json(keys)?])
+    }
     /// Non-cancelled work, including completed desired work, for exact resources.
     pub fn work_for_resources(
         &self,

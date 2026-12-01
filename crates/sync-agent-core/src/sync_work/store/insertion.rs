@@ -46,6 +46,9 @@ impl WorkStore {
             inserted.push(item.key.clone());
         }
         tx.commit()?;
+        if !inserted.is_empty() {
+            self.bump_envelope(scope, Some(inserted.clone()));
+        }
         Ok(inserted)
     }
 }

@@ -3,6 +3,7 @@ pub use store::*;
 
 #[cfg(test)]
 mod tests {
+    mod envelope;
     mod insertion;
     mod publication;
     mod selection;
