@@ -153,7 +153,13 @@ async fn permanent_host_retirement_survives_origin_loss_restarts_and_old_identit
 
         servers[2].stop().await?; // A disconnected survivor.
         servers[3].force_stop().await?; // The permanently failed target.
-        wait_for_online_nodes(&http, &bases[0], 2, 150).await?;
+        // Admission and liveness are independent: an online peer awaiting
+        // membership can already be absent from the admitted online count.
+        wait_for_json(&http, &format!("{}/cluster/nodes", bases[0]), "stopped hosts marked offline", |value| {
+            value.as_array().is_some_and(|nodes| ids[2..].iter().all(|id| {
+                nodes.iter().any(|node| node["node_id"] == *id && node["status"] == "offline")
+            }))
+        }).await?;
         let response = http.post(format!("{}/api/v1/auth/cluster/nodes/{}/retire", bases[0], ids[3]))
             .header("x-berrykeep-admin-token", TEST_ADMIN_TOKEN)
             .json(&serde_json::json!({ "confirm_node_id": ids[3], "reason": "Machine permanently lost", "idempotency_key": Uuid::new_v4().to_string() }))
@@ -201,7 +207,11 @@ async fn permanent_host_retirement_survives_origin_loss_restarts_and_old_identit
             for name in ["server-node.stdout.log", "server-node.stderr.log"] {
                 let log = std::fs::read_to_string(dir.join(name)).unwrap_or_default();
                 let tail = log.lines().rev().take(40).collect::<Vec<_>>();
-                eprintln!("{}: {}", dir.join(name).display(), tail.into_iter().rev().collect::<Vec<_>>().join("\n"));
+                eprintln!(
+                    "{}: {}",
+                    dir.join(name).display(),
+                    tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+                );
             }
         }
         let _ = std::fs::remove_dir_all(dir);
