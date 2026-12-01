@@ -558,10 +558,27 @@ async fn retirement_exchange_preserves_legacy_operation_before_any_retirements()
     membership_service::apply_records(&state, &[membership::MembershipRecord::Retirement(event)])
         .await
         .unwrap();
+    let mut stale = peer.clone();
+    stale.last_heartbeat_unix = 0;
+    stale.status = cluster::NodeStatus::Offline;
+    state.cluster.lock().await.import_nodes(vec![stale]);
     assert!(
         membership_sync::sync_peer_once(&state, &peer)
             .await
             .is_err()
+    );
+    assert_eq!(
+        state
+            .cluster
+            .lock()
+            .await
+            .peer_candidates()
+            .into_iter()
+            .find(|node| node.node_id == peer.node_id)
+            .unwrap()
+            .status,
+        cluster::NodeStatus::Online,
+        "an authenticated error response proves liveness without granting admission"
     );
     assert!(
         state.cluster.lock().await.node(peer.node_id).is_none(),

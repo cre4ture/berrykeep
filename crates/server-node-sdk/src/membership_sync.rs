@@ -228,6 +228,13 @@ async fn membership_request(
     )
     .await
     .context("membership exchange timed out")??;
+    // An authenticated peer response proves liveness even when negotiation fails.
+    // This updates health only; membership admission still requires a full exchange.
+    state
+        .cluster
+        .lock()
+        .await
+        .touch_heartbeat(peer.node_id, None, None, None, None, None);
     anyhow::ensure!(
         response.body.len() <= 512 * 1024,
         "membership response exceeds size limit"
