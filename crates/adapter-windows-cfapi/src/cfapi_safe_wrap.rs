@@ -686,6 +686,94 @@ pub(crate) fn local_file_identity(file: &std::fs::File) -> Result<(u32, u64)> {
     Ok((info.dwVolumeSerialNumber, file_index))
 }
 
+/// Metadata-only residency evidence. No file data is requested or read.
+pub(crate) fn complete_on_disk_ranges(file: &std::fs::File, size: u64) -> Result<bool> {
+    complete_cached_ranges(file, size, CF_PLACEHOLDER_RANGE_INFO_ONDISK)
+}
+
+pub(crate) fn complete_validated_ranges(file: &std::fs::File, size: u64) -> Result<bool> {
+    complete_cached_ranges(file, size, CF_PLACEHOLDER_RANGE_INFO_VALIDATED)
+}
+
+#[cfg(test)]
+pub(crate) fn hydrate_fixture_range(path: &Path, offset: i64, length: i64) -> Result<()> {
+    with_cf_metadata_update_handle(path, |handle| {
+        let status = unsafe {
+            CfHydratePlaceholder(
+                handle,
+                offset,
+                length,
+                CF_HYDRATE_FLAG_NONE,
+                std::ptr::null_mut(),
+            )
+        };
+        hresult_nonneg(status, "hydrate owned fixture range")
+    })
+}
+
+fn complete_cached_ranges(
+    file: &std::fs::File,
+    size: u64,
+    info_class: CF_PLACEHOLDER_RANGE_INFO_CLASS,
+) -> Result<bool> {
+    if size == 0 {
+        return Ok(true);
+    }
+    let length = i64::try_from(size).context("range size exceeds CFAPI limit")?;
+    let mut ranges = vec![CF_FILE_RANGE::default(); 4096];
+    let mut returned = 0;
+    let status = unsafe {
+        CfGetPlaceholderRangeInfo(
+            file.as_raw_handle().cast(),
+            info_class,
+            0,
+            length,
+            ranges.as_mut_ptr().cast(),
+            std::mem::size_of_val(ranges.as_slice()) as u32,
+            &mut returned,
+        )
+    };
+    anyhow::ensure!(
+        status == 0,
+        "CFAPI on-disk range proof unavailable: status=0x{:08x}",
+        status as u32
+    );
+    let returned = returned as usize;
+    anyhow::ensure!(
+        returned <= std::mem::size_of_val(ranges.as_slice())
+            && returned.is_multiple_of(std::mem::size_of::<CF_FILE_RANGE>()),
+        "invalid CFAPI on-disk range response"
+    );
+    ranges_cover(
+        &ranges[..returned / std::mem::size_of::<CF_FILE_RANGE>()],
+        length,
+    )
+}
+
+fn ranges_cover(ranges: &[CF_FILE_RANGE], length: i64) -> Result<bool> {
+    anyhow::ensure!(length >= 0, "invalid CFAPI range query length");
+    let mut covered = 0i64;
+    for range in ranges {
+        anyhow::ensure!(
+            range.StartingOffset >= 0 && range.Length > 0,
+            "invalid CFAPI on-disk range"
+        );
+        let end = range
+            .StartingOffset
+            .checked_add(range.Length)
+            .context("CFAPI on-disk range overflow")?;
+        anyhow::ensure!(
+            range.StartingOffset >= covered,
+            "overlapping or unordered CFAPI on-disk ranges"
+        );
+        if range.StartingOffset > covered {
+            return Ok(false);
+        }
+        covered = end;
+    }
+    Ok(covered >= length)
+}
+
 pub(crate) fn placeholder_state_for_file(file: &std::fs::File) -> Result<CF_PLACEHOLDER_STATE> {
     let info = file_attribute_tag_info(file)?;
     Ok(unsafe { CfGetPlaceholderStateFromAttributeTag(info.FileAttributes, info.ReparseTag) })
@@ -1340,6 +1428,24 @@ unsafe extern "system" fn callback_file_close_completion(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resident_range_proof_rejects_gaps_invalid_offsets_overlap_and_overflow() {
+        let range = |offset, length| super::CF_FILE_RANGE {
+            StartingOffset: offset,
+            Length: length,
+        };
+        assert!(super::ranges_cover(&[range(0, 4096), range(4096, 4097)], 8193).unwrap());
+        assert!(!super::ranges_cover(&[], 8193).unwrap());
+        assert!(!super::ranges_cover(&[range(0, 4096), range(8192, 4096)], 8193).unwrap());
+        for ranges in [
+            vec![range(-1, 8193)],
+            vec![range(0, 0)],
+            vec![range(0, 4096), range(4095, 4098)],
+            vec![range(0, i64::MAX), range(i64::MAX, 1)],
+        ] {
+            assert!(super::ranges_cover(&ranges, 8193).is_err());
+        }
+    }
     #[test]
     fn owned_fetch_retains_physical_root_and_volume_authority() {
         let original = super::CF_CALLBACK_INFO {

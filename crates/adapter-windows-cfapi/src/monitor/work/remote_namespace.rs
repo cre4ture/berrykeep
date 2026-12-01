@@ -12,6 +12,7 @@ pub(super) const REMOTE_NAMESPACE_SCOPE: &str = "cfapi-remote-namespace";
 struct NamespaceDelete {
     effect: NamespaceEffect,
     before: PriorPath,
+    source_fingerprint: Option<String>,
 }
 
 pub(super) fn validate_payload(job: &PlannedWork) -> Result<()> {
@@ -59,7 +60,6 @@ impl CfapiWork {
         )
     )]
     pub(crate) fn enqueue_remote_deletes(&self, plan: &NamespacePlan) -> Result<Vec<String>> {
-        let baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
         let mut jobs = Vec::new();
         for effect in &plan.effects {
             if !matches!(
@@ -72,13 +72,30 @@ impl CfapiWork {
                 supported_delete(effect),
                 "directory deletion requires an empty dependency contract; semantic planner dependencies are not executable work keys"
             );
-            let before = baseline.get(&effect.source.relative_path).ok_or_else(|| {
-                anyhow::anyhow!("remote deletion requires an observed source namespace")
-            })?;
+            let before = self
+                .baseline
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&effect.source.relative_path)
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("remote deletion requires an observed source namespace")
+                })?;
             anyhow::ensure!(
-                binding_matches(&effect.source, before),
+                binding_matches(&effect.source, &before),
                 "remote deletion source observation changed"
             );
+            // Freeze only metadata from this exact source revision. The path
+            // gate precedes any source acquisition and never overlaps baseline.
+            let source_fingerprint = if effect.source.is_dir {
+                None
+            } else {
+                let gate =
+                    crate::path_operations::gate(&self.root.join(&effect.source.relative_path));
+                let _path = gate.lock().unwrap_or_else(|e| e.into_inner());
+                NamespacePathGuard::open(&self.root, &effect.source, None)?
+                    .source_in_sync_fingerprint()?
+            };
             let mut job = PlannedWork::new(
                 &effect.key,
                 format!(
@@ -88,6 +105,7 @@ impl CfapiWork {
                 serde_json::to_value(NamespaceDelete {
                     effect: effect.clone(),
                     before: before.clone(),
+                    source_fingerprint,
                 })?,
             );
             job.depends_on = effect.depends_on.clone();
@@ -122,6 +140,7 @@ impl CfapiWork {
             let fetches = crate::namespace_fetches::NamespaceFetches::for_root(&self.root);
             let file_id = lease.work.payload["effect"]["source"]["physical_identity"][1].as_u64();
             let fetch_exclusion = file_id.and_then(|id| fetches.exclude(id));
+            let mut held_parents = None;
             let mut baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
             let (result, publication) =
                 self.store.execute_with_observations(&lease, || {
@@ -131,6 +150,7 @@ impl CfapiWork {
                         &recovery,
                         fetch_exclusion.is_some(),
                         &protection,
+                        &mut held_parents,
                     ) {
                         Ok(changes) => (WorkResult::Complete, changes),
                         Err(NamespacePathError::Conflict(reason)) => {
@@ -203,6 +223,7 @@ impl CfapiWork {
         recovery: &std::cell::OnceCell<std::result::Result<SourceInventory, String>>,
         fetch_excluded: bool,
         protection: &journal::JournalProtection,
+        held_parents: &mut Option<crate::cfapi_safe_wrap::namespace_handles::HeldNamespaceParents>,
     ) -> std::result::Result<Vec<ObservationChange>, NamespacePathError> {
         let conflict = |error: serde_json::Error| {
             NamespacePathError::Conflict(format!(
@@ -298,7 +319,7 @@ impl CfapiWork {
             NamespacePathGuard::open_for_delete(&self.root, source)
         };
         match opened {
-            Ok(guard) => {
+            Ok(mut guard) => {
                 if prepared.as_ref().is_some_and(|prepared| prepared.deleted) {
                     return Err(NamespacePathError::Conflict("source path reappeared after positive deletion receipt; replacement retained".into()));
                 }
@@ -310,8 +331,16 @@ impl CfapiWork {
                     ));
                 }
                 if !source.is_dir && !clean_nonresident_or_empty(fresh) {
-                    return Err(NamespacePathError::Conflict("provider delete requires clean metadata-only or empty content; resident/modified bytes retained".into()));
+                    let fingerprint=job.source_fingerprint.as_deref().filter(|value|!value.trim().is_empty())
+                        .ok_or_else(||NamespacePathError::Conflict("resident deletion has no frozen R1 content baseline; bytes retained".into()))?;
+                    if fresh.logical_size != source.logical_size {
+                        return Err(NamespacePathError::Conflict(
+                            "source size changed before warm verification; no bytes read".into(),
+                        ));
+                    }
+                    guard = guard.verify_warm_file(&self.root, fingerprint)?;
                 }
+                let fresh = guard.source_proof();
                 let receipt = PreparedDelete {
                     source: fresh.clone(),
                     deleted: true,
@@ -333,9 +362,9 @@ impl CfapiWork {
                     ));
                 }
                 if source.is_dir {
-                    guard.delete_empty_directory()?;
+                    *held_parents = Some(guard.delete_empty_directory_retaining_parents()?);
                 } else {
-                    guard.delete_file()?;
+                    *held_parents = Some(guard.delete_retaining_parents()?);
                 }
                 if !self
                     .store

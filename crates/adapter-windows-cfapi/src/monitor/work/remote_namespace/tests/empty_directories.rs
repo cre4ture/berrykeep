@@ -343,7 +343,7 @@ fn durable_empty_directory_delete_retains_independent_observation_after_effect()
         .store
         .execute_with_observations(&lease, || {
             let changes = work
-                .apply_remote_delete(&lease, &baseline, &recovery, true, &protection)
+                .apply_remote_delete(&lease, &baseline, &recovery, true, &protection, &mut None)
                 .unwrap();
             assert!(!root.root_path.join("empty").exists());
             control

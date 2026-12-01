@@ -1,4 +1,4 @@
-//! Held, metadata-only path capabilities for the durable namespace executor.
+//! Held namespace capabilities; metadata acquisition precedes authorized data access.
 //! Acquisition performs no namespace mutation and is not content authorization.
 use super::{file_attribute_tag_info, local_file_identity};
 use crate::placeholder_metadata::source_proof::PhysicalSourceProof;
@@ -20,6 +20,7 @@ use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_CLOUD;
 mod projection;
+mod warm;
 pub(crate) use projection::{OwnedStage, StageOpen};
 
 pub(crate) struct HeldNamespaceParents {
@@ -64,6 +65,7 @@ pub struct NamespacePathGuard {
     exclusive: bool,
     metadata_write: bool,
     directory_listing: bool,
+    root_index: usize,
     // Close the source before releasing its containing directories.
     _source_handle: File,
     _held: Vec<File>,
@@ -217,6 +219,7 @@ impl NamespacePathGuard {
             exclusive,
             metadata_write,
             directory_listing,
+            root_index,
             _source_handle: source_handle,
             _held: held,
         })
@@ -300,7 +303,15 @@ impl NamespacePathGuard {
     /// Enumerate the exclusive directory handle, then issue a native empty-only
     /// disposition. The kernel emptiness check is final even if a child races
     /// the enumeration. No child is opened, hydrated, or recursively removed.
+    #[cfg(test)]
     pub(crate) fn delete_empty_directory(self) -> GuardResult<()> {
+        drop(self.delete_empty_directory_retaining_parents()?);
+        Ok(())
+    }
+
+    pub(crate) fn delete_empty_directory_retaining_parents(
+        self,
+    ) -> GuardResult<HeldNamespaceParents> {
         if !self.exclusive || !self.directory_listing || !self.source.is_dir {
             return Err(NamespacePathError::Conflict(
                 "directory deletion requires exclusive listing capability".into(),
@@ -312,8 +323,7 @@ impl NamespacePathGuard {
                 "directory has local children; nonrecursive deletion refused".into(),
             ));
         }
-        drop(self.unlink_retaining_parents()?);
-        Ok(())
+        self.unlink_retaining_parents()
     }
 
     fn unlink_retaining_parents(self) -> GuardResult<HeldNamespaceParents> {
@@ -349,10 +359,12 @@ impl NamespacePathGuard {
     /// Consumes the exclusive source handle, retaining its protected ancestry
     /// until the delete disposition has been committed by closing that handle.
     /// The caller must checkpoint durable origin and exclude queued FETCH_DATA first.
+    #[cfg(test)]
     pub(crate) fn delete_file(self) -> GuardResult<()> {
         self.delete_file_observing(|| {})
     }
 
+    #[cfg(test)]
     fn delete_file_observing(self, source_closed: impl FnOnce()) -> GuardResult<()> {
         let parents = self.delete_retaining_parents()?;
         source_closed();

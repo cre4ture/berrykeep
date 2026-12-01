@@ -7,6 +7,7 @@ use crate::placeholder_metadata::{
     RemoteObjectResolution, ResolvedRemoteTombstone, namespace_plan::*, source_proof::*,
 };
 mod empty_directories;
+mod warm_files;
 
 fn fixture(
     name: &str,

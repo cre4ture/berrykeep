@@ -1,4 +1,57 @@
 use super::*;
+
+#[test]
+fn readiness_proofs_do_not_promote_actual_partial_invalid_or_incomplete_metadata() {
+    use windows_sys::Win32::Storage::CloudFilters::*;
+    for (is_dir, size, on_disk, state) in [
+        (
+            false,
+            8193,
+            8193,
+            CF_PLACEHOLDER_STATE_PLACEHOLDER | CF_PLACEHOLDER_STATE_PARTIAL,
+        ),
+        (false, 8193, 8193, CF_PLACEHOLDER_STATE_INVALID),
+        (false, 8193, 4096, CF_PLACEHOLDER_STATE_NO_STATES),
+        (false, 8193, 0, CF_PLACEHOLDER_STATE_NO_STATES),
+        (true, 0, 0, CF_PLACEHOLDER_STATE_NO_STATES),
+    ] {
+        let actual = content_availability_with_readiness(is_dir, size, on_disk, state, || {
+            panic!("no speculative range/readiness query")
+        });
+        assert_ne!(actual, ContentAvailability::Complete);
+    }
+    assert_eq!(
+        content_availability_with_readiness(
+            false,
+            8193,
+            8193,
+            CF_PLACEHOLDER_STATE_NO_STATES,
+            || false
+        ),
+        ContentAvailability::Partial
+    );
+    assert_eq!(
+        content_availability_with_readiness(
+            false,
+            8193,
+            8193,
+            CF_PLACEHOLDER_STATE_NO_STATES,
+            || true
+        ),
+        ContentAvailability::Complete
+    );
+}
+
+#[test]
+fn ordinary_resident_file_without_authoritative_cf_info_is_not_a_source() {
+    let (root, _provider) = registered_test_sync_root("ordinary-no-readiness-authority");
+    std::fs::write(root.root_path.join("ordinary"), vec![0x5a; 8193]).unwrap();
+    assert!(
+        PhysicalSourceProof::capture(&root.root_path, "ordinary")
+            .unwrap()
+            .is_none()
+    );
+}
 use crate::placeholder_metadata::tests::{
     create_clean_provider_placeholder, registered_test_sync_root,
 };

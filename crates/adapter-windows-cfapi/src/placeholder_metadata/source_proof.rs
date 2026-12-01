@@ -92,11 +92,19 @@ impl PhysicalSourceProof {
             identity_path: identity.path,
             is_dir: metadata.is_dir(),
             logical_size: metadata.len(),
-            availability: content_availability(
+            availability: content_availability_with_readiness(
                 metadata.is_dir(),
                 metadata.len(),
                 on_disk_data_size,
                 state,
+                || {
+                    info.info().ValidatedDataSize >= 0
+                        && info.info().ValidatedDataSize as u64 >= metadata.len()
+                        && crate::cfapi_safe_wrap::complete_on_disk_ranges(file, metadata.len())
+                            .unwrap_or(false)
+                        && crate::cfapi_safe_wrap::complete_validated_ranges(file, metadata.len())
+                            .unwrap_or(false)
+                },
             ),
             on_disk_data_size,
             modified_data_size,
@@ -283,6 +291,26 @@ fn content_availability(
         ContentAvailability::Complete
     } else {
         ContentAvailability::Partial
+    }
+}
+
+fn content_availability_with_readiness(
+    is_dir: bool,
+    logical_size: u64,
+    on_disk: u64,
+    state: u32,
+    complete_readiness: impl FnOnce() -> bool,
+) -> ContentAvailability {
+    let availability = content_availability(is_dir, logical_size, on_disk, state);
+    if !is_dir
+        && logical_size > 0
+        && on_disk >= logical_size
+        && state == windows_sys::Win32::Storage::CloudFilters::CF_PLACEHOLDER_STATE_NO_STATES
+        && complete_readiness()
+    {
+        ContentAvailability::Complete
+    } else {
+        availability
     }
 }
 

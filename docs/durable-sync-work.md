@@ -397,16 +397,51 @@ Native tests enqueue real planned file and empty-directory jobs and replay them
 across executor reopens. Full planner integration and final caller cutover remain
 outstanding.
 
-Deletion requires a fresh clean cold or empty file under an exclusive source
-handle and the retained read-only ancestry capabilities. It never opens file
-content. Resident, partial, modified or independently rebound files are preserved
-as conflicts. Actual handle-derived root-relative spelling must still match the
+Cold/empty deletion requires a fresh clean file under an exclusive metadata
+source handle and retained read-only ancestry capabilities; that path never opens
+file content. Clean resident files require the additional verification below.
+Partial, modified or independently rebound files remain conflicts.
+Actual handle-derived root-relative spelling must still match the
 frozen source, including ancestor and case-only local moves. Queued, active and
 finalizing FETCH_DATA hold per-root/file-ID admissions; deletion obtains a
 nonblocking exclusion, and new callback ingress fails promptly while excluded.
 Rejected worker submissions retain admission through failure publication. The
 exclusive source also excludes ordinary file readers. Existing native sharing
 errors retain a retry deadline without requiring another remote event.
+
+Warm-file deletion freezes the source revision's in-sync fingerprint from its
+held identity. It must agree with the remote fingerprint on that same bound
+object/revision; a missing baseline, a target revision's fingerprint or a generic
+content hash cannot authorize deletion. The final exclusive readable handle
+streams through the shared fingerprinting reader and compares every logical
+byte to this frozen R1 proof, including non-cluster-aligned EOF sizes.
+
+Attribute hints can hide Cloud Files state and return `NO_STATES` even after a
+successful full native hydration. Successful placeholder info plus complete
+`ONDISK` and `VALIDATED` ranges can establish availability in that specific case;
+counters alone cannot. Actual `PARTIAL`/invalid flags and incomplete ranges keep
+their conservative classification. Clearly cold/incomplete entries avoid these
+additional range queries. Execution independently checks both range sets and
+clean state before its first data read.
+
+The readable capability is acquired with an explicit handoff. A metadata-only
+physical-ID pin and a documented `CreateFile` named pin are established while the
+original metadata handle and ancestry remain protected. After releasing the old
+source handle, `ReOpenFile` opens the pinned object with read/delete rights and
+exclusive sharing. Exact physical identity, actual spelling, provider, source
+revision, fingerprints and readiness are checked again before hashing. There is
+no claim of continuous source exclusivity across that gap. A data pathname open
+can recall a replacement before validation; native tests demonstrate that hazard
+and verify the object-based reopen keeps a cold replacement at zero residency
+with zero hydration calls. A by-ID data handle could verify bytes but could not
+unlink its named link on NTFS, so it is not used as the deletion capability.
+
+The verified readable handle remains exclusive through native disposition and
+close, which commits unlinking. Its ancestry capability and FETCH exclusion
+remain held through positive receipt, atomic observation publication and RAM
+refresh. Partial/dirty data, concurrent moves, replacements, sharing failures,
+changed fingerprints and falsely clean same-size edits preserve the source.
+Warm moves, cache eviction policy and automatic pinning are outside this step.
 
 Confirmed empty-directory deletion uses a dedicated exclusive, no-follow
 directory capability. `FILE_DIRECTORY_FILE` constrains listing access to a
