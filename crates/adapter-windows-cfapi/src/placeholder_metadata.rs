@@ -1,5 +1,9 @@
 #![cfg(windows)]
 
+pub mod namespace_plan;
+pub mod source_proof;
+pub use crate::cfapi_safe_wrap::namespace_handles::{NamespacePathError, NamespacePathGuard};
+
 use crate::auth::is_internal_client_identity_relative_path;
 use crate::cfapi::{
     cf_ensure_placeholder_identity, cf_get_placeholder_standard_info_with_identity, cf_set_in_sync,
@@ -512,8 +516,35 @@ pub(crate) fn reconcile_remote_object_state_best_effort(
     provider_instance_id: Uuid,
     resolver: Option<&dyn RemoteObjectResolver>,
 ) -> RemoteObjectReconcileReport {
+    reconcile_remote_object_state_with_protected_ids(
+        sync_root_path,
+        current_snapshot,
+        object_changes,
+        provider_instance_id,
+        resolver,
+        &BTreeSet::new(),
+    )
+}
+
+pub(crate) fn reconcile_remote_object_state_with_protected_ids(
+    sync_root_path: &Path,
+    current_snapshot: &SyncSnapshot,
+    object_changes: &[RemoteObjectChange],
+    provider_instance_id: Uuid,
+    resolver: Option<&dyn RemoteObjectResolver>,
+    protected: &BTreeSet<String>,
+) -> RemoteObjectReconcileReport {
     let mut report = RemoteObjectReconcileReport::default();
     let mut local_placeholders = scan_local_placeholders(sync_root_path);
+    for object_id in protected {
+        local_placeholders.record_preserved(object_id, &mut report);
+    }
+    local_placeholders
+        .unique
+        .retain(|object_id, _| !protected.contains(object_id));
+    local_placeholders
+        .ambiguous
+        .retain(|object_id, _| !protected.contains(object_id));
     report
         .preserved_paths
         .extend(local_placeholders.undecodable_paths.iter().cloned());
@@ -1611,7 +1642,7 @@ fn is_internal_sync_root_relative_path(path: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::adapter::{CfapiAction, CfapiActionPlan};
     use crate::runtime::{
@@ -1731,24 +1762,43 @@ mod tests {
 
     /// Registers a real Windows CFAPI root so reconciliation sees the same
     /// provider-managed placeholders as it does in production.
-    struct RegisteredTestSyncRoot {
-        root_path: PathBuf,
+    pub(crate) struct RegisteredTestSyncRoot {
+        pub(crate) root_path: PathBuf,
+        cleanup_root: PathBuf,
         _registration_lock: std::sync::MutexGuard<'static, ()>,
     }
 
     impl Drop for RegisteredTestSyncRoot {
         fn drop(&mut self) {
             let _ = unregister_sync_root(&self.root_path);
-            let _ = fs::remove_dir_all(&self.root_path);
+            let _ = fs::remove_dir_all(&self.cleanup_root);
         }
     }
 
-    fn registered_test_sync_root(test_name: &str) -> (RegisteredTestSyncRoot, Uuid) {
+    pub(crate) fn registered_test_sync_root(test_name: &str) -> (RegisteredTestSyncRoot, Uuid) {
+        registered_sync_root_location(test_name, false)
+    }
+    pub(crate) fn registered_nested_test_sync_root(
+        test_name: &str,
+    ) -> (RegisteredTestSyncRoot, Uuid) {
+        registered_sync_root_location(test_name, true)
+    }
+    fn registered_sync_root_location(
+        test_name: &str,
+        nested: bool,
+    ) -> (RegisteredTestSyncRoot, Uuid) {
         let registration_lock = crate::lock_sync_root_registration_tests();
         let unique = Uuid::new_v4();
-        let root_path = std::env::temp_dir().join(format!(
+        // Both locations are beneath this newly reserved UUID-named fixture.
+        // Nested roots let tests attack an owned above-root ancestor safely.
+        let cleanup_root = std::env::temp_dir().join(format!(
             "berrykeep-placeholder-metadata-{test_name}-{unique}"
         ));
+        let root_path = if nested {
+            cleanup_root.join("sync")
+        } else {
+            cleanup_root.clone()
+        };
         let registration = SyncRootRegistration::new(
             format!("test-placeholder-metadata-{test_name}-{unique}"),
             "BerryKeep Placeholder Metadata Test",
@@ -1756,19 +1806,29 @@ mod tests {
             Uuid::new_v4(),
             None,
         );
+        if nested {
+            eprintln!("nested fixture registration begin {}", root_path.display());
+        }
         let identity =
             register_sync_root(&registration).expect("test sync root registration should succeed");
+        if nested {
+            eprintln!(
+                "nested fixture registration complete {}",
+                root_path.display()
+            );
+        }
 
         (
             RegisteredTestSyncRoot {
                 root_path,
+                cleanup_root,
                 _registration_lock: registration_lock,
             },
             identity.provider_instance_id,
         )
     }
 
-    fn create_clean_provider_placeholder(
+    pub(crate) fn create_clean_provider_placeholder(
         sync_root: &Path,
         provider_instance_id: Uuid,
         path: &str,

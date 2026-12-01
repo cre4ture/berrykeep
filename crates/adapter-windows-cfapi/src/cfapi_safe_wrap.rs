@@ -1,5 +1,7 @@
 #![allow(unsafe_code)]
 
+pub(crate) mod namespace_handles;
+
 use crate::helpers::{hresult_nonneg, utf16_verbatim_path};
 use crate::runtime::{
     CallbackContext, handle_callback_cancel_fetch_data, handle_callback_fetch_data,
@@ -184,7 +186,7 @@ pub(crate) fn connect_sync_root(
             root_path.as_ptr(),
             callback_table.as_ptr(),
             Arc::as_ptr(callback_context).cast_mut().cast::<c_void>(),
-            CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,
+            CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO | CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH,
             &mut connection_key,
         )
     };
@@ -670,15 +672,127 @@ pub(crate) fn open_read_attributes_file(path: &Path) -> std::io::Result<std::fs:
 pub(crate) fn local_file_identity_for_path(path: &Path) -> Result<(u32, u64)> {
     let file = open_read_attributes_file(path)
         .with_context(|| format!("failed to open {} for local file identity", path.display()))?;
+    local_file_identity(&file).with_context(|| format!("failed to identify {}", path.display()))
+}
+
+pub(crate) fn local_file_identity(file: &std::fs::File) -> Result<(u32, u64)> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
     if ok == 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("GetFileInformationByHandle failed for {}", path.display()));
+        return Err(std::io::Error::last_os_error()).context("GetFileInformationByHandle failed");
     }
 
     let file_index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
     Ok((info.dwVolumeSerialNumber, file_index))
+}
+
+/// Metadata-only residency evidence. No file data is requested or read.
+pub(crate) fn complete_on_disk_ranges(file: &std::fs::File, size: u64) -> Result<bool> {
+    complete_cached_ranges(file, size, CF_PLACEHOLDER_RANGE_INFO_ONDISK)
+}
+
+pub(crate) fn complete_validated_ranges(file: &std::fs::File, size: u64) -> Result<bool> {
+    complete_cached_ranges(file, size, CF_PLACEHOLDER_RANGE_INFO_VALIDATED)
+}
+
+#[cfg(test)]
+pub(crate) fn hydrate_fixture_range(path: &Path, offset: i64, length: i64) -> Result<()> {
+    with_cf_metadata_update_handle(path, |handle| {
+        let status = unsafe {
+            CfHydratePlaceholder(
+                handle,
+                offset,
+                length,
+                CF_HYDRATE_FLAG_NONE,
+                std::ptr::null_mut(),
+            )
+        };
+        hresult_nonneg(status, "hydrate owned fixture range")
+    })
+}
+
+fn complete_cached_ranges(
+    file: &std::fs::File,
+    size: u64,
+    info_class: CF_PLACEHOLDER_RANGE_INFO_CLASS,
+) -> Result<bool> {
+    if size == 0 {
+        return Ok(true);
+    }
+    let length = i64::try_from(size).context("range size exceeds CFAPI limit")?;
+    let mut ranges = vec![CF_FILE_RANGE::default(); 4096];
+    let mut returned = 0;
+    let status = unsafe {
+        CfGetPlaceholderRangeInfo(
+            file.as_raw_handle().cast(),
+            info_class,
+            0,
+            length,
+            ranges.as_mut_ptr().cast(),
+            std::mem::size_of_val(ranges.as_slice()) as u32,
+            &mut returned,
+        )
+    };
+    anyhow::ensure!(
+        status == 0,
+        "CFAPI on-disk range proof unavailable: status=0x{:08x}",
+        status as u32
+    );
+    let returned = returned as usize;
+    anyhow::ensure!(
+        returned <= std::mem::size_of_val(ranges.as_slice())
+            && returned.is_multiple_of(std::mem::size_of::<CF_FILE_RANGE>()),
+        "invalid CFAPI on-disk range response"
+    );
+    ranges_cover(
+        &ranges[..returned / std::mem::size_of::<CF_FILE_RANGE>()],
+        length,
+    )
+}
+
+fn ranges_cover(ranges: &[CF_FILE_RANGE], length: i64) -> Result<bool> {
+    anyhow::ensure!(length >= 0, "invalid CFAPI range query length");
+    let mut covered = 0i64;
+    for range in ranges {
+        anyhow::ensure!(
+            range.StartingOffset >= 0 && range.Length > 0,
+            "invalid CFAPI on-disk range"
+        );
+        let end = range
+            .StartingOffset
+            .checked_add(range.Length)
+            .context("CFAPI on-disk range overflow")?;
+        anyhow::ensure!(
+            range.StartingOffset >= covered,
+            "overlapping or unordered CFAPI on-disk ranges"
+        );
+        if range.StartingOffset > covered {
+            return Ok(false);
+        }
+        covered = end;
+    }
+    Ok(covered >= length)
+}
+
+pub(crate) fn placeholder_state_for_file(file: &std::fs::File) -> Result<CF_PLACEHOLDER_STATE> {
+    let info = file_attribute_tag_info(file)?;
+    Ok(unsafe { CfGetPlaceholderStateFromAttributeTag(info.FileAttributes, info.ReparseTag) })
+}
+
+pub(crate) fn file_attribute_tag_info(file: &std::fs::File) -> Result<FILE_ATTRIBUTE_TAG_INFO> {
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as HANDLE,
+            FileAttributeTagInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error()).context("read source attribute tag by handle");
+    }
+    Ok(info)
 }
 
 fn callback_context(callback_info: &CF_CALLBACK_INFO) -> Option<&CallbackContext> {
@@ -698,6 +812,8 @@ fn clone_callback_context(callback_info: &CF_CALLBACK_INFO) -> Option<Arc<Callba
 
 struct OwnedFetchCallbackInfo {
     connection_key: CF_CONNECTION_KEY,
+    volume_serial_number: u32,
+    sync_root_file_id: i64,
     file_id: i64,
     file_size: i64,
     file_identity: Vec<u8>,
@@ -711,6 +827,8 @@ struct OwnedFetchCallbackInfo {
 }
 
 struct FetchWorkItem {
+    // Retained through failure/success publication, not only the network body.
+    _namespace_admission: crate::namespace_fetches::FetchAdmission,
     context: Arc<CallbackContext>,
     callback_info: OwnedFetchCallbackInfo,
     fetch_data: FetchDataCallbackParams,
@@ -795,17 +913,19 @@ impl FetchWorkerPool {
     /// Callback threads only enqueue work here. The dispatcher applies
     /// backpressure to the bounded worker queues without turning a temporary
     /// burst into a failed hydration request.
-    fn submit(&self, work: FetchWorkItem) -> bool {
+    fn submit(&self, work: FetchWorkItem) -> Option<FetchWorkItem> {
         if self.shutting_down.load(Ordering::Acquire) {
-            return false;
+            return Some(work);
         }
         let ingress = self
             .ingress
             .lock()
             .expect("fetch worker ingress lock poisoned")
             .clone();
-        !self.shutting_down.load(Ordering::Acquire)
-            && ingress.is_some_and(|ingress| ingress.send(work).is_ok())
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Some(work);
+        }
+        submit_fetch_or_retain(ingress, work)
     }
 
     /// Stops accepting callbacks, fails queued work while its connection keys
@@ -1004,6 +1124,8 @@ impl OwnedFetchCallbackInfo {
         };
         Self {
             connection_key: callback_info.ConnectionKey,
+            volume_serial_number: callback_info.VolumeSerialNumber,
+            sync_root_file_id: callback_info.SyncRootFileId,
             file_id: callback_info.FileId,
             file_size: callback_info.FileSize,
             file_identity,
@@ -1027,6 +1149,8 @@ impl OwnedFetchCallbackInfo {
         let callback_info = CF_CALLBACK_INFO {
             StructSize: size_of::<CF_CALLBACK_INFO>() as u32,
             ConnectionKey: self.connection_key,
+            VolumeSerialNumber: self.volume_serial_number,
+            SyncRootFileId: self.sync_root_file_id,
             FileId: self.file_id,
             FileSize: self.file_size,
             FileIdentity: if self.file_identity.is_empty() {
@@ -1073,6 +1197,7 @@ fn execute_fetch_work(mut work: FetchWorkItem) {
             work.context.as_ref(),
             work.fetch_data,
             work.cancel_flag.clone(),
+            &work._namespace_admission,
         )
     })) {
         Ok(failure_response) => failure_response,
@@ -1180,23 +1305,35 @@ unsafe extern "system" fn callback_fetch_data(
         return;
     };
 
+    let Some(namespace_admission) = context
+        .namespace_fetches
+        .admit(callback_info_ref.FileId as u64)
+    else {
+        if let Err(error) =
+            execute_transfer_data_failure(callback_info_ref, fetch_failure_info(fetch_data))
+        {
+            tracing::debug!("cfapi fetch-data excluded by namespace operation: {error}");
+        }
+        return;
+    };
     let fetch_worker_pool = context.fetch_worker_pool.clone();
     let cancel_flag = context.register_fetch_cancellation(callback_info_ref, fetch_data);
     let work = FetchWorkItem {
+        _namespace_admission: namespace_admission,
         context: context.clone(),
         callback_info: OwnedFetchCallbackInfo::capture(callback_info_ref),
         fetch_data,
         cancel_flag,
     };
-    if !fetch_worker_pool.submit(work) {
-        context.unregister_fetch_cancellation(callback_info_ref, fetch_data);
-        if let Err(err) =
-            execute_transfer_data_failure(callback_info_ref, fetch_failure_info(fetch_data))
-        {
-            tracing::info!(
-                "cfapi fetch-data: failed to report unavailable-dispatcher failure: {err}"
-            );
-        }
+    if let Some(work) = fetch_worker_pool.submit(work) {
+        fail_fetch_work(work);
+    }
+}
+
+fn submit_fetch_or_retain<T>(ingress: Option<Sender<T>>, work: T) -> Option<T> {
+    match ingress {
+        Some(ingress) => ingress.send(work).err().map(|error| error.0),
+        None => Some(work),
     }
 }
 
@@ -1291,6 +1428,58 @@ unsafe extern "system" fn callback_file_close_completion(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resident_range_proof_rejects_gaps_invalid_offsets_overlap_and_overflow() {
+        let range = |offset, length| super::CF_FILE_RANGE {
+            StartingOffset: offset,
+            Length: length,
+        };
+        assert!(super::ranges_cover(&[range(0, 4096), range(4096, 4097)], 8193).unwrap());
+        assert!(!super::ranges_cover(&[], 8193).unwrap());
+        assert!(!super::ranges_cover(&[range(0, 4096), range(8192, 4096)], 8193).unwrap());
+        for ranges in [
+            vec![range(-1, 8193)],
+            vec![range(0, 0)],
+            vec![range(0, 4096), range(4095, 4098)],
+            vec![range(0, i64::MAX), range(i64::MAX, 1)],
+        ] {
+            assert!(super::ranges_cover(&ranges, 8193).is_err());
+        }
+    }
+    #[test]
+    fn owned_fetch_retains_physical_root_and_volume_authority() {
+        let original = super::CF_CALLBACK_INFO {
+            VolumeSerialNumber: 123,
+            SyncRootFileId: 456,
+            FileId: 789,
+            ..Default::default()
+        };
+        let mut owned = super::OwnedFetchCallbackInfo::capture(&original);
+        let (restored, _) = owned.as_callback_info();
+        assert_eq!(restored.VolumeSerialNumber, 123);
+        assert_eq!(restored.SyncRootFileId, 456);
+        assert_eq!(restored.FileId, 789);
+    }
+    #[test]
+    fn rejected_fetch_retains_admission_through_failure_publication() {
+        let registry = crate::namespace_fetches::NamespaceFetches::for_root(std::path::Path::new(
+            r"C:\rejected-fetch-admission",
+        ));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        drop(receiver);
+        let rejected =
+            super::submit_fetch_or_retain(Some(sender), registry.admit(99).unwrap()).unwrap();
+        assert!(
+            registry.exclude(99).is_none(),
+            "rejected work still owns admission while failure is published"
+        );
+        drop(rejected);
+        assert!(registry.exclude(99).is_some());
+        let rejected = super::submit_fetch_or_retain(None, registry.admit(99).unwrap()).unwrap();
+        assert!(registry.exclude(99).is_none());
+        drop(rejected);
+        assert!(registry.exclude(99).is_some());
+    }
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
 

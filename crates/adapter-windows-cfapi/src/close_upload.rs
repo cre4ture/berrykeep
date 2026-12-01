@@ -491,11 +491,21 @@ fn close_upload_trace_event(message: String) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn process_close_upload_for_test(worker: &UploadWorkerContext, path: &str) -> bool {
+    matches!(
+        process_debounced_close_upload(worker, path),
+        UploadAttemptOutcome::Settled
+    )
+}
+
 fn process_debounced_close_upload(
     worker: &UploadWorkerContext,
     relative_path: &str,
 ) -> UploadAttemptOutcome {
     let full_path = worker.sync_root.join(relative_path);
+    let path_gate = crate::path_operations::gate(&full_path);
+    let _path_operation = path_gate.lock().unwrap_or_else(|e| e.into_inner());
 
     tracing::info!(
         "close-completion: checking upload for {} state_before={}",
@@ -998,12 +1008,11 @@ mod tests {
         assert_eq!(uploads[0].2, payload.len() as u64);
         drop(uploads);
 
-        let hydrated = worker
+        let revision = worker
             .runtime
-            .handle_fetch_data("docs/photo.jpg", &crate::runtime::DemoHydrator)
+            .resolve_remote_version("docs/photo.jpg")
             .expect("remote version should still be updated after upload");
-        let hydrated_text = String::from_utf8(hydrated).expect("demo hydrator emits utf8 payload");
-        assert!(hydrated_text.contains(&format!("version:size={}", payload.len())));
+        assert_eq!(revision, format!("version:size={}", payload.len()));
         let expected_fingerprint = format!("cfp-upload-{}", payload.len());
         assert_eq!(
             receipt.in_sync_content_fingerprint.as_deref(),

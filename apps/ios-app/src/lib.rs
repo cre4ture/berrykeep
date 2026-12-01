@@ -408,6 +408,7 @@ impl IosStorageApp {
                 key: key.as_ref(),
                 snapshot,
                 version,
+                object_id: None,
                 range: RequestedRange {
                     offset,
                     length: length as u64,

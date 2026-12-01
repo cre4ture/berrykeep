@@ -1560,42 +1560,37 @@ mod tests {
         slow_server.join().expect("slow server should finish");
     }
 
-    #[test]
-    fn signed_startup_probe_rejects_report_without_successful_sample() {
-        let listener =
-            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("probe test listener should bind");
-        let address = listener
-            .local_addr()
-            .expect("probe test listener address should resolve");
-        let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().expect("probe should connect");
-            let mut request = [0_u8; 1024];
-            let _ = socket.read(&mut request);
-            socket
-                .write_all(
-                    b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 11\r\n\r\nunavailable",
-                )
-                .expect("failed probe response should write");
+    #[tokio::test]
+    async fn signed_startup_probe_rejects_report_without_successful_sample() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("probe listener should bind");
+        let address = listener.local_addr().unwrap();
+        // Every warmup/sample and retry must receive an actual failed response.
+        // A one-connection fixture instead tests refused connections/backoff,
+        // which can reach the outer startup deadline on Windows.
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new()
+                    .fallback(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+            )
+            .await
+            .unwrap();
         });
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("probe test runtime should build");
-        let error = runtime
-            .block_on(probe_signed_client_startup_quality(
-                &BerryKeepClient::from_direct_base_url(format!("http://{address}")),
-            ))
-            .expect_err("an all-failed diagnostic report must not mark the path reachable");
-
+        let error = probe_signed_client_startup_quality(&BerryKeepClient::from_direct_base_url(
+            format!("http://{address}"),
+        ))
+        .await
+        .expect_err("all-failed samples must not mark the path reachable");
+        server.abort();
         assert!(
             error
                 .to_string()
-                .contains("startup signed latency probe failed")
+                .contains("startup signed latency probe failed"),
+            "unexpected probe failure: {error:#}"
         );
-        server.join().expect("probe test server should finish");
     }
-
     #[test]
     fn prioritize_socket_addrs_prefers_ipv4_and_deduplicates() {
         let ipv6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 443));

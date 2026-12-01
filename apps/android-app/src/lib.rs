@@ -3356,6 +3356,7 @@ pub unsafe extern "system" fn Java_io_berrykeep_android_data_RustClientBridge_re
                 key: key.as_str(),
                 snapshot: snapshot.as_deref(),
                 version: version.as_deref(),
+                object_id: None,
                 range: RequestedRange {
                     offset,
                     length: length as u64,

@@ -28,6 +28,7 @@ pub struct ConflictResolutionResult {
     pub strategy: ConflictResolutionStrategy,
     pub conflict_reason: Option<String>,
     pub action: String,
+    /// Zero when the captured diagnostic was absent or changed during resolution.
     pub removed_conflict_rows: usize,
     pub removed_conflict_copy_files: usize,
 }
@@ -62,12 +63,68 @@ pub fn resolve_conflict_action(
     path: &str,
     strategy: ConflictResolutionStrategy,
     delete_conflict_copies_on_finish: bool,
+    review_token: Option<&str>,
 ) -> Result<ConflictResolutionResult> {
     let normalized_path = validate_user_relative_path_input(path)?;
 
+    let conflict = state_store.load_conflict(&normalized_path)?;
+    let path_state = crate::folder_agent_runtime::materialization::control_path_state(
+        state_store,
+        &normalized_path,
+    )?;
+    if path_state.unsupported
+        || conflict
+            .as_ref()
+            .is_some_and(crate::folder_agent_runtime::materialization::unsupported_conflict)
+    {
+        bail!(
+            "unsupported queued operation cannot be resolved by this version; its work and local content are retained"
+        );
+    }
+
+    if review_token.is_some()
+        && conflict
+            .as_ref()
+            .is_none_or(|row| row.reason != "queued_remote_materialization")
+    {
+        bail!("queued conflict changed; list and review it again before choosing a resolution");
+    }
+
+    if let Some(conflict) = conflict
+        .as_ref()
+        .filter(|conflict| conflict.reason == "queued_remote_materialization")
+    {
+        let expected = conflict_review_token(conflict)?
+            .ok_or_else(|| anyhow::anyhow!("unsupported queued conflict review"))?;
+        if review_token != Some(expected.as_str()) {
+            bail!("queued conflict requires its listed review token; refresh and review it again");
+        }
+        crate::folder_agent_runtime::materialization::authorize_queued_conflict(
+            state_store,
+            conflict,
+            strategy,
+            delete_conflict_copies_on_finish,
+        )?;
+        let removed_conflict_rows = state_store.remove_reviewed_conflict(conflict)?;
+        return Ok(ConflictResolutionResult {
+            path: normalized_path,
+            strategy,
+            conflict_reason: Some(conflict.reason.clone()),
+            action: "scheduled_explicit_resolution".into(),
+            removed_conflict_rows,
+            removed_conflict_copy_files: 0,
+        });
+    }
+
+    if path_state.queued_conflict {
+        bail!(
+            "a durable queued conflict requires its listed review token; refresh and review it again"
+        );
+    }
+
     match strategy {
         ConflictResolutionStrategy::KeepLocal => {
-            let removed_conflict_rows = state_store.remove_conflict(normalized_path.as_str())?;
+            let removed_conflict_rows = remove_captured_conflict(state_store, conflict.as_ref())?;
             let removed_conflict_copy_files = if delete_conflict_copies_on_finish {
                 delete_conflict_copies(root_dir, normalized_path.as_str()).unwrap_or(0)
             } else {
@@ -96,8 +153,7 @@ pub fn resolve_conflict_action(
                 ModificationPhase::Manual,
                 ModificationTriggerSource::ConflictResolution,
             );
-            let conflict = state_store
-                .load_conflict(normalized_path.as_str())?
+            let conflict = conflict
                 .with_context(|| format!("conflict not found for path={normalized_path}"))?;
 
             match conflict.reason.as_str() {
@@ -152,8 +208,7 @@ pub fn resolve_conflict_action(
                         )?;
                     }
 
-                    let removed_conflict_rows =
-                        state_store.remove_conflict(normalized_path.as_str())?;
+                    let removed_conflict_rows = state_store.remove_reviewed_conflict(&conflict)?;
                     let removed_conflict_copy_files = if delete_conflict_copies_on_finish {
                         delete_conflict_copies(root_dir, normalized_path.as_str()).unwrap_or(0)
                     } else {
@@ -203,8 +258,7 @@ pub fn resolve_conflict_action(
                     )?;
                     state_store.remove_baseline_entry(normalized_path.as_str())?;
 
-                    let removed_conflict_rows =
-                        state_store.remove_conflict(normalized_path.as_str())?;
+                    let removed_conflict_rows = state_store.remove_reviewed_conflict(&conflict)?;
                     let removed_conflict_copy_files = if delete_conflict_copies_on_finish {
                         delete_conflict_copies(root_dir, normalized_path.as_str()).unwrap_or(0)
                     } else {
@@ -224,6 +278,20 @@ pub fn resolve_conflict_action(
             }
         }
     }
+}
+
+// Absence is also a captured observation: it never authorizes deleting a row
+// published after this resolution began.
+fn remove_captured_conflict(
+    state: &StartupStateStore,
+    reviewed: Option<&crate::StoredConflict>,
+) -> Result<usize> {
+    reviewed.map_or(Ok(0), |reviewed| state.remove_reviewed_conflict(reviewed))
+}
+
+/// Opaque token for the exact queued review shown by either the CLI or UI.
+pub fn conflict_review_token(conflict: &crate::StoredConflict) -> Result<Option<String>> {
+    crate::folder_agent_runtime::materialization::queued_review_token(conflict)
 }
 
 pub fn upload_local_file(
@@ -403,14 +471,15 @@ fn file_content_hash(path: &Path) -> Result<String> {
     })
 }
 
-fn preserve_local_conflict_copy(
+pub(crate) fn preserve_local_conflict_copy(
     root_dir: &Path,
     relative_path: &str,
     local_target: &Path,
 ) -> Result<()> {
-    if !local_target.is_file() {
+    if !local_target.exists() {
         return Ok(());
     }
+    let directory = local_target.is_dir();
 
     let timestamp = current_unix_ms();
     let local_backup_dir = conflict_copy_dir(root_dir, "local", relative_path);
@@ -426,7 +495,15 @@ fn preserve_local_conflict_copy(
         .unwrap_or_else(|| "object".to_string());
     let backup_target = local_backup_dir.join(format!("{file_name}.local-conflict-{timestamp}"));
 
-    if fs::rename(local_target, &backup_target).is_err() {
+    if let Err(rename_error) = fs::rename(local_target, &backup_target) {
+        if directory {
+            return Err(rename_error).with_context(|| {
+                format!(
+                    "failed to preserve local directory {}",
+                    local_target.display()
+                )
+            });
+        }
         fs::copy(local_target, &backup_target).with_context(|| {
             format!(
                 "failed to copy local file {} to backup {}",
@@ -438,6 +515,9 @@ fn preserve_local_conflict_copy(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod review_cleanup_tests;
 
 #[cfg(test)]
 mod tests {

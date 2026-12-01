@@ -2271,6 +2271,7 @@ async fn download_object_range_bytes(request: ObjectRangeDownloadRequest) -> Res
                 key: key.as_str(),
                 snapshot: snapshot.as_deref(),
                 version: version.as_deref(),
+                object_id: None,
                 range: RequestedRange {
                     offset: start,
                     length,
@@ -3858,6 +3859,7 @@ async fn binary_stream_body(
                     key: query.key.as_str(),
                     snapshot: query.snapshot.as_deref(),
                     version: query.version.as_deref(),
+                    object_id: None,
                     range: download_range,
                 },
                 download_writer,

@@ -119,7 +119,7 @@ function createConflictCard(conflict, idx) {
   btnKeepLocal.textContent = "Keep Local";
   btnKeepLocal.disabled = !supported.has("keep-local");
   btnKeepLocal.onclick = async () => {
-    await resolveConflict(conflict.path, "keep-local");
+    await resolveConflict(conflict.path, "keep-local", conflict.review_token);
   };
 
   const btnKeepRemote = document.createElement("button");
@@ -128,7 +128,7 @@ function createConflictCard(conflict, idx) {
   btnKeepRemote.textContent = "Keep Remote";
   btnKeepRemote.disabled = !supported.has("keep-remote");
   btnKeepRemote.onclick = async () => {
-    await resolveConflict(conflict.path, "keep-remote");
+    await resolveConflict(conflict.path, "keep-remote", conflict.review_token);
   };
 
   actions.appendChild(btnKeepLocal);
@@ -208,7 +208,7 @@ async function loadConflicts() {
   }
 }
 
-async function resolveConflict(path, strategy) {
+async function resolveConflict(path, strategy, reviewToken) {
   const deleteCopies = !!toggleDeleteCopies.checked;
 
   const buttons = Array.from(list.querySelectorAll("button.btn"));
@@ -223,6 +223,7 @@ async function resolveConflict(path, strategy) {
       body: JSON.stringify({
         path,
         strategy,
+        review_token: reviewToken,
         delete_conflict_copies: deleteCopies,
       }),
     });

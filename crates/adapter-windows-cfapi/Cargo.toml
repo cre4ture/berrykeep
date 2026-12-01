@@ -9,6 +9,7 @@ authors.workspace = true
 # Only build this crate on Windows
 [target.'cfg(windows)'.dependencies]
 sync-core = { path = "../sync-core" }
+sync-agent-core = { path = "../sync-agent-core" }
 client-sdk = { path = "../client-sdk" }
 common = { path = "../common" }
 desktop-status = { path = "../desktop-status" }
@@ -29,12 +30,17 @@ windows = { version = "0.61.3", features = [
 	"Win32_Foundation",
 ] }
 windows-sys = { version = "0.61", features = [
+	"Wdk_Foundation",
+	"Wdk_Storage_FileSystem",
 	"Win32_Foundation",
 	"Win32_Graphics_Gdi",
 	"Win32_Storage_CloudFilters",
 	"Win32_Storage_FileSystem",
 	"Win32_System_CorrelationVector",
 	"Win32_System_IO",
+	"Win32_System_Ioctl",
+	"Win32_System_SystemServices",
+	"Win32_Security",
 	"Win32_System_LibraryLoader",
 	"Win32_UI_Shell",
 	"Win32_UI_WindowsAndMessaging",
@@ -46,6 +52,9 @@ tracing.workspace = true
 walkdir = "2.3"
 
 # Prevent compilation on non-Windows targets
+[target.'cfg(windows)'.dev-dependencies]
+rusqlite.workspace = true
+
 [target.'cfg(not(windows))'.dependencies]
 # No dependencies; crate will not build
 

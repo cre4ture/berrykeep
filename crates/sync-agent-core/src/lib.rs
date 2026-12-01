@@ -4,6 +4,7 @@ mod folder_agent_runtime;
 mod folder_agent_startup;
 mod folder_agent_state;
 mod folder_agent_ui;
+pub mod sync_work;
 #[cfg(test)]
 mod test_support;
 
@@ -26,13 +27,13 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use sync_core::{EntryKind, SyncSnapshot};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LocalEntryKind {
     File,
     Directory,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LocalEntryState {
     pub kind: LocalEntryKind,
     pub size_bytes: u64,
@@ -264,6 +265,8 @@ pub(crate) fn download_transfer_temp_path(root_dir: &Path, remote_key: &str) -> 
     })
 }
 
+/// Missing descendants of a replaced parent count as absent. Other metadata
+/// failures propagate so callers can retain their earlier observations.
 pub fn local_entry_state_for_path(
     root: &Path,
     relative_path: impl AsRef<str>,
@@ -276,7 +279,16 @@ pub fn local_entry_state_for_path(
     let absolute = root.join(&normalized);
     match fs::metadata(&absolute) {
         Ok(metadata) => Ok(Some(LocalEntryState::from_metadata(&metadata))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // A parent may become a file between a scan and this probe. Its old
+        // descendants are absent even though Unix reports ENOTDIR, not ENOENT.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(error)
             .with_context(|| format!("failed to read metadata for {}", absolute.display())),
     }
@@ -450,6 +462,39 @@ mod tests {
 
         assert!(index.directories.contains("docs"));
         assert!(index.files.contains("docs/readme.md"));
+    }
+
+    #[test]
+    fn local_entry_state_treats_a_replaced_parent_as_absent() {
+        let root = test_root();
+        let parent = root.join("switch");
+        fs::create_dir(&parent).unwrap();
+        fs::write(parent.join("child.txt"), b"old child").unwrap();
+        assert!(
+            local_entry_state_for_path(&root, "switch/child.txt")
+                .unwrap()
+                .is_some()
+        );
+
+        fs::remove_file(parent.join("child.txt")).unwrap();
+        fs::remove_dir(&parent).unwrap();
+        fs::write(&parent, b"user replacement").unwrap();
+        for path in ["switch/child.txt", "switch/nested/child.txt"] {
+            assert!(
+                local_entry_state_for_path(&root, path)
+                    .expect("a descendant cannot exist below a file")
+                    .is_none()
+            );
+        }
+        assert_eq!(fs::read(&parent).unwrap(), b"user replacement");
+        assert_eq!(
+            local_entry_state_for_path(&root, "switch")
+                .unwrap()
+                .unwrap()
+                .kind,
+            LocalEntryKind::File
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

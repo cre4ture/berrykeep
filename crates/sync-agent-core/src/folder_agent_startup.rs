@@ -674,7 +674,13 @@ pub fn startup_baseline_state_from_remote_index(
 ) -> LocalTreeState {
     let mut baseline = LocalTreeState::new();
 
-    for path in &remote_index.directories {
+    // A remote child proves its logical parents even when no directory markers
+    // are stored. Keep those observed directories across startup projection.
+    let mut directories = remote_index.directories.clone();
+    for path in remote_index.directories.iter().chain(&remote_index.files) {
+        directories.extend(parent_directories(path));
+    }
+    for path in &directories {
         if excluded_paths.contains(path) {
             continue;
         }

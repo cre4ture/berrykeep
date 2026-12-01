@@ -13,7 +13,6 @@ use crate::cfapi_safe_wrap::{
     create_placeholders as cf_create_placeholders, disconnect_sync_root as cf_disconnect_sync_root,
     empty_fs_metadata, execute_ack_dehydrate as cf_execute_ack_dehydrate,
     execute_transfer_data_chunk as cf_execute_transfer_data_chunk,
-    execute_transfer_data_failure as cf_execute_transfer_data_failure,
     fetch_worker_max_concurrency_from_env, string_from_pcwstr,
     unregister_sync_root as cf_unregister_sync_root,
 };
@@ -52,6 +51,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use sync_core::NamespaceMediaMetadata;
 use walkdir::WalkDir;
+mod action_report;
+mod hydration_authority;
+use action_report::ActionPlanReport;
 use widestring::U16String;
 use wincs::{
     HydrationPolicy, HydrationType, PopulationType, Registration, SecurityId, SyncRootId,
@@ -93,7 +95,7 @@ impl SyncRootRegistration {
 }
 
 pub trait Hydrator: Send + Sync + 'static {
-    fn hydrate(&self, path: &str, remote_version: &str) -> Result<Vec<u8>>;
+    fn hydrate(&self, path: &str, object_id: &str, remote_version: &str) -> Result<Vec<u8>>;
 
     fn hydrate_range_to_writer(
         &self,
@@ -106,7 +108,7 @@ pub trait Hydrator: Send + Sync + 'static {
             return Err(anyhow!("hydration canceled for {}", request.path));
         }
 
-        let payload = self.hydrate(request.path, request.remote_version)?;
+        let payload = self.hydrate(request.path, request.object_id, request.remote_version)?;
         let range_start = request.transfer_range.offset.min(payload.len() as u64);
         let range_end_exclusive = range_start
             .saturating_add(request.transfer_range.length)
@@ -153,6 +155,7 @@ pub trait Hydrator: Send + Sync + 'static {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HydrationRequest<'a> {
     pub path: &'a str,
+    pub object_id: &'a str,
     pub remote_version: &'a str,
     pub required_range: RequestedRange,
     pub transfer_range: RequestedRange,
@@ -172,20 +175,26 @@ pub struct HydrationResult {
     pub bytes_transferred: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct UploadReceipt {
     pub object_id: Option<String>,
     pub remote_version: Option<String>,
     pub in_sync_content_fingerprint: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ObjectRenameReceipt {
     pub object_id: String,
     pub remote_version: String,
 }
 
 pub trait Uploader: Send + Sync + 'static {
+    fn resolve_remote_object(
+        &self,
+        _object_id: &str,
+    ) -> Result<crate::placeholder_metadata::RemoteObjectResolution> {
+        anyhow::bail!("uploader does not support remote object resolution")
+    }
     fn upload_reader(
         &self,
         path: &str,
@@ -233,7 +242,7 @@ pub struct DemoHydrator;
 
 #[cfg(test)]
 impl Hydrator for DemoHydrator {
-    fn hydrate(&self, path: &str, remote_version: &str) -> Result<Vec<u8>> {
+    fn hydrate(&self, path: &str, _object_id: &str, remote_version: &str) -> Result<Vec<u8>> {
         Ok(
             format!("berrykeep cfapi hydration: path={path} version={remote_version}\n")
                 .into_bytes(),
@@ -331,15 +340,20 @@ fn path_matches_desired_sync_state(path: &Path, desired_state: DesiredSyncState)
 }
 
 fn path_is_cold_in_sync_placeholder(path: &Path) -> bool {
-    let placeholder_state = path_placeholder_state(path).unwrap_or(CF_PLACEHOLDER_STATE_NO_STATES);
-    if (placeholder_state & CF_PLACEHOLDER_STATE_PARTIAL) == 0 {
-        return false;
-    }
-
+    // Attribute-derived flags can be absent immediately after creation. The
+    // held metadata handle supplies the authoritative cache and in-sync facts.
     let file = match open_sync_path(path, false) {
         Ok(file) => file,
         Err(_) => return false,
     };
+    // Empty files are fully resident even when their cache counters are zero.
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(_) => return false,
+    };
+    if metadata.len() == 0 {
+        return false;
+    }
     let info = match cf_get_placeholder_standard_info(&file) {
         Ok(info) => info,
         Err(_) => return false,
@@ -443,18 +457,6 @@ impl CfapiRuntime {
             .keys()
             .cloned()
             .collect()
-    }
-
-    pub fn handle_fetch_data(
-        &self,
-        relative_path: &str,
-        hydrator: &dyn Hydrator,
-    ) -> Result<Vec<u8>> {
-        tracing::info!("handle_fetch_data: requested path={relative_path}");
-        let normalized = normalize_path(relative_path);
-        let remote_version = self.resolve_remote_version(&normalized)?;
-
-        hydrator.hydrate(&normalized, &remote_version)
     }
 
     pub fn resolve_remote_version(&self, relative_path: &str) -> Result<String> {
@@ -567,7 +569,7 @@ impl Drop for SyncRootConnection {
 
 pub(crate) struct CallbackContext {
     sync_root: PathBuf,
-    runtime: Arc<CfapiRuntime>,
+    pub(crate) namespace_fetches: Arc<crate::namespace_fetches::NamespaceFetches>,
     hydrator: Box<dyn Hydrator>,
     hydrated_once_paths: Mutex<HashSet<String>>,
     paths_by_file_id: Mutex<HashMap<i64, String>>,
@@ -1124,6 +1126,7 @@ pub fn apply_action_plan(
         allow_empty_directories,
         None,
     )
+    .into_result()
 }
 
 /// Applies a remote action plan using an inventory captured by the immediately
@@ -1136,39 +1139,53 @@ pub(crate) fn apply_action_plan_with_observed_placeholder_paths(
     provider_instance_id: uuid::Uuid,
     allow_empty_directories: bool,
     observed_placeholder_paths_by_object_id: Option<&BTreeMap<String, BTreeSet<String>>>,
+) -> ActionPlanReport {
+    let fallback;
+    let existing_placeholder_paths = match observed_placeholder_paths_by_object_id {
+        Some(observed) => observed,
+        None => {
+            fallback = local_placeholder_paths_by_object_id(root_path);
+            &fallback
+        }
+    };
+    let mut report =
+        action_report::inspect_action_plan(root_path, plan, existing_placeholder_paths);
+    let approved = CfapiActionPlan {
+        actions: plan
+            .actions
+            .iter()
+            .filter(|action| {
+                !report
+                    .refusals
+                    .contains_key(&normalize_path(action_report::action_path(action)))
+                    && !report
+                        .retry_paths
+                        .contains_key(&normalize_path(action_report::action_path(action)))
+            })
+            .cloned()
+            .collect(),
+    };
+    report.retry_error = apply_approved_action_plan(
+        root_path,
+        &approved,
+        provider_instance_id,
+        allow_empty_directories,
+        existing_placeholder_paths,
+        &mut report.retry_paths,
+    )
+    .err();
+    report
+}
+
+fn apply_approved_action_plan(
+    root_path: &Path,
+    plan: &CfapiActionPlan,
+    provider_instance_id: uuid::Uuid,
+    allow_empty_directories: bool,
+    observed_placeholder_paths: &BTreeMap<String, BTreeSet<String>>,
+    retry_paths: &mut BTreeMap<String, String>,
 ) -> Result<()> {
     std::fs::create_dir_all(root_path)?;
-    let existing_placeholder_paths = observed_placeholder_paths_by_object_id
-        .cloned()
-        .unwrap_or_else(|| local_placeholder_paths_by_object_id(root_path));
-    let mut planned_paths_by_object_id = BTreeMap::<String, BTreeSet<String>>::new();
-    for action in &plan.actions {
-        let (object_id, path) = match action {
-            CfapiAction::EnsurePlaceholder {
-                object_id: Some(object_id),
-                path,
-                ..
-            }
-            | CfapiAction::HydrateOnDemand {
-                object_id: Some(object_id),
-                path,
-                ..
-            }
-            | CfapiAction::EnsureDirectory {
-                object_id: Some(object_id),
-                path,
-                ..
-            } => (object_id.trim(), normalize_path(path)),
-            _ => continue,
-        };
-        if !object_id.is_empty() {
-            planned_paths_by_object_id
-                .entry(object_id.to_string())
-                .or_default()
-                .insert(path);
-        }
-    }
-
     struct PendingPlaceholder {
         object_id: Option<String>,
         remote_version: String,
@@ -1197,19 +1214,6 @@ pub(crate) fn apply_action_plan_with_observed_placeholder_paths(
                     .as_deref()
                     .map(str::trim)
                     .filter(|value| !value.is_empty());
-                if let Some(stable_object_id) = stable_object_id
-                    && existing_placeholder_paths
-                        .get(stable_object_id)
-                        .is_some_and(|paths| !paths.contains(&normalized_path))
-                {
-                    tracing::warn!(
-                        "apply_action_plan: object_id={} already exists at {:?}; refusing a second directory placeholder at {}",
-                        stable_object_id,
-                        existing_placeholder_paths.get(stable_object_id),
-                        normalized_path
-                    );
-                    continue;
-                }
                 // On a remote refresh, a directory without object_id is only
                 // a synthesized parent inferred from another path.  It must
                 // not independently recreate an old namespace branch from a
@@ -1220,12 +1224,7 @@ pub(crate) fn apply_action_plan_with_observed_placeholder_paths(
                     let directory_path = root_path.join(normalized_path.replace('/', "\\"));
                     let directory_existed = directory_path.exists();
                     std::fs::create_dir_all(&directory_path)?;
-                    if stable_object_id.is_some() != stable_revision.is_some() {
-                        tracing::warn!(
-                            "apply_action_plan: refusing incomplete directory identity at {}",
-                            normalized_path
-                        );
-                    } else if let (Some(stable_object_id), Some(stable_revision)) =
+                    if let (Some(stable_object_id), Some(stable_revision)) =
                         (stable_object_id, stable_revision)
                     {
                         // CFAPI does not create a placeholder when a directory is made with
@@ -1262,6 +1261,7 @@ pub(crate) fn apply_action_plan_with_observed_placeholder_paths(
                             )
                         };
                         if let Err(err) = refresh_result {
+                            retry_paths.insert(normalized_path.clone(), format!("{err:#}"));
                             tracing::info!(
                                 "apply_action_plan: failed to refresh directory identity for {}: {:#}",
                                 normalized_path,
@@ -1307,23 +1307,9 @@ pub(crate) fn apply_action_plan_with_observed_placeholder_paths(
                 if full_path.exists() {
                     continue;
                 }
-                if planned_paths_by_object_id
-                    .get(stable_object_id)
-                    .is_some_and(|paths| paths.len() != 1)
-                {
-                    tracing::warn!(
-                        "apply_action_plan: object_id={} has multiple planned paths; refusing ambiguous placeholder creation",
-                        stable_object_id
-                    );
-                    continue;
-                }
-                if let Some(existing_paths) = existing_placeholder_paths.get(stable_object_id) {
-                    tracing::warn!(
-                        "apply_action_plan: object_id={} already exists at {:?}; refusing a second placeholder at {}",
-                        stable_object_id,
-                        existing_paths,
-                        normalized
-                    );
+                // An observed object that disappeared after inventory capture
+                // needs local topology reconciliation before any recreation.
+                if observed_placeholder_paths.contains_key(stable_object_id) {
                     continue;
                 }
                 if let Some(parent) = Path::new(&normalized).parent()
@@ -1502,15 +1488,6 @@ pub(crate) fn apply_action_plan_with_observed_placeholder_paths(
                     );
                     continue;
                 };
-                if existing_placeholder_paths
-                    .get(stable_object_id)
-                    .is_some_and(|paths| paths.len() != 1 || !paths.contains(&normalize_path(path)))
-                    || planned_paths_by_object_id
-                        .get(stable_object_id)
-                        .is_some_and(|paths| paths.len() != 1)
-                {
-                    continue;
-                }
                 if let Err(err) = refresh_remote_placeholder_state(
                     root_path,
                     path,
@@ -1525,6 +1502,7 @@ pub(crate) fn apply_action_plan_with_observed_placeholder_paths(
                         remote_media: remote_media.as_ref(),
                     },
                 ) {
+                    retry_paths.insert(normalize_path(path), format!("{err:#}"));
                     tracing::info!(
                         "apply_action_plan: failed to refresh placeholder metadata for {}: {:#}",
                         path,
@@ -1543,15 +1521,6 @@ pub(crate) fn apply_action_plan_with_observed_placeholder_paths(
                 remote_media,
                 ..
             } => {
-                let full_path = root_path.join(normalize_path(path).replace('/', "\\"));
-                if path_is_cold_in_sync_placeholder(&full_path) {
-                    tracing::info!(
-                        "apply_action_plan: skipping conflict metadata refresh for cold placeholder {} state={}",
-                        path,
-                        describe_path_state(&full_path)
-                    );
-                    continue;
-                }
                 if let Err(err) = refresh_remote_conflict_identity(
                     root_path,
                     path,
@@ -1566,6 +1535,7 @@ pub(crate) fn apply_action_plan_with_observed_placeholder_paths(
                         remote_media: remote_media.as_ref(),
                     },
                 ) {
+                    retry_paths.insert(normalize_path(path), format!("{err:#}"));
                     tracing::info!(
                         "apply_action_plan: failed to refresh conflict placeholder metadata for {}: {:#}",
                         path,
@@ -2090,8 +2060,10 @@ pub fn connect_sync_root(
     });
     let upload_debounce = Arc::new(UploadDebounceState::default());
     let callback_context = Arc::new(CallbackContext {
+        namespace_fetches: crate::namespace_fetches::NamespaceFetches::for_root(
+            &registration.root_path,
+        ),
         sync_root: registration.root_path.clone(),
-        runtime,
         hydrator,
         hydrated_once_paths: Mutex::new(HashSet::new()),
         paths_by_file_id: Mutex::new(HashMap::new()),
@@ -2277,6 +2249,7 @@ pub(crate) fn handle_callback_fetch_data(
     context: &CallbackContext,
     fetch_data: FetchDataCallbackParams,
     cancel_flag: Arc<AtomicBool>,
+    admission: &crate::namespace_fetches::FetchAdmission,
 ) -> Option<ExecuteTransferDataFailureInfo> {
     let required_range: RequestedRange = RequestedRange {
         offset: fetch_data.required_file_offset.max(0) as u64,
@@ -2302,35 +2275,31 @@ pub(crate) fn handle_callback_fetch_data(
         completion_status: STATUS_CLOUD_FILE_UNSUCCESSFUL,
     });
 
-    let relative_path = match resolve_relative_path_from_callback(callback_info_ref, context) {
-        Some(path) => path,
-        None => {
-            let normalized_path = string_from_pcwstr(callback_info_ref.NormalizedPath);
-            tracing::info!(
-                "cfapi fetch-data could not resolve relative path: normalized_path='{}' file_id={}",
-                normalized_path,
+    let authority = match hydration_authority::validate(
+        &context.sync_root,
+        context.upload_worker.provider_instance_id,
+        callback_info_ref,
+        &context.namespace_fetches,
+        admission,
+    ) {
+        Ok(authority) => authority,
+        Err(error) => {
+            #[cfg(test)]
+            eprintln!(
+                "fetch authority refusal: {error:#}; path={:?} volume={} root_id={} file_id={}",
+                string_from_pcwstr(callback_info_ref.NormalizedPath),
+                callback_info_ref.VolumeSerialNumber,
+                callback_info_ref.SyncRootFileId,
                 callback_info_ref.FileId
+            );
+            tracing::info!(
+                "cfapi fetch-data deferred until physical binding reconciliation: {error:#}"
             );
             return failure_info;
         }
     };
-
-    let remote_version = match context.runtime.resolve_remote_version(&relative_path) {
-        Ok(version) => version,
-        Err(err) => {
-            tracing::info!("cfapi fetch-data missing remote version: {err}");
-            if let Err(exec_err) = execute_transfer_data_failure(
-                callback_info_ref,
-                required_range,
-                STATUS_CLOUD_FILE_UNSUCCESSFUL,
-            ) {
-                tracing::info!(
-                    "cfapi fetch-data: failed to report transfer failure for unknown remote version: {exec_err}"
-                );
-            }
-            return failure_info;
-        }
-    };
+    let relative_path = authority.path.clone();
+    let remote_version = &authority.revision;
     let request_identity = callback_request_identity(callback_info_ref);
     let request_kind = describe_fetch_data_request_kind(fetch_data.flags);
     let process_info = callback_process_log_info(callback_info_ref);
@@ -2421,7 +2390,8 @@ pub(crate) fn handle_callback_fetch_data(
         context.hydrator.hydrate_range_to_writer(
             HydrationRequest {
                 path: &relative_path,
-                remote_version: &remote_version,
+                object_id: &authority.object_id,
+                remote_version,
                 required_range,
                 transfer_range,
             },
@@ -2788,20 +2758,6 @@ fn execute_transfer_data_chunk(
     cf_execute_transfer_data_chunk(callback_info, offset, payload)
 }
 
-fn execute_transfer_data_failure(
-    callback_info: &CF_CALLBACK_INFO,
-    range: RequestedRange,
-    completion_status: NTSTATUS,
-) -> Result<()> {
-    cf_execute_transfer_data_failure(
-        callback_info,
-        ExecuteTransferDataFailureInfo {
-            range,
-            completion_status,
-        },
-    )
-}
-
 fn validate_registration(registration: &SyncRootRegistration) -> Result<()> {
     if registration.sync_root_id.trim().is_empty() {
         return Err(anyhow!("sync root id cannot be empty"));
@@ -3040,7 +2996,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_fetches_hydration_for_known_file() {
+    fn runtime_records_known_file_metadata() {
         let plan = CfapiActionPlan {
             actions: vec![CfapiAction::HydrateOnDemand {
                 object_id: None,
@@ -3055,23 +3011,16 @@ mod tests {
         };
 
         let runtime = CfapiRuntime::from_action_plan(&plan);
-        let hydrated = runtime
-            .handle_fetch_data("docs/readme.md", &DemoHydrator)
-            .expect("hydration should succeed for known file");
-
-        let payload = String::from_utf8(hydrated).expect("demo hydrator emits utf8 payload");
-        assert!(payload.contains("docs/readme.md"));
-        assert!(payload.contains("v7"));
+        assert_eq!(
+            runtime.resolve_remote_version("docs/readme.md").unwrap(),
+            "v7"
+        );
     }
 
     #[test]
     fn runtime_rejects_unknown_file() {
         let runtime = CfapiRuntime::default();
-        assert!(
-            runtime
-                .handle_fetch_data("missing.txt", &DemoHydrator)
-                .is_err()
-        );
+        assert!(runtime.resolve_remote_version("missing.txt").is_err());
     }
 
     #[test]
@@ -3090,12 +3039,10 @@ mod tests {
         };
 
         let runtime = CfapiRuntime::from_action_plan(&plan);
-        let hydrated = runtime
-            .handle_fetch_data("docs/notes.txt", &DemoHydrator)
-            .expect("path normalization should resolve equivalent separators");
-
-        let payload = String::from_utf8(hydrated).expect("demo hydrator emits utf8 payload");
-        assert!(payload.contains("docs/notes.txt"));
+        assert_eq!(
+            runtime.resolve_remote_version("docs/notes.txt").unwrap(),
+            "v3"
+        );
     }
 
     #[test]
@@ -3433,8 +3380,8 @@ mod tests {
         let upload_debounce = Arc::new(UploadDebounceState::default());
         let uploader = Arc::new(DemoUploader);
         let callback_context = CallbackContext {
+            namespace_fetches: crate::namespace_fetches::NamespaceFetches::for_root(&sync_root),
             sync_root: sync_root.clone(),
-            runtime: runtime.clone(),
             hydrator: Box::new(DemoHydrator),
             hydrated_once_paths: Mutex::new(HashSet::new()),
             paths_by_file_id: Mutex::new(HashMap::new()),
@@ -3527,8 +3474,8 @@ mod tests {
         std::fs::create_dir_all(&sync_root).expect("sync root should be created");
         let runtime = Arc::new(CfapiRuntime::default());
         let context = CallbackContext {
+            namespace_fetches: crate::namespace_fetches::NamespaceFetches::for_root(&sync_root),
             sync_root: sync_root.clone(),
-            runtime: runtime.clone(),
             hydrator: Box::new(DemoHydrator),
             hydrated_once_paths: Mutex::new(HashSet::new()),
             paths_by_file_id: Mutex::new(HashMap::new()),

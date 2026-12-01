@@ -838,6 +838,7 @@ impl Hydrator for ClientRightsEdgeIo {
                             key: path,
                             snapshot: None,
                             version: version_selector,
+                            object_id: None,
                             range: RequestedRange {
                                 offset: chunk_start,
                                 length: chunk_size,

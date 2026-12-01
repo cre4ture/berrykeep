@@ -7,8 +7,8 @@ use serde_json::json;
 use std::path::PathBuf;
 use sync_agent_core::{
     ConflictResolutionStrategy, FolderAgentRuntimeOptions, PathScope, StartupStateStore,
-    cleanup_berrykeep_part_files, delete_conflict_copies, resolve_conflict_action,
-    run_folder_agent,
+    cleanup_berrykeep_part_files, conflict_review_token, delete_conflict_copies,
+    resolve_conflict_action, run_folder_agent,
 };
 
 const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -103,7 +103,7 @@ enum ConflictCommand {
         #[arg(long, value_enum, default_value_t = ConflictListFormat::Json)]
         format: ConflictListFormat,
     },
-    /// Clear a single conflict row (optionally also deleting related local conflict-copy files).
+    /// Apply an explicit choice to a listed conflict.
     Resolve {
         /// Relative path within the agent root directory.
         path: String,
@@ -111,6 +111,9 @@ enum ConflictCommand {
         strategy: ConflictResolutionStrategy,
         #[arg(long, default_value_t = false)]
         delete_conflict_copies: bool,
+        /// Token from conflicts list, required for a queued operation.
+        #[arg(long)]
+        review_token: Option<String>,
     },
     /// Clear all persisted conflict rows.
     Clear {
@@ -213,6 +216,7 @@ fn run_conflict_command(args: &Args, command: &ConflictCommand) -> Result<()> {
             match format {
                 ConflictListFormat::Json => {
                     for conflict in conflicts {
+                        let review_token = conflict_review_token(&conflict)?;
                         let parsed_details = serde_json::from_str::<serde_json::Value>(
                             conflict.details_json.as_str(),
                         )
@@ -222,16 +226,23 @@ fn run_conflict_command(args: &Args, command: &ConflictCommand) -> Result<()> {
                             "reason": conflict.reason,
                             "created_unix_ms": conflict.created_unix_ms,
                             "details": parsed_details,
+                            "review_token": review_token,
                         });
                         println!("{}", line);
                     }
                 }
                 ConflictListFormat::Table => {
-                    println!("{:<48}  {:<28}  created_unix_ms", "path", "reason");
+                    println!(
+                        "{:<48}  {:<28}  created_unix_ms  review_token",
+                        "path", "reason"
+                    );
                     for conflict in conflicts {
                         println!(
-                            "{:<48}  {:<28}  {}",
-                            conflict.path, conflict.reason, conflict.created_unix_ms
+                            "{:<48}  {:<28}  {}  {}",
+                            conflict.path,
+                            conflict.reason,
+                            conflict.created_unix_ms,
+                            conflict_review_token(&conflict)?.as_deref().unwrap_or("-")
                         );
                     }
                 }
@@ -258,6 +269,7 @@ fn run_conflict_command(args: &Args, command: &ConflictCommand) -> Result<()> {
             path,
             strategy,
             delete_conflict_copies: delete_copies,
+            review_token,
         } => {
             let result = resolve_conflict_action(
                 &args.root_dir,
@@ -270,6 +282,7 @@ fn run_conflict_command(args: &Args, command: &ConflictCommand) -> Result<()> {
                 path.as_str(),
                 *strategy,
                 *delete_copies,
+                review_token.as_deref(),
             )?;
 
             let path = result.path.as_str();

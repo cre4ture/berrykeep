@@ -9,6 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::folder_agent_startup::StartupConflict;
 use crate::{LocalEntryKind, LocalEntryState, LocalTreeState, normalize_relative_path};
 
+mod selection;
+
 pub(crate) const FOLDER_AGENT_BASELINE_FILE_NAME: &str = "baseline.sqlite";
 pub(crate) const FOLDER_AGENT_MODIFICATION_LOG_FILE_NAME: &str = "modification-log.sqlite";
 const FOLDER_AGENT_SCOPE_FINGERPRINT_DOMAIN: &str = "berrykeep-folder-agent-profile-v1";
@@ -194,49 +196,12 @@ impl StartupStateStore {
         let connection = self.sqlite_connection()?;
         let mut statement = connection
             .prepare(
-                "SELECT path, kind, size_bytes, modified_unix_ms
+                "SELECT path, kind, size_bytes, modified_unix_ms, NULL
                  FROM baseline_entries",
             )
             .context("failed to prepare sqlite baseline query")?;
 
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            })
-            .context("failed to read sqlite baseline rows")?;
-
-        let mut state = LocalTreeState::new();
-        for row in rows {
-            let (path, kind_code, size_bytes_i64, modified_unix_ms_i64) =
-                row.context("failed to decode sqlite baseline row")?;
-
-            let kind = match kind_code {
-                0 => LocalEntryKind::File,
-                1 => LocalEntryKind::Directory,
-                _ => bail!("invalid kind code in sqlite baseline for path={path}"),
-            };
-
-            let size_bytes = u64::try_from(size_bytes_i64)
-                .with_context(|| format!("invalid size in sqlite baseline for path={path}"))?;
-            let modified_unix_ms = u128::try_from(modified_unix_ms_i64)
-                .with_context(|| format!("invalid mtime in sqlite baseline for path={path}"))?;
-
-            state.insert(
-                path,
-                LocalEntryState {
-                    kind,
-                    size_bytes,
-                    modified_unix_ms,
-                },
-            );
-        }
-
-        Ok(state)
+        Ok(selection::read_rows(&mut statement, [])?.0)
     }
 
     pub fn load_local_baseline_hashes(&self) -> Result<BTreeMap<String, String>> {
@@ -352,6 +317,29 @@ impl StartupStateStore {
         content_hash: Option<&str>,
     ) -> Result<()> {
         let connection = self.sqlite_connection()?;
+        Self::upsert_baseline_entry_on(&connection, path, entry_state, content_hash)
+    }
+
+    /// Persist a small accepted group atomically without rewriting other paths.
+    pub(crate) fn upsert_baseline_entries(&self, entries: &LocalTreeState) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut connection = self.sqlite_connection()?;
+        let tx = connection.transaction()?;
+        for (path, entry) in entries {
+            Self::upsert_baseline_entry_on(&tx, path, entry, None)?;
+        }
+        tx.commit()
+            .context("failed to commit accepted baseline entries")
+    }
+
+    fn upsert_baseline_entry_on(
+        connection: &Connection,
+        path: &str,
+        entry_state: &LocalEntryState,
+        content_hash: Option<&str>,
+    ) -> Result<()> {
         let kind_code: i64 = match entry_state.kind {
             LocalEntryKind::File => 0,
             LocalEntryKind::Directory => 1,
@@ -393,6 +381,39 @@ impl StartupStateStore {
             .with_context(|| format!("failed to delete sqlite baseline row for {path}"))?;
         Ok(())
     }
+    pub fn remove_baseline_subtree(&self, path: &str) -> Result<()> {
+        Self::remove_baseline_subtree_on(&self.sqlite_connection()?, path)
+    }
+
+    /// An accepted remote file replaces its previous baseline namespace atomically.
+    /// Keep generic upserts separate: local mutation history may still be needed.
+    pub(crate) fn replace_baseline_file(
+        &self,
+        path: &str,
+        entry: &LocalEntryState,
+        content_hash: Option<&str>,
+    ) -> Result<()> {
+        if entry.kind != LocalEntryKind::File {
+            bail!("baseline file replacement requires a file at {path}");
+        }
+        let mut connection = self.sqlite_connection()?;
+        let tx = connection.transaction()?;
+        Self::remove_baseline_subtree_on(&tx, path)?;
+        Self::upsert_baseline_entry_on(&tx, path, entry, content_hash)?;
+        tx.commit()
+            .context("failed to commit downloaded file baseline")
+    }
+
+    fn remove_baseline_subtree_on(connection: &Connection, path: &str) -> Result<()> {
+        // Literal binary ranges use the path index even for wildcard characters.
+        connection
+            .execute(
+                "DELETE FROM baseline_entries WHERE path=?1 OR (path>=?1||'/' AND path<?1||'0')",
+                [path],
+            )
+            .with_context(|| format!("failed to delete sqlite baseline subtree for {path}"))?;
+        Ok(())
+    }
 
     pub fn persist_startup_conflicts(&self, conflicts: &[StartupConflict]) -> Result<()> {
         let mut connection = self.sqlite_connection()?;
@@ -427,6 +448,11 @@ impl StartupStateStore {
 
         tx.commit()
             .context("failed to commit sqlite conflicts transaction")?;
+        Ok(())
+    }
+
+    pub fn upsert_conflict(&self, path: &str, reason: &str, details_json: &str) -> Result<()> {
+        self.sqlite_connection()?.execute("INSERT INTO conflicts(path,reason,details_json,created_unix_ms) VALUES(?1,?2,?3,?4) ON CONFLICT(path) DO UPDATE SET reason=excluded.reason,details_json=excluded.details_json,created_unix_ms=excluded.created_unix_ms WHERE conflicts.reason<>excluded.reason OR conflicts.details_json<>excluded.details_json",params![path,reason,details_json,i64::try_from(current_unix_ms()).unwrap_or(i64::MAX)])?;
         Ok(())
     }
 
@@ -494,6 +520,14 @@ impl StartupStateStore {
             .execute("DELETE FROM conflicts WHERE path = ?1", [path])
             .with_context(|| format!("failed to remove sqlite conflict row for {path}"))?;
         Ok(removed)
+    }
+
+    /// Preserve a newer conflict published while a reviewed choice was applied.
+    pub fn remove_reviewed_conflict(&self, reviewed: &StoredConflict) -> Result<usize> {
+        Ok(self.sqlite_connection()?.execute(
+            "DELETE FROM conflicts WHERE path=?1 AND reason=?2 AND details_json=?3 AND created_unix_ms=?4",
+            params![reviewed.path,reviewed.reason,reviewed.details_json,reviewed.created_unix_ms],
+        )?)
     }
 
     pub fn quarantine_corrupt(&self) -> Result<()> {
