@@ -1,6 +1,84 @@
 use super::*;
 
 #[test]
+fn duplicate_work_keys_reject_the_whole_plan_without_changing_live_work() {
+    fn desired_keys(store: &WorkStore) -> Vec<String> {
+        let connection = rusqlite::Connection::open(store.path()).unwrap();
+        let mut query = connection
+            .prepare("SELECT key FROM sync_work_desired WHERE scope='scope' ORDER BY key")
+            .unwrap();
+        query
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    }
+
+    for mode in ["append", "all", "resources", "immutable"] {
+        for duplicate_revision in [1, 2] {
+            let (_, store) = store();
+            store
+                .reconcile("scope", &[op("keep", 1), op("retire", 1)])
+                .unwrap();
+            let lease = store
+                .claim_key("scope", "keep", now_ms(), 120_000)
+                .unwrap()
+                .unwrap();
+            let progress = json!({"phase":"before"});
+            assert!(store.checkpoint(&lease, &progress).unwrap());
+            let original = store.all_work("scope").unwrap();
+            let original_status = store.status("scope").unwrap();
+            let original_desired = desired_keys(&store);
+            let work = [
+                op("new", 9),
+                op("keep", 2),
+                op("duplicate", 1),
+                op("duplicate", duplicate_revision),
+            ];
+            let result = match mode {
+                "append" => store.enqueue("scope", &work),
+                "all" => store.reconcile("scope", &work),
+                "resources" => store.reconcile_resources(
+                    "scope",
+                    &[
+                        "keep".into(),
+                        "retire".into(),
+                        "new".into(),
+                        "duplicate".into(),
+                    ],
+                    &work,
+                ),
+                "immutable" => store.enqueue_once("scope", &work).map(|_| ()),
+                _ => unreachable!(),
+            };
+            let error = result.expect_err("duplicate keys must reject the entire plan");
+            assert!(
+                error
+                    .to_string()
+                    .contains("duplicate sync work key: duplicate"),
+                "{mode}: {error:#}"
+            );
+            assert_eq!(store.all_work("scope").unwrap(), original, "{mode}");
+            assert_eq!(store.status("scope").unwrap(), original_status, "{mode}");
+            assert_eq!(desired_keys(&store), original_desired, "{mode}");
+            assert!(store.renew(&lease, now_ms(), 120_000).unwrap(), "{mode}");
+            let saved: String = rusqlite::Connection::open(store.path())
+                .unwrap()
+                .query_row(
+                    "SELECT progress FROM sync_work WHERE scope='scope' AND key='keep'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&saved).unwrap(),
+                progress
+            );
+        }
+    }
+}
+
+#[test]
 fn case_folded_protection_context_is_indexed_and_does_not_change_authority() {
     let (_, store) = store();
     let child = PlannedWork::new("opaque", "ÄBC/Child", json!({"future":true}));

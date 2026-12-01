@@ -97,6 +97,20 @@ const CLAIM_SQL:&str="SELECT w.key,w.resource,w.payload,w.dependencies,w.generat
       AND NOT EXISTS(SELECT 1 FROM sync_work_resources a WHERE a.resource=w.resource AND a.lease_until>?2)
     ORDER BY r.available_at,r.key LIMIT 1";
 
+// Validate the whole batch before changing desired membership or live leases.
+fn validate_work(work: &[PlannedWork]) -> Result<()> {
+    let mut keys = std::collections::BTreeSet::new();
+    for item in work {
+        if item.key.is_empty() || item.resource.is_empty() || item.depends_on.contains(&item.key) {
+            bail!("sync work requires a key/resource and cannot depend on itself");
+        }
+        if !keys.insert(&item.key) {
+            bail!("duplicate sync work key: {}", item.key);
+        }
+    }
+    Ok(())
+}
+
 impl WorkStore {
     /// Production side-effect executors hold exclusive OS ownership of a journal.
     /// Control connections may still read or authorize work using `open`.
@@ -203,17 +217,20 @@ impl WorkStore {
             local_changes: connection.total_changes(),
         })
     }
+    /// Append desired work. Duplicate input keys reject the entire batch.
     pub fn enqueue(&self, scope: &str, work: &[PlannedWork]) -> Result<()> {
         self.write_plan(scope, work, PlanAuthority::Append)?;
         self.maintain(now_ms())
     }
     /// Supply a complete authoritative plan, never a partial filesystem scan.
+    /// Duplicate input keys reject the entire plan before changing desired work.
     pub fn reconcile(&self, scope: &str, work: &[PlannedWork]) -> Result<()> {
         self.write_plan(scope, work, PlanAuthority::All)?;
         self.maintain(now_ms())
     }
     /// Replace desired work only for the explicitly authoritative resources.
     /// Moving a key requires authority over both its old and new resources.
+    /// Duplicate input keys reject the entire plan before changing desired work.
     pub fn reconcile_resources(
         &self,
         scope: &str,
@@ -233,6 +250,7 @@ impl WorkStore {
         work: &[PlannedWork],
         authority: PlanAuthority,
     ) -> Result<()> {
+        validate_work(work)?;
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let replace = !matches!(authority, PlanAuthority::Append);
@@ -274,12 +292,6 @@ impl WorkStore {
             PlanAuthority::Append => None,
         };
         for item in work {
-            if item.key.is_empty()
-                || item.resource.is_empty()
-                || item.depends_on.contains(&item.key)
-            {
-                bail!("sync work requires a key/resource and cannot depend on itself");
-            }
             let changed=tx.execute("INSERT INTO sync_work(scope,key,resource,payload,dependencies,folded_resource) VALUES(?1,?2,?3,?4,?5,?6)
                 ON CONFLICT(scope,key) DO UPDATE SET resource=excluded.resource,folded_resource=excluded.folded_resource,payload=excluded.payload,dependencies=excluded.dependencies,
                 generation=sync_work.generation+1,token=sync_work.token+1,state='pending',attempts=0,available_at=0,lease_until=0,error=NULL,progress=NULL,finished_at=0,conflict_nonce=NULL

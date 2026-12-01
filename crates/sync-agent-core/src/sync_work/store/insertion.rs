@@ -10,18 +10,7 @@ impl WorkStore {
     /// Other mutable scheduling APIs remain available and must not be used for an
     /// immutable intent scope. Dependency keys are interpreted within this scope.
     pub fn enqueue_once(&self, scope: &str, work: &[PlannedWork]) -> Result<Vec<String>> {
-        let mut keys = std::collections::BTreeSet::new();
-        for item in work {
-            if item.key.is_empty()
-                || item.resource.is_empty()
-                || item.depends_on.contains(&item.key)
-            {
-                bail!("sync work requires a key/resource and cannot depend on itself");
-            }
-            if !keys.insert(&item.key) {
-                bail!("duplicate immutable sync work key: {}", item.key);
-            }
-        }
+        validate_work(work)?;
         if work.is_empty() {
             return Ok(Vec::new());
         }
