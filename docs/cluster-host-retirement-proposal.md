@@ -202,7 +202,9 @@ from active membership so discovery alone cannot bypass this gate.
 
 At startup, a node with remembered peers stays pending until membership exchange
 completes. Cluster placement, peer transfers, repair, cleanup, and metadata commit
-quorum wait; local offline-first access and administrative recovery remain available.
+quorum wait; local offline-first access, client enrollment through the local public
+endpoint, and administrative recovery remain available. Bootstrap bundles retain
+that local endpoint while excluding pending remote peers.
 Retiring the last failed peers also admits a sole surviving local identity.
 
 At startup, apply locally persisted retirements before registering the local

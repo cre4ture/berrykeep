@@ -92,7 +92,9 @@ after updating this document.
 - Startup/reconnecting peers catch up before distribution. Retired local identities
   quarantine while preserving stored data and authenticated admin recovery reads.
   Unknown online software blocks creation; unknown offline peers warn and require
-  upgrade/catch-up before admission. Self/online removal is rejected.
+  upgrade/catch-up before admission. Self/online removal is rejected. Local client
+  enrollment remains available while distribution waits for membership catch-up;
+  propagation receipts do not imply that surviving data copies have been repaired.
 - Sources: `membership.rs`, `membership_service.rs`, `membership_sync.rs`, `cluster.rs`
   in `server-node-sdk`, and `docs/cluster-host-retirement-proposal.md`. Tests include
   model/persistence/API/transport regressions, four-process retirement, and UI smoke.

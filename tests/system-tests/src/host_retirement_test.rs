@@ -166,19 +166,24 @@ async fn permanent_host_retirement_survives_origin_loss_restarts_and_old_identit
         wait_for_json(&http, &format!("{}{operation_path}", bases[1]), "connected peer application", |value| value["applied_locally"] == true).await?;
         assert_host_excluded(&http, &bases[1], &ids[3], &key).await?;
 
+        // Membership acknowledgment does not imply replica repair has finished.
+        // Keep the origin until another surviving host has a durable data copy.
+        let internal_b = internal_base_url_from_public_bind(&binds[1])?;
+        wait_for_json(&mtls_a, &format!("{internal_b}/cluster/availability/subjects/local"), "surviving durable replica before origin loss", |view| {
+            view["subjects"].as_array().is_some_and(|subjects| subjects.iter().any(|subject| subject == &key))
+        }).await?;
         servers[0].stop().await?; // Catch-up can no longer depend on the origin.
         servers[2] = start_open_server_with_env_options(&binds[2], &dirs[2], &ids[2], 3, None, Some(2), &env).await?;
         wait_for_json(&http, &format!("{}{operation_path}", bases[2]), "disconnected survivor catch-up", |value| value["applied_locally"] == true).await?;
         wait_for_json(&http, &format!("{}/cluster/status", bases[2]), "survivor admission", |value| value["membership_ready"] == true).await?;
         assert_host_excluded(&http, &bases[2], &ids[3], &key).await?;
-        let recovered = http.get(format!("{}/store/{key}", bases[2])).send().await?.error_for_status()?.text().await?;
-        assert_eq!(recovered, payload);
+        // File metadata and replica repair converge independently of membership.
+        wait_for_object_payload(&http, &bases[2], &key, payload, 300).await?;
 
         // A still-valid certificate and pre-retirement data directory cannot revive the ID.
         servers[3] = start_open_server_with_env_options(&binds[3], &dirs[3], &ids[3], 3, None, Some(2), &env).await?;
         wait_for_json(&http, &format!("{}/cluster/status", bases[3]), "returned host quarantine", |value| value["local_node_retired"] == true && value["membership_ready"] == false).await?;
         assert_eq!(http.get(format!("{}/store/{key}", bases[3])).send().await?.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let internal_b = internal_base_url_from_public_bind(&binds[1])?;
         let mtls_d = mtls_client_for_node_id(&ids[3])?;
         assert_eq!(mtls_d.post(format!("{internal_b}/cluster/nodes/{}/heartbeat", ids[3])).json(&serde_json::json!({})).send().await?.status(), StatusCode::GONE);
         assert_host_excluded(&http, &bases[1], &ids[3], &key).await?;
