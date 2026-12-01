@@ -40,7 +40,6 @@ dependencies = [
  "normpath",
  "pathdiff",
  "reqwest 0.12.28",
- "rusqlite",
  "serde",
  "serde_json",
  "sync-agent-core",
