@@ -1,3 +1,4 @@
+use crate::membership::MembershipRecord;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
@@ -2940,6 +2941,19 @@ pub(crate) struct ClusterReplicasPersister {
 }
 
 #[derive(Clone)]
+pub(crate) struct MembershipPersister {
+    metadata_store: Arc<dyn MetadataStore>,
+}
+
+impl MembershipPersister {
+    pub(crate) async fn persist(&self, records: &[MembershipRecord]) -> Result<()> {
+        self.metadata_store
+            .persist_membership_records(records)
+            .await
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct ClusterNodesPersister {
     metadata_store: Arc<dyn MetadataStore>,
 }
@@ -3111,6 +3125,8 @@ trait MetadataStore: Send + Sync {
     ) -> Result<Vec<DataScrubRunRecord>>;
     async fn persist_data_scrub_run_record(&self, record: &DataScrubRunRecord) -> Result<()>;
     async fn prune_data_scrub_run_history_before(&self, finished_before_unix: u64) -> Result<()>;
+    async fn load_membership_records(&self) -> Result<Vec<MembershipRecord>>;
+    async fn persist_membership_records(&self, records: &[MembershipRecord]) -> Result<()>;
     async fn load_cluster_nodes(&self) -> Result<Vec<NodeDescriptor>>;
     async fn persist_cluster_nodes(&self, nodes: &[NodeDescriptor]) -> Result<()>;
     async fn load_cluster_replica_views(&self) -> Result<ClusterReplicaViews>;
@@ -5506,6 +5522,26 @@ impl PersistentStore {
 
     pub(crate) async fn load_cluster_replica_views(&self) -> Result<ClusterReplicaViews> {
         self.metadata_store.load_cluster_replica_views().await
+    }
+
+    pub(crate) fn membership_persister(&self) -> MembershipPersister {
+        MembershipPersister {
+            metadata_store: self.metadata_store.clone(),
+        }
+    }
+
+    pub(crate) async fn load_membership_records(&self) -> Result<Vec<MembershipRecord>> {
+        self.metadata_store.load_membership_records().await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn persist_membership_records(
+        &self,
+        records: &[MembershipRecord],
+    ) -> Result<()> {
+        self.metadata_store
+            .persist_membership_records(records)
+            .await
     }
 
     pub async fn load_cluster_nodes(&self) -> Result<Vec<NodeDescriptor>> {

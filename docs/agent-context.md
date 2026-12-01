@@ -2,6 +2,13 @@
 
 Purpose: fast bootstrap for coding sessions without replaying full tool/chat history.
 
+## Update Protocol
+
+For non-trivial changes, run `just context-refresh` and update the relevant
+section with what changed, why, quick validation, and source-of-truth files.
+Distinguish proposed behavior from implemented behavior. Run `just context-check`
+after updating this document.
+
 ## Repository snapshot
 
 - Project: `berrykeep` (Rust workspace)
@@ -74,6 +81,25 @@ Purpose: fast bootstrap for coding sessions without replaying full tool/chat his
   and rendezvous packaging remains distribution-specific.
 - `berrykeep-server-node-map-tools` carries the optional GDAL and unzip
   dependencies, keeping them out of the core Server Node package.
+
+### Cluster host retirement
+
+- Admins can permanently remove an offline host on one surviving node. The admin
+  UI confirms the full ID, reason, and potential data loss and displays propagation.
+- Immutable retirement records and receipts persist through SQLite/Turso and merge
+  by union over authenticated bounded peer exchange. Retirement overrides discovery,
+  claims, snapshots, cleanup, enrollment, and still-valid peer certificates.
+- Startup/reconnecting peers catch up before distribution. Retired local identities
+  quarantine while preserving stored data and authenticated admin recovery reads.
+  Unknown online software blocks creation; unknown offline peers warn and require
+  upgrade/catch-up before admission. Self/online removal is rejected. Local client
+  enrollment remains available while distribution waits for membership catch-up;
+  propagation receipts do not imply that surviving data copies have been repaired.
+- Sources: `membership.rs`, `membership_service.rs`, `membership_sync.rs`, `cluster.rs`
+  in `server-node-sdk`, and `docs/cluster-host-retirement-proposal.md`. Tests include
+  model/persistence/API/transport regressions, four-process retirement, and UI smoke.
+  Quick checks: `cargo test --locked -p server-node-sdk --lib retirement`,
+  `pnpm --dir web typecheck`, and `just context-check`.
 
 ### Rendezvous TLS lifecycle
 

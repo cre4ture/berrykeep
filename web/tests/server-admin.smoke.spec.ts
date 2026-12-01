@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
-import type { GalleryMapConfiguration, HostDependencyCheck } from "@berrykeep/api";
+import type { GalleryMapConfiguration, HostDependencyCheck, NodeDescriptor } from "@berrykeep/api";
 import { expect, test, type Page, type Route } from "@playwright/test";
 import {
   createInitialOverviewGalleryEntries,
@@ -16,6 +16,108 @@ import {
 } from "./store-index.mock";
 
 const API_V1_PREFIX = "/api/v1";
+
+test("permanent host removal confirms intent, retries safely, and reports propagation", async ({ page }, testInfo) => {
+  await installServerAdminMocks(page);
+  const localId = "11111111-1111-4111-8111-111111111111";
+  const peerId = "22222222-2222-4222-8222-222222222222";
+  const deadId = "33333333-3333-4333-8333-333333333333";
+  const nodes: NodeDescriptor[] = [localId, peerId, deadId].map((node_id) => ({
+    node_id,
+    hostname: node_id === deadId ? "failed-host" : node_id === localId ? "local-host" : "online-peer",
+    reachability: { relay_required: false },
+    capabilities: { public_api: true, peer_api: true, relay_tunnel: false },
+    labels: {}, capacity_bytes: 1000, free_bytes: 500, last_heartbeat_unix: 1_900_000_000,
+    status: node_id === deadId ? "offline" : "online"
+  }));
+  let removed = false;
+  let propagated = false;
+  let incompatibleOnlinePeer = true;
+  const requests: Array<{ confirm_node_id: string; reason: string; idempotency_key: string }> = [];
+  const operation = () => ({
+    retirement: {
+      schema_version: 1, retirement_id: "44444444-4444-4444-8444-444444444444",
+      cluster_id: "55555555-5555-4555-8555-555555555555", target_node_id: deadId,
+      initiated_by_node_id: localId, hostname: "failed-host", actor: "local-admin",
+      reason: "Hardware permanently lost", created_at_unix: 1_900_000_100
+    },
+    applied_locally: true, applied_nodes: propagated ? [localId, peerId] : [localId],
+    pending_nodes: propagated ? [] : [peerId], replication_factor: 3, eligible_nodes: 2,
+    policy_capacity_sufficient: false, policy_warnings: ["2 online hosts remain for replication factor 3"]
+  });
+  await page.route(`**${apiV1("/cluster/status")}`, (route) => json(route, {
+    local_node_id: localId, total_nodes: removed ? 2 : 3, online_nodes: 1,
+    pending_membership_nodes: [peerId],
+    offline_nodes: removed ? 1 : 2,
+    policy: { replication_factor: 3, min_distinct_labels: {}, accepted_over_replication_items: 0 }
+  }));
+  await page.route(`**${apiV1("/cluster/nodes")}`, (route) => json(route, nodes.filter((node) => !removed || node.node_id !== deadId)));
+  await page.route(`**${apiV1(`/auth/cluster/nodes/${deadId}/retirement-preflight`)}`, (route) => json(route, {
+    node: nodes[2], known_subjects: 12, subjects_without_another_online_source: 3,
+    blockers: incompatibleOnlinePeer ? ["Online peer must upgrade before removal"] : [],
+    compatibility_warnings: ["Offline peer must upgrade and synchronize before rejoining"],
+    remaining_online_nodes: 2, replication_factor: 3,
+    policy_warnings: ["2 online hosts remain for replication factor 3"]
+  }));
+  await page.route(`**${apiV1("/auth/cluster/retirements")}`, (route) => json(route, removed ? [operation()] : []));
+  await page.route(`**${apiV1(`/auth/cluster/nodes/${deadId}/retire`)}`, async (route) => {
+    requests.push(route.request().postDataJSON());
+    if (requests.length === 1) {
+      await route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ error: "Temporary membership write failure" }) });
+      return;
+    }
+    removed = true;
+    await route.fulfill({ status: 202, contentType: "application/json", body: JSON.stringify(operation()) });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Unlock server-admin" }).click();
+  await page.getByLabel("Admin password").fill("hunter2-harder");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByText("signed in", { exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
+  await expect(page.getByRole("row").filter({ hasText: localId }).getByRole("button", { name: "Remove host" })).toBeDisabled();
+  await expect(page.getByRole("row").filter({ hasText: peerId }).getByRole("button", { name: "Remove host" })).toBeDisabled();
+  await expect(page.getByRole("row").filter({ hasText: peerId }).getByText("Awaiting membership", { exact: true })).toBeVisible();
+  const deadRow = page.getByRole("row").filter({ hasText: deadId });
+  await deadRow.getByRole("button", { name: "Remove host" }).click();
+  const dialog = page.getByRole("dialog", { name: "Permanently remove host" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByText("2 online hosts remain for replication factor 3")).toBeVisible();
+  const confirm = dialog.getByRole("button", { name: "Permanently remove host", exact: true });
+  await expect(confirm).toBeDisabled();
+  await page.setViewportSize({ width: 375, height: 812 });
+  await dialog.getByLabel("Reason for removal").fill("Hardware permanently lost");
+  await dialog.getByLabel("Confirm node ID").fill(deadId);
+  await expect(confirm).toBeDisabled();
+  await dialog.getByRole("checkbox").check();
+  await expect(dialog.getByText("Online peer must upgrade before removal")).toBeVisible();
+  await expect(confirm).toBeDisabled();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  incompatibleOnlinePeer = false;
+  await deadRow.getByRole("button", { name: "Remove host" }).click();
+  await expect(dialog.getByText("Online peer must upgrade before removal")).toHaveCount(0);
+  await expect(dialog.getByText("Offline peer must upgrade and synchronize before rejoining")).toBeVisible();
+  await dialog.getByLabel("Reason for removal").fill("Hardware permanently lost");
+  await dialog.getByLabel("Confirm node ID").fill(deadId);
+  await dialog.getByRole("checkbox").check();
+  await expect(confirm).toBeEnabled();
+  await confirm.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: testInfo.outputPath("host-retirement-dialog.png") });
+  await confirm.click();
+  await expect(dialog.getByText("Temporary membership write failure")).toBeVisible();
+  await confirm.click();
+  await expect(dialog).toHaveCount(0);
+  expect(requests).toHaveLength(2);
+  expect(requests[0]).toEqual(requests[1]);
+  expect(requests[0].confirm_node_id).toBe(deadId);
+  expect(requests[0].idempotency_key).toMatch(/^[0-9a-f-]{36}$/);
+  await expect(deadRow).toHaveCount(0);
+  await expect(page.getByText("1 peer pending")).toBeVisible();
+  propagated = true;
+  await expect(page.getByText("All locally known peers acknowledged")).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText("Replica repair runs separately.", { exact: false })).toBeVisible();
+});
 
 function apiV1(path: string): string {
   return `${API_V1_PREFIX}${path}`;
@@ -2689,6 +2791,10 @@ async function installServerAdminMocks(
         });
         return;
       }
+    }
+
+    if (pathname === apiV1("/auth/cluster/retirements") && method === "GET") {
+      return json(route, []);
     }
 
     if (pathname === apiV1("/auth/maps/config") && method === "GET") {

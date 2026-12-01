@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use super::content_recovery::ContentRepairTask;
 use crate::cluster::NodeDescriptor;
+use crate::membership::MembershipRecord;
 #[cfg(test)]
 use crate::operations::{OperationPriority, OperationProgress};
 use crate::operations::{OperationResultChunk, OperationRun, OperationRunStatus};
@@ -3398,6 +3399,46 @@ impl MetadataStore for SqliteMetadataStore {
         .await
     }
 
+    async fn load_membership_records(&self) -> Result<Vec<MembershipRecord>> {
+        self.read(|db| {
+            let mut stmt = db.prepare(
+                "SELECT record_id, record_json FROM cluster_membership_records ORDER BY record_id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?;
+            rows.map(|row| {
+                let (key, bytes) = row?;
+                let record: MembershipRecord = serde_json::from_slice(&bytes)?;
+                anyhow::ensure!(record.key() == key, "membership record key mismatch");
+                Ok(record)
+            })
+            .collect()
+        })
+        .await
+    }
+
+    async fn persist_membership_records(&self, records: &[MembershipRecord]) -> Result<()> {
+        let records = records.to_vec();
+        self.write_tx(move |db| {
+            for record in records {
+                let key = record.key();
+                let existing: Option<Vec<u8>> = db.query_row(
+                    "SELECT record_json FROM cluster_membership_records WHERE record_id = ?1",
+                    [&key], |row| row.get(0),
+                ).optional()?;
+                if let Some(bytes) = existing {
+                    let existing: MembershipRecord = serde_json::from_slice(&bytes)?;
+                    anyhow::ensure!(existing == record, "conflicting membership record {key}");
+                } else {
+                    db.execute("INSERT INTO cluster_membership_records (record_id, record_json) VALUES (?1, ?2)",
+                        params![key, serde_json::to_vec(&record)?])?;
+                }
+            }
+            Ok(())
+        }).await
+    }
+
     async fn load_cluster_nodes(&self) -> Result<Vec<NodeDescriptor>> {
         self.read(|db| {
             let mut stmt = db.prepare(
@@ -5636,6 +5677,11 @@ fn init_metadata_db(db: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS data_scrub_run_history (
             run_id TEXT PRIMARY KEY,
             finished_at_unix INTEGER NOT NULL,
+            record_json BLOB NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS cluster_membership_records (
+            record_id TEXT PRIMARY KEY,
             record_json BLOB NOT NULL
         );
 
