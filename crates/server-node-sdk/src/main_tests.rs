@@ -21130,6 +21130,7 @@ async fn retirement_api_rejects_online_self_unknown_and_unsupported_survivors() 
         cluster.import_nodes(vec![descriptor.clone()]);
         descriptor.node_id = survivor;
         cluster.register_node(descriptor);
+        cluster.require_membership_sync(survivor);
     }
     let request = super::membership_service::RetireRequest {
         reason: "Lost".into(),
@@ -21141,6 +21142,86 @@ async fn retirement_api_rejects_online_self_unknown_and_unsupported_survivors() 
         .unwrap_err();
     assert_eq!(error.status, StatusCode::CONFLICT);
     assert!(error.message.contains("support"));
+    cleanup_test_state(&state).await;
+}
+
+#[tokio::test]
+async fn retirement_cannot_remove_a_healthy_survivor_waiting_for_membership_receipts() {
+    let state = build_test_state(2, false, MainTestBackend::Sqlite).await;
+    let peer = state
+        .cluster
+        .lock()
+        .await
+        .list_nodes()
+        .into_iter()
+        .find(|node| node.node_id != state.node_id)
+        .unwrap()
+        .node_id;
+    super::membership_service::apply_records(
+        &state,
+        &[super::membership::MembershipRecord::Supports {
+            cluster_id: state.cluster_id,
+            node_id: peer,
+            protocol_version: super::membership::PROTOCOL_VERSION,
+        }],
+    )
+    .await
+    .unwrap();
+    let dead = NodeId::new_v4();
+    {
+        let mut cluster = state.cluster.lock().await;
+        let mut descriptor = cluster.list_nodes()[0].clone();
+        descriptor.node_id = dead;
+        descriptor.status = cluster::NodeStatus::Offline;
+        cluster.import_nodes(vec![descriptor]);
+    }
+    for (target, expected_success) in [(dead, true), (peer, false)] {
+        let result = super::membership_service::create_retirement(
+            &state,
+            target,
+            &super::membership_service::RetireRequest {
+                reason: "Permanently failed".into(),
+                confirm_node_id: target,
+                idempotency_key: uuid::Uuid::new_v4(),
+            },
+            "admin",
+        )
+        .await;
+        if expected_success {
+            result.unwrap();
+            // A refused, authenticated heartbeat still proves the pending peer is alive.
+            let mut cluster = state.cluster.lock().await;
+            let mut descriptor = cluster
+                .peer_candidates()
+                .into_iter()
+                .find(|node| node.node_id == peer)
+                .unwrap();
+            descriptor.last_heartbeat_unix = 0;
+            descriptor.status = cluster::NodeStatus::Offline;
+            cluster.import_nodes(vec![descriptor]);
+            drop(cluster);
+            assert_eq!(
+                super::membership_sync::authorize_peer(
+                    &state,
+                    &super::InternalCaller {
+                        cluster_id: state.cluster_id,
+                        node_id: peer
+                    },
+                    "POST",
+                    "/cluster/nodes/heartbeat"
+                )
+                .await,
+                Err(StatusCode::CONFLICT)
+            );
+        } else {
+            assert_eq!(result.unwrap_err().status, StatusCode::CONFLICT);
+        }
+    }
+    assert!(
+        state.cluster.lock().await.node(peer).is_none(),
+        "peer is still awaiting membership catch-up"
+    );
+    assert!(!state.cluster.lock().await.is_retired(peer));
     cleanup_test_state(&state).await;
 }
 

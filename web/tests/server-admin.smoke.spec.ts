@@ -46,8 +46,9 @@ test("permanent host removal confirms intent, retries safely, and reports propag
     policy_capacity_sufficient: false, policy_warnings: ["2 online hosts remain for replication factor 3"]
   });
   await page.route(`**${apiV1("/cluster/status")}`, (route) => json(route, {
-    local_node_id: localId, total_nodes: removed ? 2 : 3, online_nodes: 2,
-    offline_nodes: removed ? 0 : 1,
+    local_node_id: localId, total_nodes: removed ? 2 : 3, online_nodes: 1,
+    pending_membership_nodes: [peerId],
+    offline_nodes: removed ? 1 : 2,
     policy: { replication_factor: 3, min_distinct_labels: {}, accepted_over_replication_items: 0 }
   }));
   await page.route(`**${apiV1("/cluster/nodes")}`, (route) => json(route, nodes.filter((node) => !removed || node.node_id !== deadId)));
@@ -77,6 +78,7 @@ test("permanent host removal confirms intent, retries safely, and reports propag
   await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
   await expect(page.getByRole("row").filter({ hasText: localId }).getByRole("button", { name: "Remove host" })).toBeDisabled();
   await expect(page.getByRole("row").filter({ hasText: peerId }).getByRole("button", { name: "Remove host" })).toBeDisabled();
+  await expect(page.getByRole("row").filter({ hasText: peerId }).getByText("Awaiting membership", { exact: true })).toBeVisible();
   const deadRow = page.getByRole("row").filter({ hasText: deadId });
   await deadRow.getByRole("button", { name: "Remove host" }).click();
   const dialog = page.getByRole("dialog", { name: "Permanently remove host" });

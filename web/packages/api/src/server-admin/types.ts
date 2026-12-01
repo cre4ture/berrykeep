@@ -243,6 +243,7 @@ export type ClusterSummary = {
   local_node_id: string;
   local_node_retired?: boolean;
   membership_ready?: boolean;
+  pending_membership_nodes?: string[];
   total_nodes: number;
   online_nodes: number;
   offline_nodes: number;

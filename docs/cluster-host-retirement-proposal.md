@@ -200,11 +200,23 @@ restricted authenticated bootstrap exchange to obtain membership state; ordinary
 peer operations still require admission. Keep connection candidates separate
 from active membership so discovery alone cannot bypass this gate.
 
+Health and membership admission are independent. Pending hosts retain their
+observed heartbeat status; `pending_membership_nodes` in the cluster summary
+identifies hosts awaiting admission separately. Authenticated peer activity
+refreshes liveness even when admission refuses the requested operation. A live
+pending host cannot be permanently removed. Summary `online_nodes` counts
+admitted online hosts; the legacy `offline_nodes` count also includes pending
+hosts, shown in the UI as “Offline or pending”.
+
 At startup, a node with remembered peers stays pending until membership exchange
 completes. Cluster placement, peer transfers, repair, cleanup, and metadata commit
 quorum wait; local offline-first access, client enrollment through the local public
 endpoint, and administrative recovery remain available. Bootstrap bundles retain
 that local endpoint while excluding pending remote peers.
+An empty local ledger is insufficient to self-admit: a restored backup can predate
+the first retirement. Timeout-based self-admission would let an old identity resume
+distribution without learning its removal. Distribution therefore waits for a
+successful peer exchange, while the local client and admin surfaces stay usable.
 Retiring the last failed peers also admits a sole surviving local identity.
 
 At startup, apply locally persisted retirements before registering the local

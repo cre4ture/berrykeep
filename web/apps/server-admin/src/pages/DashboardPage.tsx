@@ -373,13 +373,13 @@ export function DashboardPage() {
               : clusterSummaryLoading
                 ? <Loader size="sm" />
                 : "unknown",
-            hint: "Online / total nodes",
+            hint: "Admitted online / total nodes",
             testId: "dashboard-cluster-nodes-card"
           },
           {
-            label: "Offline Nodes",
+            label: "Offline or pending",
             value: clusterSummary ? clusterSummary.offline_nodes : clusterSummaryLoading ? <Loader size="sm" /> : "unknown",
-            hint: "Detected from cluster heartbeats"
+            hint: "Heartbeats and membership admission"
           },
           {
             label: "Replication Factor",
@@ -1032,9 +1032,12 @@ export function DashboardPage() {
                           <Table.Td>{node.hostname ?? "unknown"}</Table.Td>
                           <Table.Td><Code>{node.software_version ?? "unknown"}</Code></Table.Td>
                           <Table.Td>
-                            <Badge color={node.status === "online" ? berrykeepPrimaryColor : "gray"} variant="light">
-                              {node.status}
-                            </Badge>
+                            <Group gap="xs" wrap="wrap">
+                              <Badge color={node.status === "online" ? berrykeepPrimaryColor : "gray"} variant="light">
+                                {node.status}
+                              </Badge>
+                              {clusterSummary?.pending_membership_nodes?.includes(node.node_id) ? <Badge color="blue" variant="light">Awaiting membership</Badge> : null}
+                            </Group>
                           </Table.Td>
                           <Table.Td>
                             {node.reachability.relay_required

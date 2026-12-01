@@ -232,6 +232,8 @@ pub struct ClusterSummary {
     pub local_node_id: NodeId,
     pub local_node_retired: bool,
     pub membership_ready: bool,
+    #[serde(default)]
+    pub pending_membership_nodes: Vec<NodeId>,
     pub total_nodes: usize,
     pub online_nodes: usize,
     pub offline_nodes: usize,
@@ -365,7 +367,6 @@ impl ClusterService {
                         .unwrap_or_else(|err| err.into_inner())
                         .is_empty()))
         {
-            descriptor.status = NodeStatus::Offline;
             self.pending_nodes.insert(descriptor.node_id, descriptor);
         } else {
             self.pending_nodes.remove(&descriptor.node_id);
@@ -414,8 +415,7 @@ impl ClusterService {
     }
 
     pub fn require_membership_sync(&mut self, node_id: NodeId) {
-        if let Some(mut node) = self.nodes.remove(&node_id) {
-            node.status = NodeStatus::Offline;
+        if let Some(node) = self.nodes.remove(&node_id) {
             self.pending_nodes.insert(node_id, node);
         }
     }
@@ -512,7 +512,11 @@ impl ClusterService {
         labels: Option<HashMap<String, String>>,
         software_version: Option<String>,
     ) -> bool {
-        if let Some(node) = self.nodes.get_mut(&node_id) {
+        if let Some(node) = self
+            .nodes
+            .get_mut(&node_id)
+            .or_else(|| self.pending_nodes.get_mut(&node_id))
+        {
             node.last_heartbeat_unix = unix_ts();
             node.status = NodeStatus::Online;
             if let Some(free) = free_bytes {
@@ -589,10 +593,13 @@ impl ClusterService {
             .filter(|node| node.status == NodeStatus::Online)
             .count();
 
+        let mut pending_membership_nodes: Vec<_> = self.pending_nodes.keys().copied().collect();
+        pending_membership_nodes.sort();
         ClusterSummary {
             local_node_id: self.local_node,
             local_node_retired: self.is_retired(self.local_node),
             membership_ready: self.membership_ready(),
+            pending_membership_nodes,
             total_nodes: self.nodes.len() + self.pending_nodes.len(),
             online_nodes,
             offline_nodes: (self.nodes.len() + self.pending_nodes.len())
@@ -631,7 +638,11 @@ impl ClusterService {
         let now = unix_ts();
         let mut changed_to_offline = false;
 
-        for node in self.nodes.values_mut() {
+        for node in self
+            .nodes
+            .values_mut()
+            .chain(self.pending_nodes.values_mut())
+        {
             if node.node_id == self.local_node {
                 node.status = NodeStatus::Online;
                 continue;
@@ -2355,6 +2366,39 @@ mod tests {
         );
         svc.mark_membership_synced(peer);
         assert!(svc.placement_for_key("file").selected_nodes.contains(&peer));
+    }
+
+    #[test]
+    fn retirement_pending_membership_preserves_liveness_without_admitting_the_peer() {
+        let local = NodeId::new_v4();
+        let peer = NodeId::new_v4();
+        let mut svc = ClusterService::new(local, ReplicationPolicy::default(), 60);
+        svc.register_node(mk_node(local, "dc", "rack-a", 100));
+        svc.register_node(mk_node(peer, "dc", "rack-b", 100));
+        svc.require_membership_sync(peer);
+        assert!(svc.node(peer).is_none());
+        assert_eq!(
+            svc.peer_candidates()
+                .into_iter()
+                .find(|node| node.node_id == peer)
+                .unwrap()
+                .status,
+            NodeStatus::Online
+        );
+        svc.pending_nodes
+            .get_mut(&peer)
+            .unwrap()
+            .last_heartbeat_unix = 0;
+        assert!(svc.update_health_and_detect_offline_transition());
+        assert_eq!(svc.pending_nodes[&peer].status, NodeStatus::Offline);
+        assert!(svc.touch_heartbeat(peer, None, None, None, None, None));
+        assert_eq!(svc.pending_nodes[&peer].status, NodeStatus::Online);
+        assert!(
+            svc.node(peer).is_none(),
+            "a heartbeat must not bypass membership admission"
+        );
+        assert!(!svc.placement_for_key("file").selected_nodes.contains(&peer));
+        assert!(!svc.has_metadata_commit_quorum());
     }
 
     #[test]

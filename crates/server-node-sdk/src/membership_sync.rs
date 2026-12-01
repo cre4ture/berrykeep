@@ -56,7 +56,10 @@ pub(crate) async fn authorize_peer(
     }
     let exchange = is_membership_exchange(path);
     let (local_retired, local_ready, caller_retired, admitted) = {
-        let cluster = state.cluster.lock().await;
+        let mut cluster = state.cluster.lock().await;
+        // The cluster-bound transport identity proves liveness even when admission
+        // refuses this operation. Updating health must never admit a pending peer.
+        cluster.touch_heartbeat(caller.node_id, None, None, None, None, None);
         (
             cluster.is_retired(state.node_id),
             cluster.membership_ready(),
