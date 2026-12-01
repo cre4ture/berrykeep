@@ -29,6 +29,9 @@ use tokio::fs;
 use tokio::sync::Mutex;
 use tokio_rustls::TlsConnector;
 
+#[path = "membership_sync_tests.rs"]
+mod membership_sync_tests;
+
 #[test]
 fn direct_quic_relay_urls_are_trimmed_and_deduplicated() {
     assert_eq!(
@@ -8376,6 +8379,53 @@ async fn issue_bootstrap_bundle_keeps_cluster_endpoints_when_client_auth_is_requ
         vec!["http://127.0.0.1:39080", "http://127.0.0.1:9"]
     );
 
+    cleanup_test_state(&state).await;
+}
+
+#[tokio::test]
+async fn bootstrap_bundle_keeps_local_enrollment_endpoint_while_membership_is_pending() {
+    let state = build_test_state(2, false, MainTestBackend::Sqlite).await;
+    let remote_node_id = {
+        let mut cluster = state.cluster.lock().await;
+        let remote = cluster
+            .list_nodes()
+            .into_iter()
+            .find(|node| node.node_id != state.node_id)
+            .unwrap()
+            .node_id;
+        cluster.require_membership_sync(state.node_id);
+        cluster.require_membership_sync(remote);
+        remote
+    };
+    let (bootstrap, _) = super::issue_client_bootstrap_impl(
+        &state,
+        super::PairingTokenIssueRequest {
+            label: Some("offline-first enrollment".into()),
+            expires_in_secs: Some(600),
+            preferred_rendezvous_url: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        bootstrap
+            .direct_endpoints
+            .iter()
+            .any(|endpoint| endpoint.node_id == Some(state.node_id)),
+        "membership catch-up must not hide this node's local enrollment endpoint"
+    );
+    assert!(
+        bootstrap
+            .direct_endpoints
+            .iter()
+            .all(|endpoint| endpoint.node_id != Some(remote_node_id)),
+        "a pending peer must not be advertised as an admitted cluster endpoint"
+    );
+    let cluster = state.cluster.lock().await;
+    assert!(!cluster.membership_ready());
+    assert!(!cluster.has_metadata_commit_quorum());
+    assert!(cluster.placement_for_key("file").selected_nodes.is_empty());
+    drop(cluster);
     cleanup_test_state(&state).await;
 }
 
@@ -20771,9 +20821,13 @@ async fn build_test_state(
     }
 
     let (namespace_change_tx, _) = tokio::sync::watch::channel(0);
+    let cluster_id = uuid::Uuid::now_v7();
     let state = ServerState {
+        membership: super::membership_service::MembershipRuntime::new(
+            super::membership::MembershipState::new(cluster_id),
+        ),
         managed_paths: super::ManagedPaths::from_data_dir(root.clone()),
-        cluster_id: uuid::Uuid::now_v7(),
+        cluster_id,
         node_id: local_node_id,
         node_hostname: None,
         store: store.clone(),
@@ -20979,6 +21033,422 @@ async fn build_test_state(
     }
 
     state
+}
+
+#[tokio::test]
+async fn retirement_api_persists_before_ack_and_rejects_conflicting_retries() {
+    let mut state = build_test_state(1, false, MainTestBackend::Sqlite).await;
+    let dead = NodeId::new_v4();
+    {
+        let mut cluster = state.cluster.lock().await;
+        let mut descriptor = cluster.list_nodes()[0].clone();
+        descriptor.node_id = dead;
+        descriptor.status = cluster::NodeStatus::Offline;
+        cluster.import_nodes(vec![descriptor]);
+        cluster.note_replica("only-copy@v1", dead);
+    }
+    let request = super::membership_service::RetireRequest {
+        reason: "Machine permanently lost".into(),
+        confirm_node_id: dead,
+        idempotency_key: uuid::Uuid::new_v4(),
+    };
+    let result = super::membership_service::create_retirement(&state, dead, &request, "test-admin")
+        .await
+        .unwrap();
+    assert!(result.applied_locally);
+    assert!(result.pending_nodes.is_empty());
+    assert!(state.cluster.lock().await.is_retired(dead));
+    let records = super::read_store(&state, "test.retirement.persisted")
+        .await
+        .load_membership_records()
+        .await
+        .unwrap();
+    let mut durable = super::membership::MembershipState::new(state.cluster_id);
+    durable.merge(&records).unwrap();
+    assert!(durable.retired_nodes().contains(&dead));
+    let retry = super::membership_service::create_retirement(&state, dead, &request, "test-admin")
+        .await
+        .unwrap();
+    assert_eq!(
+        result.retirement.retirement_id,
+        retry.retirement.retirement_id
+    );
+    let mut conflict = request;
+    conflict.reason = "Different intent".into();
+    assert_eq!(
+        super::membership_service::create_retirement(&state, dead, &conflict, "test-admin")
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::CONFLICT
+    );
+    // A view containing an imported record without our receipt must not claim local application.
+    let mut unreceipted = super::membership::MembershipState::new(state.cluster_id);
+    unreceipted
+        .merge(&[super::membership::MembershipRecord::Retirement(
+            result.retirement.clone(),
+        )])
+        .unwrap();
+    *state.membership.state.lock().await = unreceipted;
+    state.access.admin_control.admin_token = Some("receipt-status-admin".into());
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-berrykeep-admin-token",
+        "receipt-status-admin".parse().unwrap(),
+    );
+    let response = super::membership_service::retirement_status(
+        State(state.clone()),
+        headers,
+        Path(result.retirement.retirement_id),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status["applied_locally"], false);
+    assert!(
+        !status["applied_nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node == &state.node_id.to_string())
+    );
+    cleanup_test_state(&state).await;
+}
+
+#[tokio::test]
+async fn retirement_api_rejects_online_self_unknown_and_unsupported_survivors() {
+    let state = build_test_state(1, false, MainTestBackend::Sqlite).await;
+    for target in [state.node_id, NodeId::new_v4()] {
+        let request = super::membership_service::RetireRequest {
+            reason: "Permanent removal".into(),
+            confirm_node_id: target,
+            idempotency_key: uuid::Uuid::new_v4(),
+        };
+        let error = super::membership_service::create_retirement(&state, target, &request, "admin")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.status,
+            if target == state.node_id {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::NOT_FOUND
+            }
+        );
+    }
+    let (dead, survivor) = (NodeId::new_v4(), NodeId::new_v4());
+    {
+        let mut cluster = state.cluster.lock().await;
+        let mut descriptor = cluster.list_nodes()[0].clone();
+        descriptor.node_id = dead;
+        cluster.register_node(descriptor.clone());
+        let request = super::membership_service::RetireRequest {
+            reason: "Lost".into(),
+            confirm_node_id: dead,
+            idempotency_key: uuid::Uuid::new_v4(),
+        };
+        drop(cluster);
+        assert_eq!(
+            super::membership_service::create_retirement(&state, dead, &request, "admin")
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::CONFLICT
+        );
+        descriptor.status = cluster::NodeStatus::Offline;
+        let mut cluster = state.cluster.lock().await;
+        cluster.import_nodes(vec![descriptor.clone()]);
+        descriptor.node_id = survivor;
+        cluster.register_node(descriptor);
+        cluster.require_membership_sync(survivor);
+    }
+    let request = super::membership_service::RetireRequest {
+        reason: "Lost".into(),
+        confirm_node_id: dead,
+        idempotency_key: uuid::Uuid::new_v4(),
+    };
+    let error = super::membership_service::create_retirement(&state, dead, &request, "admin")
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, StatusCode::CONFLICT);
+    assert!(error.message.contains("support"));
+    cleanup_test_state(&state).await;
+}
+
+#[tokio::test]
+async fn retirement_cannot_remove_a_healthy_survivor_waiting_for_membership_receipts() {
+    let state = build_test_state(2, false, MainTestBackend::Sqlite).await;
+    let peer = state
+        .cluster
+        .lock()
+        .await
+        .list_nodes()
+        .into_iter()
+        .find(|node| node.node_id != state.node_id)
+        .unwrap()
+        .node_id;
+    super::membership_service::apply_records(
+        &state,
+        &[super::membership::MembershipRecord::Supports {
+            cluster_id: state.cluster_id,
+            node_id: peer,
+            protocol_version: super::membership::PROTOCOL_VERSION,
+        }],
+    )
+    .await
+    .unwrap();
+    let dead = NodeId::new_v4();
+    {
+        let mut cluster = state.cluster.lock().await;
+        let mut descriptor = cluster.list_nodes()[0].clone();
+        descriptor.node_id = dead;
+        descriptor.status = cluster::NodeStatus::Offline;
+        cluster.import_nodes(vec![descriptor]);
+    }
+    for (target, expected_success) in [(dead, true), (peer, false)] {
+        let result = super::membership_service::create_retirement(
+            &state,
+            target,
+            &super::membership_service::RetireRequest {
+                reason: "Permanently failed".into(),
+                confirm_node_id: target,
+                idempotency_key: uuid::Uuid::new_v4(),
+            },
+            "admin",
+        )
+        .await;
+        if expected_success {
+            result.unwrap();
+            // A refused, authenticated heartbeat still proves the pending peer is alive.
+            let mut cluster = state.cluster.lock().await;
+            let mut descriptor = cluster
+                .peer_candidates()
+                .into_iter()
+                .find(|node| node.node_id == peer)
+                .unwrap();
+            descriptor.last_heartbeat_unix = 0;
+            descriptor.status = cluster::NodeStatus::Offline;
+            cluster.import_nodes(vec![descriptor]);
+            drop(cluster);
+            assert_eq!(
+                super::membership_sync::authorize_peer(
+                    &state,
+                    &super::InternalCaller {
+                        cluster_id: state.cluster_id,
+                        node_id: peer
+                    },
+                    "POST",
+                    "/cluster/nodes/heartbeat"
+                )
+                .await,
+                Err(StatusCode::CONFLICT)
+            );
+        } else {
+            assert_eq!(result.unwrap_err().status, StatusCode::CONFLICT);
+        }
+    }
+    assert!(
+        state.cluster.lock().await.node(peer).is_none(),
+        "peer is still awaiting membership catch-up"
+    );
+    assert!(!state.cluster.lock().await.is_retired(peer));
+    cleanup_test_state(&state).await;
+}
+
+#[tokio::test]
+async fn retirement_allows_multiple_unknown_offline_hosts_without_deadlocking_recovery() {
+    let mut state = build_test_state(1, false, MainTestBackend::Sqlite).await;
+    state.access.admin_control.admin_token = Some("recovery-admin".into());
+    let targets = [NodeId::new_v4(), NodeId::new_v4()];
+    {
+        let mut cluster = state.cluster.lock().await;
+        let mut descriptor = cluster.list_nodes()[0].clone();
+        descriptor.status = cluster::NodeStatus::Offline;
+        for target in targets {
+            descriptor.node_id = target;
+            cluster.import_nodes(vec![descriptor.clone()]);
+        }
+        cluster.require_membership_sync(state.node_id);
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert("x-berrykeep-admin-token", "recovery-admin".parse().unwrap());
+    let response = super::membership_service::retirement_preflight(
+        State(state.clone()),
+        headers,
+        Path(targets[0]),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let preflight: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(preflight["blockers"].as_array().unwrap().is_empty());
+    assert_eq!(
+        preflight["compatibility_warnings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    for target in targets {
+        super::membership_service::create_retirement(
+            &state,
+            target,
+            &super::membership_service::RetireRequest {
+                reason: "Permanently lost".into(),
+                confirm_node_id: target,
+                idempotency_key: uuid::Uuid::new_v4(),
+            },
+            "admin",
+        )
+        .await
+        .unwrap();
+    }
+    let cluster = state.cluster.lock().await;
+    assert!(cluster.membership_ready());
+    assert!(cluster.has_metadata_commit_quorum());
+    assert_eq!(cluster.peer_candidates().len(), 1);
+    drop(cluster);
+    cleanup_test_state(&state).await;
+}
+
+#[tokio::test]
+async fn retirement_reciprocal_decisions_quarantine_both_but_preserve_admin_data_recovery() {
+    let mut a = build_test_state(1, false, MainTestBackend::Sqlite).await;
+    let mut b = build_test_state(1, false, MainTestBackend::Sqlite).await;
+    b.cluster_id = a.cluster_id;
+    b.membership = super::membership_service::MembershipRuntime::new(
+        super::membership::MembershipState::new(a.cluster_id),
+    );
+    a.access.admin_control.admin_token = Some("recovery-admin".into());
+    b.access.admin_control.admin_token = Some("recovery-admin".into());
+    for (local, peer) in [(&a, &b), (&b, &a)] {
+        let mut descriptor = peer.cluster.lock().await.list_nodes()[0].clone();
+        descriptor.status = cluster::NodeStatus::Offline;
+        local.cluster.lock().await.import_nodes(vec![descriptor]);
+        lock_store(local, "test.recovery.seed")
+            .await
+            .put_object_versioned(
+                "recoverable.txt",
+                Bytes::from_static(b"preserved local copy"),
+                PutOptions::default(),
+            )
+            .await
+            .unwrap();
+        super::membership_service::create_retirement(
+            local,
+            peer.node_id,
+            &super::membership_service::RetireRequest {
+                reason: "Partition mistaken for permanent loss".into(),
+                confirm_node_id: peer.node_id,
+                idempotency_key: uuid::Uuid::new_v4(),
+            },
+            "admin",
+        )
+        .await
+        .unwrap();
+    }
+    let mut union = a.membership.state.lock().await.records();
+    union.extend(b.membership.state.lock().await.records());
+    for state in [&a, &b] {
+        super::membership_service::apply_records(state, &union)
+            .await
+            .unwrap();
+        let summary = state.cluster.lock().await.summary();
+        assert!(summary.local_node_retired);
+        assert!(!summary.membership_ready);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-berrykeep-admin-token", "recovery-admin".parse().unwrap());
+        let response = super::get_object_admin(
+            State(state.clone()),
+            headers,
+            Path("recoverable.txt".into()),
+            Query(super::ObjectGetQuery {
+                snapshot: None,
+                version: None,
+                object_id: None,
+                read_mode: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"preserved local copy"
+        );
+    }
+    cleanup_test_state(&a).await;
+    cleanup_test_state(&b).await;
+}
+
+#[tokio::test]
+async fn retirement_api_requires_admin_and_same_origin_browser_requests() {
+    let mut state = build_test_state(1, false, MainTestBackend::Sqlite).await;
+    state.access.admin_control.admin_token = Some("retirement-admin-secret".into());
+    let dead = NodeId::new_v4();
+    {
+        let mut cluster = state.cluster.lock().await;
+        let mut descriptor = cluster.list_nodes()[0].clone();
+        descriptor.node_id = dead;
+        cluster.import_nodes(vec![descriptor]);
+    }
+    let request = super::membership_service::RetireRequest {
+        reason: "Permanently failed".into(),
+        confirm_node_id: dead,
+        idempotency_key: uuid::Uuid::new_v4(),
+    };
+    let response = super::membership_service::retire_node(
+        State(state.clone()),
+        HeaderMap::new(),
+        Path(dead),
+        Json(request.clone()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    state
+        .access
+        .admin_sessions
+        .lock()
+        .await
+        .sessions
+        .insert("retirement-session".into(), super::unix_ts() + 60);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "cookie",
+        format!(
+            "{}=retirement-session",
+            super::admin_session_cookie_name(&state)
+        )
+        .parse()
+        .unwrap(),
+    );
+    headers.insert("host", "node.example".parse().unwrap());
+    headers.insert("origin", "https://evil.example".parse().unwrap());
+    let response = super::membership_service::retire_node(
+        State(state.clone()),
+        headers.clone(),
+        Path(dead),
+        Json(request.clone()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(!state.cluster.lock().await.is_retired(dead));
+    headers.insert("origin", "https://node.example".parse().unwrap());
+    headers.insert("sec-fetch-site", "same-origin".parse().unwrap());
+    let response = super::membership_service::retire_node(
+        State(state.clone()),
+        headers,
+        Path(dead),
+        Json(request),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert!(state.cluster.lock().await.is_retired(dead));
+    cleanup_test_state(&state).await;
 }
 
 async fn seed_test_replication_gap(state: &ServerState, key: &str) -> String {
@@ -22610,7 +23080,7 @@ async fn remove_node_persists_forget_to_cluster_state() {
 
     {
         let mut cluster = state.cluster.lock().await;
-        let _ = cluster.register_node(cluster::NodeDescriptor {
+        cluster.import_nodes(vec![cluster::NodeDescriptor {
             node_id,
             hostname: None,
             software_version: None,
@@ -22629,8 +23099,8 @@ async fn remove_node_persists_forget_to_cluster_state() {
             free_bytes: 40,
             storage_stats: None,
             last_heartbeat_unix: 0,
-            status: cluster::NodeStatus::Online,
-        });
+            status: cluster::NodeStatus::Offline,
+        }]);
         cluster.note_replica("subject-a", node_id);
     }
     super::persist_cluster_topology_state(&state).await.unwrap();
@@ -26250,6 +26720,14 @@ async fn rendezvous_presence_heartbeat_retries_all_endpoints_until_all_connected
         enabled: false,
         interval_secs: 30,
     };
+    super::apply_local_node_connection_priority(&state, 9)
+        .await
+        .unwrap();
+    state
+        .cluster
+        .lock()
+        .await
+        .require_membership_sync(state.node_id);
 
     let bind_addr_a = free_bind_addr();
     let bind_addr_b = free_bind_addr();
@@ -26319,13 +26797,20 @@ async fn rendezvous_presence_heartbeat_retries_all_endpoints_until_all_connected
 
     let registrations_a = Arc::new(Mutex::new(0u64));
     let registrations_a_state = registrations_a.clone();
+    let observed_registrations = Arc::new(Mutex::new(Vec::new()));
+    let observed_registrations_state = observed_registrations.clone();
     let app_a = Router::new().route(
         "/control/presence/register",
         post(
             move |Json(registration): Json<transport_sdk::PresenceRegistration>| {
                 let registrations_a_state = registrations_a_state.clone();
+                let observed_registrations_state = observed_registrations_state.clone();
                 async move {
                     *registrations_a_state.lock().await += 1;
+                    observed_registrations_state
+                        .lock()
+                        .await
+                        .push(registration.clone());
                     let updated_at_unix = super::unix_ts();
                     Json(transport_sdk::RegisterPresenceResponse {
                         accepted: true,
@@ -26362,6 +26847,20 @@ async fn rendezvous_presence_heartbeat_retries_all_endpoints_until_all_connected
         },
     )
     .await;
+
+    for registration in observed_registrations.lock().await.iter() {
+        assert_eq!(
+            registration
+                .labels
+                .get(transport_sdk::NODE_CONNECTION_PRIORITY_LABEL)
+                .map(String::as_str),
+            Some("9"),
+            "pending membership must retain configured rendezvous priority"
+        );
+        assert!(registration.capacity_bytes.is_some());
+        assert!(registration.free_bytes.is_some());
+    }
+    assert!(!state.cluster.lock().await.membership_ready());
 
     {
         let registration_state = state.network.rendezvous_registration_state.lock().await;
@@ -27851,6 +28350,58 @@ async fn local_node_connection_priority_updates_presence_labels() {
         super::current_local_node_connection_priority(&state).await,
         0
     );
+    cleanup_test_state(&state).await;
+}
+
+#[tokio::test]
+async fn pending_membership_keeps_local_admin_configuration_and_enrollment() {
+    let mut state = build_test_state(1, false, MainTestBackend::Sqlite).await;
+    let admin_token = fresh_test_secret("pending-local-configuration");
+    state.access.admin_control.admin_token = Some(admin_token.clone());
+    let expected_issuer_url = super::local_public_enrollment_issuer_url(&state).await;
+    assert!(expected_issuer_url.is_some());
+    state
+        .cluster
+        .lock()
+        .await
+        .require_membership_sync(state.node_id);
+
+    let app = super::build_server_apps(&state).public_app;
+    let (status, view) = execute_admin_control_request(
+        &app,
+        Method::PUT,
+        "/api/v1/auth/node-connection-priority",
+        Some(&admin_token),
+        Some(serde_json::json!({ "priority": 9 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["priority"], 9);
+    assert_eq!(
+        super::current_local_node_connection_priority(&state).await,
+        9
+    );
+    assert_eq!(
+        super::local_public_enrollment_issuer_url(&state).await,
+        expected_issuer_url
+    );
+    super::refresh_local_node_reachability(&state)
+        .await
+        .unwrap();
+    assert_eq!(
+        super::current_local_node_connection_priority(&state).await,
+        9
+    );
+    let cluster = state.cluster.lock().await;
+    assert!(!cluster.membership_ready());
+    assert!(cluster.list_nodes().is_empty());
+    assert!(
+        cluster
+            .placement_for_key("pending-local")
+            .selected_nodes
+            .is_empty()
+    );
+    drop(cluster);
     cleanup_test_state(&state).await;
 }
 

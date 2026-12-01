@@ -6,7 +6,6 @@ mod tests {
     use std::collections::HashSet;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU16, Ordering};
     use std::time::Duration;
     use std::time::Instant;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -202,40 +201,6 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs()
-    }
-
-    static NEXT_CLUSTER_TEST_BIND_PORT: AtomicU16 = AtomicU16::new(20_000);
-
-    fn find_available_bind_addr() -> Result<String> {
-        const PUBLIC_PORT_START: u16 = 20_000;
-        const PUBLIC_PORT_END_EXCLUSIVE: u16 = 45_000;
-        const INTERNAL_PORT_OFFSET: u16 = 10_000;
-
-        let candidate_count = usize::from(PUBLIC_PORT_END_EXCLUSIVE - PUBLIC_PORT_START);
-        let start_port = NEXT_CLUSTER_TEST_BIND_PORT.fetch_add(1, Ordering::Relaxed);
-
-        for offset in 0..candidate_count {
-            let public_port = PUBLIC_PORT_START
-                + ((start_port.wrapping_sub(PUBLIC_PORT_START) as usize + offset) % candidate_count)
-                    as u16;
-            let internal_port = public_port + INTERNAL_PORT_OFFSET;
-            let public_addr = format!("127.0.0.1:{public_port}");
-            let internal_addr = format!("127.0.0.1:{internal_port}");
-
-            let Ok(public_listener) = std::net::TcpListener::bind(&public_addr) else {
-                continue;
-            };
-            let Ok(internal_listener) = std::net::TcpListener::bind(&internal_addr) else {
-                drop(public_listener);
-                continue;
-            };
-
-            drop(internal_listener);
-            drop(public_listener);
-            return Ok(public_addr);
-        }
-
-        bail!("failed to allocate an available bind address")
     }
 
     fn sample_media_jpeg_bytes() -> Vec<u8> {
@@ -3004,11 +2969,13 @@ mod tests {
         let remove_node_id = "00000000-0000-0000-0000-0000000000e2";
 
         let data_dir = fresh_data_dir("node-decommission");
-        let mut server = start_open_server_with_env(
+        let mut server = start_open_server_with_env_options(
             bind,
             &data_dir,
             local_node_id,
             2,
+            None,
+            Some(1),
             &[("BERRYKEEP_ADMIN_TOKEN", TEST_ADMIN_TOKEN)],
         )
         .await?;
@@ -3041,6 +3008,14 @@ mod tests {
                 .context("cluster nodes response is not an array")?;
             assert!(before_len >= 2);
 
+            let online_conflict = http
+                .delete(format!("{base_url}/cluster/nodes/{remove_node_id}"))
+                .header("x-berrykeep-admin-token", TEST_ADMIN_TOKEN)
+                .send()
+                .await?;
+            assert_eq!(online_conflict.status(), StatusCode::CONFLICT);
+            wait_for_online_nodes(&http, &base_url, 1, 80).await?;
+
             let remove_response = http
                 .delete(format!("{base_url}/cluster/nodes/{remove_node_id}"))
                 .header("x-berrykeep-admin-token", TEST_ADMIN_TOKEN)
@@ -3070,12 +3045,19 @@ mod tests {
             });
             assert!(removed_absent, "decommissioned node should be absent");
 
-            let not_found = http
+            let repeated = http
                 .delete(format!("{base_url}/cluster/nodes/{remove_node_id}"))
                 .header("x-berrykeep-admin-token", TEST_ADMIN_TOKEN)
                 .send()
                 .await?;
-            assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+            assert_eq!(repeated.status(), StatusCode::NO_CONTENT);
+
+            let unknown = http
+                .delete(format!("{base_url}/cluster/nodes/{}", Uuid::new_v4()))
+                .header("x-berrykeep-admin-token", TEST_ADMIN_TOKEN)
+                .send()
+                .await?;
+            assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
 
             let local_conflict = http
                 .delete(format!("{base_url}/cluster/nodes/{local_node_id}"))

@@ -241,6 +241,9 @@ export type ClientConnectionsResponse = {
 
 export type ClusterSummary = {
   local_node_id: string;
+  local_node_retired?: boolean;
+  membership_ready?: boolean;
+  pending_membership_nodes?: string[];
   total_nodes: number;
   online_nodes: number;
   offline_nodes: number;
@@ -249,6 +252,48 @@ export type ClusterSummary = {
     min_distinct_labels: Record<string, number>;
     accepted_over_replication_items: number;
   };
+};
+
+export type NodeRetirement = {
+  schema_version: number;
+  retirement_id: string;
+  cluster_id: string;
+  target_node_id: string;
+  initiated_by_node_id: string;
+  request_id: string;
+  hostname?: string | null;
+  quic_endpoint_ids?: string[];
+  actor: string;
+  reason: string;
+  created_at_unix: number;
+};
+
+export type NodeRetirementStatus = {
+  retirement: NodeRetirement;
+  applied_locally: boolean;
+  applied_nodes: string[];
+  pending_nodes: string[];
+  replication_factor: number;
+  eligible_nodes: number;
+  policy_capacity_sufficient: boolean;
+  policy_warnings: string[];
+};
+
+export type NodeRetirementPreflight = {
+  blockers?: string[];
+  compatibility_warnings?: string[];
+  node: NodeDescriptor;
+  known_subjects: number;
+  subjects_without_another_online_source: number;
+  remaining_online_nodes: number;
+  replication_factor: number;
+  policy_warnings: string[];
+};
+
+export type RetireNodeRequest = {
+  reason: string;
+  confirm_node_id: string;
+  idempotency_key: string;
 };
 
 export type NodeDescriptor = {
