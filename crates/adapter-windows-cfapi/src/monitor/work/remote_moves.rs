@@ -49,6 +49,7 @@ struct FileMove {
     target: sync_core::NamespaceEntry,
     source_fence: Option<RevisionFence>,
     route: MoveRoute,
+    warm_fingerprint: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -101,6 +102,15 @@ impl journal::JournalPayload for FileMove {
             "unsupported or inconsistent immutable file placement"
         );
         self.target_identity()?;
+        if let Some(fingerprint) = &self.warm_fingerprint {
+            anyhow::ensure!(
+                !fingerprint.trim().is_empty()
+                    && matches!(self.route, MoveRoute::SameParent)
+                    && self.target.content_fingerprint.as_ref() == Some(fingerprint)
+                    && self.target.size_bytes == Some(source.logical_size),
+                "warm move requires same exact source/target fingerprint and size"
+            );
+        }
         match &self.route {
             MoveRoute::SameParent => anyhow::ensure!(
                 parent(&source.relative_path) == parent(target_path),
@@ -164,6 +174,18 @@ impl FileMove {
                         && decoded.provider_instance_id == identity.provider_instance_id),
             "target binding cannot be represented exactly within CFAPI identity limit"
         );
+        if let Some(fingerprint) = self.warm_fingerprint.as_ref() {
+            anyhow::ensure!(
+                decoded
+                    .as_ref()
+                    .is_some_and(|decoded| decoded.remote_content_fingerprint.as_ref()
+                        == Some(fingerprint)
+                        && decoded.in_sync_content_fingerprint.as_ref() == Some(fingerprint)
+                        && decoded.remote_size_bytes == target.size_bytes
+                        && decoded.remote_modified_at_unix == target.modified_at_unix),
+                "required warm target metadata cannot be represented exactly"
+            );
+        }
         Ok(identity)
     }
 }
@@ -205,7 +227,24 @@ impl CfapiWork {
         plan: &NamespacePlan,
         snapshot: &sync_core::SyncSnapshot,
     ) -> Result<Vec<String>> {
-        let baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
+        let baseline = {
+            let baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
+            plan.effects
+                .iter()
+                .flat_map(|effect| {
+                    let target = match &effect.kind {
+                        NamespaceEffectKind::MoveFile { target_path, .. } => Some(target_path),
+                        _ => None,
+                    };
+                    std::iter::once(&effect.source.relative_path).chain(target)
+                })
+                .filter_map(|path| {
+                    baseline
+                        .get(path)
+                        .map(|entry| (path.clone(), entry.clone()))
+                })
+                .collect::<HashMap<_, _>>()
+        };
         let mut jobs = Vec::new();
         for effect in &plan.effects {
             let NamespaceEffectKind::MoveFile {
@@ -261,6 +300,22 @@ impl CfapiWork {
                 },
                 target: matching[0].clone(),
                 source_fence,
+                warm_fingerprint: if effect.source.logical_size > 0
+                    && effect.source.on_disk_data_size > 0
+                {
+                    let gate =
+                        crate::path_operations::gate(&self.root.join(&effect.source.relative_path));
+                    let _path = gate.lock().unwrap_or_else(|e| e.into_inner());
+                    Some(
+                        NamespacePathGuard::open(&self.root, &effect.source, None)?
+                            .source_in_sync_fingerprint()?
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("warm move has no exact R1 fingerprint")
+                            })?,
+                    )
+                } else {
+                    None
+                },
                 route: if parent(&effect.source.relative_path) == parent(target_path) {
                     MoveRoute::SameParent
                 } else {

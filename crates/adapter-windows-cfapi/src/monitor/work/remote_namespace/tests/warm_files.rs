@@ -11,7 +11,7 @@ fn warm_fixture(
     warm_fixture_size(name, 256 * 1024)
 }
 
-fn warm_fixture_size(
+pub(in crate::monitor::work) fn warm_fixture_size(
     name: &str,
     size: usize,
 ) -> (
@@ -354,7 +354,7 @@ fn move_held_leaf(root: &std::path::Path, source: &PhysicalSourceProof, target: 
     mover.rename_same_parent(target).unwrap();
 }
 
-fn connect_counting(
+pub(in crate::monitor::work) fn connect_counting(
     root: &std::path::Path,
     provider: uuid::Uuid,
 ) -> (

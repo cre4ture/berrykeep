@@ -2,6 +2,7 @@ use super::super::*;
 use super::{FileMove, MovePhase, MoveProgress, REMOTE_MOVE_SCOPE};
 mod projection;
 mod recovery;
+mod warm;
 use crate::placeholder_metadata::{
     RemoteObjectResolution, ResolvedRemoteObject,
     namespace_plan::*,

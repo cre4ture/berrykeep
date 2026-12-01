@@ -256,12 +256,22 @@ impl CfapiWork {
                 }
                 other => other,
             })?;
-                if !super::super::remote_namespace::clean_nonresident_or_empty(guard.source_proof())
-                    || guard.source_proof().logical_size != source.logical_size
+                if guard.source_proof().logical_size != source.logical_size {
+                    return Err(conflict("move source size changed before effect"));
+                }
+                if let Some(fingerprint) = job.warm_fingerprint.as_ref()
+                    && guard.source_in_sync_fingerprint()?.as_ref() != Some(fingerprint)
                 {
                     return Err(conflict(
-                        "move requires clean cold or empty source; resident/dirty/partial bytes retained",
+                        "frozen same-content source certificate changed before move",
                     ));
+                }
+                if !super::super::remote_namespace::clean_nonresident_or_empty(guard.source_proof())
+                {
+                    let fingerprint = job.warm_fingerprint.as_deref().ok_or_else(|| {
+                        conflict("move has no frozen matching warm content proof; source retained")
+                    })?;
+                    guard = guard.verify_warm_file(&self.root, fingerprint)?;
                 }
                 checkpoint(MovePhase::Prepared)?;
                 guard.rename_same_parent(&target.path)?;
@@ -310,16 +320,35 @@ impl CfapiWork {
                 }
                 NamespacePathGuard::open_for_move(&self.root, &fresh, None)?
             };
+            let mut guard = guard;
+            if let Some(fingerprint) = job.warm_fingerprint.as_ref()
+                && guard.source_in_sync_fingerprint()?.as_ref() != Some(fingerprint)
+            {
+                return Err(conflict(
+                    "same-content move receipt source certificate changed",
+                ));
+            }
+            if phase != MovePhase::Prepared
+                && guard.source_proof().on_disk_data_size > 0
+                && let Some(fingerprint) = job.warm_fingerprint.as_deref()
+            {
+                guard = guard.verify_warm_move_receipt(&self.root, fingerprint, source)?;
+            }
             let fresh = guard.refresh_proof(&self.root)?;
             let already_bound = fresh.identity_path == target.path
                 && fresh.revision.as_deref() == Some(target_revision)
                 && fresh.logical_size == target.size_bytes.expect("validated size")
                 && fresh.modified_data_size == 0
-                && fresh.in_sync;
+                && fresh.in_sync
+                && (job.warm_fingerprint.is_none()
+                    || guard.matches_encoded_identity(
+                        &job.target_identity()
+                            .map_err(|e| conflict(format!("invalid target identity: {e:#}")))?,
+                    )?);
             if !already_bound {
                 if phase == MovePhase::Bound
                     || fresh.modified_data_size != 0
-                    || fresh.on_disk_data_size != 0
+                    || (fresh.on_disk_data_size != 0 && job.warm_fingerprint.is_none())
                     || fresh.logical_size != source.logical_size
                 {
                     return Err(conflict(
@@ -329,7 +358,14 @@ impl CfapiWork {
                 let identity = job
                     .target_identity()
                     .map_err(|e| conflict(format!("invalid target binding: {e:#}")))?;
-                guard.bind_moved_file(&identity, target.size_bytes.expect("validated size"))?;
+                if job.warm_fingerprint.is_some() {
+                    guard.bind_same_content_moved_file(
+                        &identity,
+                        target.size_bytes.expect("validated size"),
+                    )?;
+                } else {
+                    guard.bind_moved_file(&identity, target.size_bytes.expect("validated size"))?;
+                }
             }
             checkpoint(MovePhase::Bound)?;
             held.borrow_mut().same_parent = Some(guard);

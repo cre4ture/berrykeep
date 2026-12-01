@@ -4,6 +4,103 @@ use crate::helpers::{PlaceholderFileIdentity, decode_placeholder_file_identity};
 use std::io::Seek;
 
 impl NamespacePathGuard {
+    pub(crate) fn matches_encoded_identity(
+        &self,
+        identity: &PlaceholderFileIdentity,
+    ) -> GuardResult<bool> {
+        let info = cf_get_placeholder_standard_info_with_identity(&self._source_handle)
+            .map_err(NamespacePathError::Retry)?;
+        Ok(decode_placeholder_file_identity(info.file_identity())
+            == decode_placeholder_file_identity(&identity.encoded()))
+    }
+    pub(crate) fn bind_same_content_moved_file(
+        &self,
+        identity: &PlaceholderFileIdentity,
+        size: u64,
+    ) -> GuardResult<()> {
+        use windows_sys::Win32::Storage::CloudFilters::*;
+        let fingerprint = identity
+            .in_sync_content_fingerprint
+            .as_ref()
+            .filter(|fp| !fp.trim().is_empty())
+            .ok_or_else(|| {
+                NamespacePathError::Conflict("same-content rebind has no target fingerprint".into())
+            })?;
+        if !self.exclusive
+            || !self.metadata_write
+            || self.source.is_dir
+            || self.source.logical_size != size
+            || identity.in_sync_content_fingerprint.as_ref() != Some(fingerprint)
+            || identity.remote_content_fingerprint.as_ref() != Some(fingerprint)
+        {
+            return Err(NamespacePathError::Conflict(
+                "warm target content differs from verified resident source".into(),
+            ));
+        }
+        self.revalidate_ancestry()?;
+        let before = cf_get_placeholder_standard_info_with_identity(&self._source_handle)
+            .map_err(NamespacePathError::Retry)?;
+        let resident = before.info().OnDiskDataSize > 0;
+        let source_identity = bound_identity(&self._source_handle, &self.source)?;
+        if before.info().ModifiedDataSize != 0
+            || before.info().OnDiskDataSize < 0
+            || source_identity.in_sync_content_fingerprint.as_ref() != Some(fingerprint)
+            || source_identity.remote_content_fingerprint.as_ref() != Some(fingerprint)
+            || (resident
+                && (self.warm_verified.as_ref() != Some(fingerprint)
+                    || !super::super::complete_on_disk_ranges(&self._source_handle, size)
+                        .unwrap_or(false)
+                    || !super::super::complete_validated_ranges(&self._source_handle, size)
+                        .unwrap_or(false)))
+        {
+            return Err(NamespacePathError::Conflict(
+                "verified warm cache changed before metadata rebind".into(),
+            ));
+        }
+        let pin = before.info().PinState;
+        let raw = self._source_handle.as_raw_handle().cast();
+        // A resident cache needs the held-byte certificate; a freshly empty
+        // cache has no bytes to invalidate. Neither path changes pin policy.
+        super::super::set_in_sync_state(raw, CF_IN_SYNC_STATE_IN_SYNC, None)
+            .map_err(NamespacePathError::Retry)?;
+        let metadata = CF_FS_METADATA {
+            FileSize: i64::try_from(size).map_err(|e| NamespacePathError::Retry(e.into()))?,
+            BasicInfo: FILE_BASIC_INFO {
+                LastWriteTime: identity
+                    .remote_modified_at_unix
+                    .and_then(crate::helpers::unix_seconds_to_windows_file_time)
+                    .unwrap_or(0),
+                ..Default::default()
+            },
+        };
+        super::super::update_placeholder(
+            raw,
+            Some(&metadata),
+            &identity.encoded(),
+            None,
+            CF_UPDATE_FLAG_MARK_IN_SYNC,
+        )
+        .map_err(NamespacePathError::Retry)?;
+        let after = cf_get_placeholder_standard_info_with_identity(&self._source_handle)
+            .map_err(NamespacePathError::Retry)?;
+        let bound = decode_placeholder_file_identity(after.file_identity()).ok_or_else(|| {
+            NamespacePathError::Conflict("warm target identity missing after bind".into())
+        })?;
+        if after.info().PinState != pin
+            || Some(bound) != decode_placeholder_file_identity(&identity.encoded())
+            || (resident
+                && (!super::super::complete_on_disk_ranges(&self._source_handle, size)
+                    .unwrap_or(false)
+                    || !super::super::complete_validated_ranges(&self._source_handle, size)
+                        .unwrap_or(false)))
+            || (!resident && after.info().OnDiskDataSize != 0)
+        {
+            return Err(NamespacePathError::Conflict(
+                "warm metadata bind did not preserve exact identity/cache/pin".into(),
+            ));
+        }
+        Ok(())
+    }
     /// Read only the held source's exact revision baseline. This does not hash
     /// data or infer an R1 baseline from an unrelated remote hash/revision.
     pub(crate) fn source_in_sync_fingerprint(&self) -> GuardResult<Option<String>> {
@@ -15,7 +112,27 @@ impl NamespacePathGuard {
     }
 
     pub(crate) fn verify_warm_file(self, root: &Path, expected: &str) -> GuardResult<Self> {
-        self.verify_warm_file_handoff(root, expected, || {}, || {})
+        self.verify_warm_file_handoff(root, expected, false, || {}, || {})
+    }
+
+    /// Only the move executor's positive receipt authorizes accepting the
+    /// metadata NotInSync transition of its own rename. Data is still hashed.
+    pub(crate) fn verify_warm_move_receipt(
+        self,
+        root: &Path,
+        expected: &str,
+        original: &PhysicalSourceProof,
+    ) -> GuardResult<Self> {
+        if !self.metadata_write
+            || self.source.physical_identity != original.physical_identity
+            || self.source.object_id != original.object_id
+            || self.source.provider_instance_id != original.provider_instance_id
+        {
+            return Err(NamespacePathError::Conflict(
+                "warm move receipt does not identify original source".into(),
+            ));
+        }
+        self.verify_warm_file_handoff(root, expected, true, || {}, || {})
     }
 
     // Test hook models an actual user rename/write during the deliberate gap;
@@ -28,13 +145,14 @@ impl NamespacePathGuard {
         handoff: impl FnOnce(),
         before_read: impl FnOnce(),
     ) -> GuardResult<Self> {
-        self.verify_warm_file_handoff(root, expected, handoff, before_read)
+        self.verify_warm_file_handoff(root, expected, false, handoff, before_read)
     }
 
     fn verify_warm_file_handoff(
         mut self,
         root: &Path,
         expected: &str,
+        allow_rename_not_in_sync: bool,
         handoff: impl FnOnce(),
         before_read: impl FnOnce(),
     ) -> GuardResult<Self> {
@@ -44,7 +162,7 @@ impl NamespacePathGuard {
             ));
         }
         if self.source.availability != sync_agent_core::sync_work::ContentAvailability::Complete
-            || !self.source.in_sync
+            || (!self.source.in_sync && !allow_rename_not_in_sync)
             || self.source.modified_data_size != 0
             || self.source.on_disk_data_size < self.source.logical_size
         {
@@ -86,6 +204,7 @@ impl NamespacePathGuard {
             &named_pin,
             &self.source,
             expected,
+            allow_rename_not_in_sync,
         )?;
         drop(self._source_handle);
         handoff();
@@ -95,8 +214,9 @@ impl NamespacePathGuard {
             &named_pin,
             &self.source,
             expected,
+            allow_rename_not_in_sync,
         )?;
-        self._source_handle = reopen_readable_pin(&named_pin)?;
+        self._source_handle = reopen_readable_pin(&named_pin, self.metadata_write)?;
         drop(named_pin);
         drop(pin);
         self.revalidate_ancestry()?;
@@ -106,6 +226,7 @@ impl NamespacePathGuard {
             &self._source_handle,
             &self.source,
             expected,
+            allow_rename_not_in_sync,
         )?;
         // All readiness checks precede the first ReadFile. The borrowed source
         // remains exclusive and cannot be replaced by a pathname reopen.
@@ -125,6 +246,7 @@ impl NamespacePathGuard {
             ));
         }
         self.source = fresh;
+        self.warm_verified = Some(expected.to_owned());
         Ok(self)
     }
 }
@@ -193,13 +315,20 @@ fn open_by_id(root: &File, id: u64, access: u32, sharing: u32) -> GuardResult<Fi
     Ok(unsafe { File::from_raw_handle(raw.cast()) })
 }
 
-fn reopen_readable_pin(pin: &File) -> GuardResult<File> {
+fn reopen_readable_pin(pin: &File, metadata_write: bool) -> GuardResult<File> {
     // ReOpenFile refers to the pinned original object, not a pathname that a
     // user may have replaced. The attrs-only pin permits the new share0 open.
     let raw = unsafe {
         ReOpenFile(
             pin.as_raw_handle().cast(),
-            FILE_READ_ATTRIBUTES | FILE_READ_DATA | DELETE,
+            FILE_READ_ATTRIBUTES
+                | FILE_READ_DATA
+                | DELETE
+                | if metadata_write {
+                    WRITE_DAC | FILE_WRITE_ATTRIBUTES
+                } else {
+                    0
+                },
             0,
             FILE_FLAG_OPEN_REPARSE_POINT,
         )
@@ -218,6 +347,7 @@ fn validate_warm_handle(
     file: &File,
     source: &PhysicalSourceProof,
     expected: &str,
+    allow_rename_not_in_sync: bool,
 ) -> GuardResult<PhysicalSourceProof> {
     let root_name = final_handle_name(held_root)?;
     let source_name = final_handle_name(file)?;
@@ -240,7 +370,7 @@ fn validate_warm_handle(
     if !source.same_binding(&fresh)
         || fresh.logical_size != source.logical_size
         || fresh.availability != sync_agent_core::sync_work::ContentAvailability::Complete
-        || !fresh.in_sync
+        || (!fresh.in_sync && !allow_rename_not_in_sync)
         || fresh.modified_data_size != 0
         || fresh.on_disk_data_size < fresh.logical_size
     {

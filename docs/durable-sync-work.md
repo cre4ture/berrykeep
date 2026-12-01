@@ -441,7 +441,8 @@ close, which commits unlinking. Its ancestry capability and FETCH exclusion
 remain held through positive receipt, atomic observation publication and RAM
 refresh. Partial/dirty data, concurrent moves, replacements, sharing failures,
 changed fingerprints and falsely clean same-size edits preserve the source.
-Warm moves, cache eviction policy and automatic pinning are outside this step.
+Warm cross-directory moves, cache eviction policy and automatic pinning remain
+separate work.
 
 Confirmed empty-directory deletion uses a dedicated exclusive, no-follow
 directory capability. `FILE_DIRECTORY_FILE` constrains listing access to a
@@ -559,8 +560,9 @@ The staged durable namespace executor also accepts immutable same-parent file
 moves, including case-only names. Its enqueue input must contain exactly matching
 object/revision target metadata with a known logical size; required identity
 fields must round-trip within the CFAPI identity limit before any rename. This
-slice supports clean cold or empty files and existing destination parents.
-Resident/modified/partial source bytes remain conflicts. Directory effects and
+executor supports clean cold/empty files and the same-content warm case below,
+with existing destination parents. Modified/partial source bytes remain conflicts.
+Directory moves and
 production snapshot-planner cutover follow
 separately; the production planner does not enqueue these staged file jobs yet.
 Each origin scope drains at most 64 jobs per worker turn.
@@ -573,6 +575,36 @@ removes a same-physical destination alias. Source FETCH admission is excluded
 through filesystem work, atomic observation publication, and RAM/inventory
 updates; ordinary readers/sharing failures retain an independently retryable job.
 Success has no fallible database read between commit and RAM publication.
+
+Same-parent warm moves freeze the source R1 fingerprint from its exact held
+identity. The in-sync and source-remote fingerprints must agree, and the frozen
+target R2 snapshot must declare that same fingerprint and exact logical size.
+Version strings may differ. Missing/changed content certificates or wrong sizes
+are refused before any rename. Selected baseline observations are copied under
+their mutex, then released before path-gated source capture.
+
+Resident bytes use the verified original-object reopen described above, retaining
+move metadata rights as well as read/delete rights. That same exclusive handle
+hashes, renames and installs R2 metadata without `DEHYDRATE`; inode, resident
+ranges, current pin preference and per-file AlwaysFull policy remain intact. If
+the file becomes clean cold while queued or after a positive receipt, fresh cache
+mode selects an empty-cache
+same-content rebind instead. It does not force hydration, recreate bytes, or
+request dehydration against a pinned policy. The frozen R1 certificate is still
+checked before the move and on replay. Dirty/partial or independently rebound
+sources remain preserved.
+
+Positive Renamed recovery may accept the metadata-only NotInSync state caused by
+that rename, but never clears it to manufacture proof: the exact original inode,
+authorized R1/R2 binding and complete resident bytes are reverified and hashed
+before cache-preserving metadata repair. Already-bound R2 recovery checks the
+represented target identity. Reopened edits/replacements and missing positive
+receipts remain conflicts. Native tests cover pinned/unpinned and case-only
+names, exact target metadata with zero fetches, AlwaysFull dehydration refusal
+without changing unpinned preference, cache eviction across replay,
+false-clean edits, and immutable three-leg same-revision occurrences. Warm
+cross-directory copies and changed-content target invalidation are not implemented
+by this same-parent path.
 
 Receipt recovery verifies the exact physical target and old/new authorized
 binding. Reappeared source names (including dangling reparses), moved/replaced

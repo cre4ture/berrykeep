@@ -505,4 +505,4 @@ pub(super) fn known_missing(error: &anyhow::Error) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::monitor::work) mod tests;

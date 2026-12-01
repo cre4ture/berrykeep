@@ -66,6 +66,7 @@ pub struct NamespacePathGuard {
     metadata_write: bool,
     directory_listing: bool,
     root_index: usize,
+    warm_verified: Option<String>,
     // Close the source before releasing its containing directories.
     _source_handle: File,
     _held: Vec<File>,
@@ -220,6 +221,7 @@ impl NamespacePathGuard {
             metadata_write,
             directory_listing,
             root_index,
+            warm_verified: None,
             _source_handle: source_handle,
             _held: held,
         })

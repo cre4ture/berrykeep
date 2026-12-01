@@ -1,7 +1,7 @@
 use super::*;
 use crate::placeholder_metadata::NamespacePathGuard;
 
-fn reopen(work: CfapiWork) -> CfapiWork {
+pub(super) fn reopen(work: CfapiWork) -> CfapiWork {
     let path = work.store.path().to_owned();
     let root = work.root.clone();
     let provider = work.provider;
@@ -17,7 +17,7 @@ fn reopen(work: CfapiWork) -> CfapiWork {
 
 /// Simulate abrupt stop at each real protocol boundary without weakening the
 /// production executor or adding success-only replay shortcuts.
-fn stop_at(work: &CfapiWork, step: usize) {
+pub(super) fn stop_at(work: &CfapiWork, step: usize) {
     let lease = work
         .store
         .claim_next(REMOTE_MOVE_SCOPE, now_ms(), 120_000)
@@ -47,6 +47,9 @@ fn stop_at(work: &CfapiWork, step: usize) {
     let mut held =
         NamespacePathGuard::open_for_move(&work.root, &job.effect.source, Some(&job.target.path))
             .unwrap();
+    if let Some(fingerprint) = job.warm_fingerprint.as_deref() {
+        held = held.verify_warm_file(&work.root, fingerprint).unwrap();
+    }
     held.rename_same_parent(&job.target.path).unwrap();
     if step == 2 {
         return;
@@ -55,11 +58,19 @@ fn stop_at(work: &CfapiWork, step: usize) {
     if step == 3 {
         return;
     }
-    held.bind_moved_file(
-        &job.target_identity().unwrap(),
-        job.target.size_bytes.unwrap(),
-    )
-    .unwrap();
+    if job.warm_fingerprint.is_some() {
+        held.bind_same_content_moved_file(
+            &job.target_identity().unwrap(),
+            job.target.size_bytes.unwrap(),
+        )
+        .unwrap();
+    } else {
+        held.bind_moved_file(
+            &job.target_identity().unwrap(),
+            job.target.size_bytes.unwrap(),
+        )
+        .unwrap();
+    }
     if step == 4 {
         return;
     }
