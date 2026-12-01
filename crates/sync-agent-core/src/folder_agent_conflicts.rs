@@ -28,6 +28,7 @@ pub struct ConflictResolutionResult {
     pub strategy: ConflictResolutionStrategy,
     pub conflict_reason: Option<String>,
     pub action: String,
+    /// Zero when the captured diagnostic was absent or changed during resolution.
     pub removed_conflict_rows: usize,
     pub removed_conflict_copy_files: usize,
 }
@@ -89,25 +90,26 @@ pub fn resolve_conflict_action(
         bail!("queued conflict changed; list and review it again before choosing a resolution");
     }
 
-    if let Some(conflict) =
-        conflict.filter(|conflict| conflict.reason == "queued_remote_materialization")
+    if let Some(conflict) = conflict
+        .as_ref()
+        .filter(|conflict| conflict.reason == "queued_remote_materialization")
     {
-        let expected = conflict_review_token(&conflict)?
+        let expected = conflict_review_token(conflict)?
             .ok_or_else(|| anyhow::anyhow!("unsupported queued conflict review"))?;
         if review_token != Some(expected.as_str()) {
             bail!("queued conflict requires its listed review token; refresh and review it again");
         }
         crate::folder_agent_runtime::materialization::authorize_queued_conflict(
             state_store,
-            &conflict,
+            conflict,
             strategy,
             delete_conflict_copies_on_finish,
         )?;
-        let removed_conflict_rows = state_store.remove_reviewed_conflict(&conflict)?;
+        let removed_conflict_rows = state_store.remove_reviewed_conflict(conflict)?;
         return Ok(ConflictResolutionResult {
             path: normalized_path,
             strategy,
-            conflict_reason: Some(conflict.reason),
+            conflict_reason: Some(conflict.reason.clone()),
             action: "scheduled_explicit_resolution".into(),
             removed_conflict_rows,
             removed_conflict_copy_files: 0,
@@ -122,7 +124,7 @@ pub fn resolve_conflict_action(
 
     match strategy {
         ConflictResolutionStrategy::KeepLocal => {
-            let removed_conflict_rows = state_store.remove_conflict(normalized_path.as_str())?;
+            let removed_conflict_rows = remove_captured_conflict(state_store, conflict.as_ref())?;
             let removed_conflict_copy_files = if delete_conflict_copies_on_finish {
                 delete_conflict_copies(root_dir, normalized_path.as_str()).unwrap_or(0)
             } else {
@@ -151,8 +153,7 @@ pub fn resolve_conflict_action(
                 ModificationPhase::Manual,
                 ModificationTriggerSource::ConflictResolution,
             );
-            let conflict = state_store
-                .load_conflict(normalized_path.as_str())?
+            let conflict = conflict
                 .with_context(|| format!("conflict not found for path={normalized_path}"))?;
 
             match conflict.reason.as_str() {
@@ -207,8 +208,7 @@ pub fn resolve_conflict_action(
                         )?;
                     }
 
-                    let removed_conflict_rows =
-                        state_store.remove_conflict(normalized_path.as_str())?;
+                    let removed_conflict_rows = state_store.remove_reviewed_conflict(&conflict)?;
                     let removed_conflict_copy_files = if delete_conflict_copies_on_finish {
                         delete_conflict_copies(root_dir, normalized_path.as_str()).unwrap_or(0)
                     } else {
@@ -258,8 +258,7 @@ pub fn resolve_conflict_action(
                     )?;
                     state_store.remove_baseline_entry(normalized_path.as_str())?;
 
-                    let removed_conflict_rows =
-                        state_store.remove_conflict(normalized_path.as_str())?;
+                    let removed_conflict_rows = state_store.remove_reviewed_conflict(&conflict)?;
                     let removed_conflict_copy_files = if delete_conflict_copies_on_finish {
                         delete_conflict_copies(root_dir, normalized_path.as_str()).unwrap_or(0)
                     } else {
@@ -279,6 +278,15 @@ pub fn resolve_conflict_action(
             }
         }
     }
+}
+
+// Absence is also a captured observation: it never authorizes deleting a row
+// published after this resolution began.
+fn remove_captured_conflict(
+    state: &StartupStateStore,
+    reviewed: Option<&crate::StoredConflict>,
+) -> Result<usize> {
+    reviewed.map_or(Ok(0), |reviewed| state.remove_reviewed_conflict(reviewed))
 }
 
 /// Opaque token for the exact queued review shown by either the CLI or UI.
@@ -507,6 +515,9 @@ pub(crate) fn preserve_local_conflict_copy(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod review_cleanup_tests;
 
 #[cfg(test)]
 mod tests {
