@@ -6,6 +6,7 @@ use crate::placeholder_metadata::tests::{
 use crate::placeholder_metadata::{
     RemoteObjectResolution, ResolvedRemoteTombstone, namespace_plan::*, source_proof::*,
 };
+mod empty_directories;
 
 fn fixture(
     name: &str,
@@ -27,7 +28,7 @@ fn fixture(
     .unwrap();
     seed(&work);
     let plan = deletion_plan(&root.root_path, provider);
-    work.enqueue_remote_file_deletes(&plan).unwrap();
+    work.enqueue_remote_deletes(&plan).unwrap();
     (root, work, plan)
 }
 
@@ -493,7 +494,7 @@ fn file_delete_policy_accepts_empty_or_cold_and_preserves_resident_dirty_partial
     seed(&work);
     let plan = deletion_plan(&root.root_path, provider);
     assert_eq!(plan.effects.len(), 1, "{plan:?}");
-    work.enqueue_remote_file_deletes(&plan).unwrap();
+    work.enqueue_remote_deletes(&plan).unwrap();
     work.drain_remote_namespace().unwrap();
     assert!(!root.root_path.join("cold").exists());
     assert_eq!(
@@ -596,7 +597,7 @@ fn immutable_file_delete_replays_without_snapshot_and_publishes_namespace_atomic
     seed(&work);
     let candidate = deletion_plan(&root.root_path, provider);
     assert_eq!(candidate.effects.len(), 1, "{candidate:?}");
-    work.enqueue_remote_file_deletes(&candidate).unwrap();
+    work.enqueue_remote_deletes(&candidate).unwrap();
     drop(work);
     let work = CfapiWork::new(
         root.root_path.clone(),

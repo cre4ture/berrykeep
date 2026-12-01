@@ -1,6 +1,6 @@
 use super::*;
 use crate::placeholder_metadata::namespace_plan::{
-    NamespaceEffect, NamespaceEffectKind, NamespacePlan,
+    ContentRequirement, NamespaceEffect, NamespaceEffectKind, NamespacePlan,
 };
 use crate::placeholder_metadata::source_proof::{PhysicalSourceProof, SourceInventory};
 use crate::placeholder_metadata::{NamespacePathError, NamespacePathGuard};
@@ -9,23 +9,24 @@ use sync_agent_core::sync_work::{ObservationChange, PublicationOutcome, WorkLeas
 pub(super) const REMOTE_NAMESPACE_SCOPE: &str = "cfapi-remote-namespace";
 
 #[derive(Serialize, Deserialize)]
-struct FileDelete {
+struct NamespaceDelete {
     effect: NamespaceEffect,
     before: PriorPath,
 }
 
 pub(super) fn validate_payload(job: &PlannedWork) -> Result<()> {
-    journal::decode::<FileDelete>(job).map(|_| ())
+    journal::decode::<NamespaceDelete>(job).map(|_| ())
 }
 
-impl journal::JournalPayload for FileDelete {
-    fn validate(&self, _: &PlannedWork) -> Result<()> {
+impl journal::JournalPayload for NamespaceDelete {
+    fn validate(&self, job: &PlannedWork) -> Result<()> {
         anyhow::ensure!(
             binding_matches(&self.effect.source, &self.before)
-                && self.effect.kind == NamespaceEffectKind::RemoveFile
+                && supported_delete(&self.effect)
+                && (!self.effect.source.is_dir || job.depends_on.is_empty())
                 && journal::path(&self.effect.source.relative_path).as_deref()
                     == Some(self.effect.source.relative_path.as_str()),
-            "unsupported remote file-delete source"
+            "unsupported remote namespace-delete source"
         );
         Ok(())
     }
@@ -54,16 +55,23 @@ impl CfapiWork {
         not(test),
         expect(
             dead_code,
-            reason = "snapshot planner cutover follows this executable file recovery slice"
+            reason = "snapshot planner cutover follows staged namespace recovery slices"
         )
     )]
-    pub(crate) fn enqueue_remote_file_deletes(&self, plan: &NamespacePlan) -> Result<Vec<String>> {
+    pub(crate) fn enqueue_remote_deletes(&self, plan: &NamespacePlan) -> Result<Vec<String>> {
         let baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
         let mut jobs = Vec::new();
         for effect in &plan.effects {
-            if effect.kind != NamespaceEffectKind::RemoveFile {
+            if !matches!(
+                effect.kind,
+                NamespaceEffectKind::RemoveFile | NamespaceEffectKind::RemoveEmptyDirectory
+            ) {
                 continue;
             }
+            anyhow::ensure!(
+                supported_delete(effect),
+                "directory deletion requires an empty dependency contract; semantic planner dependencies are not executable work keys"
+            );
             let before = baseline.get(&effect.source.relative_path).ok_or_else(|| {
                 anyhow::anyhow!("remote deletion requires an observed source namespace")
             })?;
@@ -77,7 +85,7 @@ impl CfapiWork {
                     "remote-namespace:{}",
                     effect.source.object_id.as_deref().unwrap_or_default()
                 ),
-                serde_json::to_value(FileDelete {
+                serde_json::to_value(NamespaceDelete {
                     effect: effect.clone(),
                     before: before.clone(),
                 })?,
@@ -117,7 +125,7 @@ impl CfapiWork {
             let mut baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
             let (result, publication) =
                 self.store.execute_with_observations(&lease, || {
-                    match self.apply_remote_file_delete(
+                    match self.apply_remote_delete(
                         &lease,
                         &baseline,
                         &recovery,
@@ -188,7 +196,7 @@ impl CfapiWork {
         Ok(())
     }
 
-    fn apply_remote_file_delete(
+    fn apply_remote_delete(
         &self,
         lease: &WorkLease,
         baseline: &HashMap<String, PriorPath>,
@@ -197,10 +205,17 @@ impl CfapiWork {
         protection: &journal::JournalProtection,
     ) -> std::result::Result<Vec<ObservationChange>, NamespacePathError> {
         let conflict = |error: serde_json::Error| {
-            NamespacePathError::Conflict(format!("invalid durable file-delete schema: {error}"))
+            NamespacePathError::Conflict(format!(
+                "invalid durable namespace-delete schema: {error}"
+            ))
         };
-        let job: FileDelete =
+        let job: NamespaceDelete =
             serde_json::from_value(lease.work.payload.clone()).map_err(conflict)?;
+        journal::JournalPayload::validate(&job, &lease.work).map_err(|error| {
+            NamespacePathError::Conflict(format!(
+                "invalid durable namespace-delete payload: {error:#}"
+            ))
+        })?;
         let prepared: Option<PreparedDelete> = lease
             .progress
             .clone()
@@ -213,9 +228,9 @@ impl CfapiWork {
                 "unknown durable provider-origin reservation; effect not proven disjoint"
             )));
         }
-        if job.effect.kind != NamespaceEffectKind::RemoveFile
-            || source.is_dir
+        if !supported_delete(&job.effect)
             || job.effect.key != lease.work.key
+            || job.effect.depends_on != lease.work.depends_on
             || lease.work.resource
                 != format!(
                     "remote-namespace:{}",
@@ -277,13 +292,24 @@ impl CfapiWork {
                 "queued or active FETCH_DATA still owns source"
             )));
         }
-        match NamespacePathGuard::open_for_delete(&self.root, source) {
+        let opened = if source.is_dir {
+            NamespacePathGuard::open_for_empty_directory_delete(&self.root, source)
+        } else {
+            NamespacePathGuard::open_for_delete(&self.root, source)
+        };
+        match opened {
             Ok(guard) => {
                 if prepared.as_ref().is_some_and(|prepared| prepared.deleted) {
                     return Err(NamespacePathError::Conflict("source path reappeared after positive deletion receipt; replacement retained".into()));
                 }
                 let fresh = guard.source_proof();
-                if !clean_nonresident_or_empty(fresh) {
+                if source.is_dir && (!fresh.in_sync || fresh.modified_data_size != 0) {
+                    return Err(NamespacePathError::Conflict(
+                        "directory source is not clean; unproven child-origin changes retained"
+                            .into(),
+                    ));
+                }
+                if !source.is_dir && !clean_nonresident_or_empty(fresh) {
                     return Err(NamespacePathError::Conflict("provider delete requires clean metadata-only or empty content; resident/modified bytes retained".into()));
                 }
                 let receipt = PreparedDelete {
@@ -306,7 +332,11 @@ impl CfapiWork {
                         "provider delete ownership superseded before effect".into(),
                     ));
                 }
-                guard.delete_file()?;
+                if source.is_dir {
+                    guard.delete_empty_directory()?;
+                } else {
+                    guard.delete_file()?;
+                }
                 if !self
                     .store
                     .checkpoint(lease, &serde_json::to_value(receipt).map_err(conflict)?)
@@ -381,7 +411,7 @@ impl CfapiWork {
         &self,
     ) -> Result<RemoteNamespaceProtection> {
         let mut sources: Vec<_> = self
-            .retained::<FileDelete>(REMOTE_NAMESPACE_SCOPE)?
+            .retained::<NamespaceDelete>(REMOTE_NAMESPACE_SCOPE)?
             .known
             .into_iter()
             .map(|(_, intent)| intent.effect.source)
@@ -397,16 +427,28 @@ impl CfapiWork {
     }
 
     pub(super) fn remote_namespace_unknown_rows(&self) -> Result<Vec<journal::UnknownRow>> {
-        self.unknown_rows::<FileDelete>(REMOTE_NAMESPACE_SCOPE)
+        self.unknown_rows::<NamespaceDelete>(REMOTE_NAMESPACE_SCOPE)
     }
 }
 
 fn binding_matches(source: &PhysicalSourceProof, before: &PriorPath) -> bool {
-    !before.is_dir
+    source.is_dir == before.is_dir
         && source.object_id.is_some()
         && source.revision.is_some()
         && source.object_id == before.object_id
         && source.revision == before.revision
+}
+
+fn supported_delete(effect: &NamespaceEffect) -> bool {
+    match effect.kind {
+        NamespaceEffectKind::RemoveFile => !effect.source.is_dir,
+        NamespaceEffectKind::RemoveEmptyDirectory => {
+            effect.source.is_dir
+                && effect.depends_on.is_empty()
+                && effect.content_requirement == ContentRequirement::DirectoryEmptyAfterDependencies
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn clean_nonresident_or_empty(source: &PhysicalSourceProof) -> bool {

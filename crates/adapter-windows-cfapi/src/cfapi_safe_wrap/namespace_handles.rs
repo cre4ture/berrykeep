@@ -63,6 +63,7 @@ pub struct NamespacePathGuard {
     target_alias: bool,
     exclusive: bool,
     metadata_write: bool,
+    directory_listing: bool,
     // Close the source before releasing its containing directories.
     _source_handle: File,
     _held: Vec<File>,
@@ -74,11 +75,23 @@ impl NamespacePathGuard {
         source: &PhysicalSourceProof,
         target: Option<&str>,
     ) -> GuardResult<Self> {
-        Self::acquire(root, source, target, false, false)
+        Self::acquire(root, source, target, false, false, false)
     }
 
     pub(crate) fn open_for_delete(root: &Path, source: &PhysicalSourceProof) -> GuardResult<Self> {
-        Self::acquire(root, source, None, true, false)
+        Self::acquire(root, source, None, true, false, false)
+    }
+
+    pub(crate) fn open_for_empty_directory_delete(
+        root: &Path,
+        source: &PhysicalSourceProof,
+    ) -> GuardResult<Self> {
+        if !source.is_dir {
+            return Err(NamespacePathError::Conflict(
+                "empty-directory deletion requires a directory source".into(),
+            ));
+        }
+        Self::acquire(root, source, None, true, false, true)
     }
 
     pub(crate) fn open_for_move(
@@ -97,7 +110,7 @@ impl NamespacePathGuard {
                 "cross-directory move needs a separate staged projection capability".into(),
             ));
         }
-        Self::acquire(root, source, target, true, true)
+        Self::acquire(root, source, target, true, true, false)
     }
 
     fn acquire(
@@ -106,6 +119,7 @@ impl NamespacePathGuard {
         target: Option<&str>,
         exclusive: bool,
         metadata_write: bool,
+        directory_listing: bool,
     ) -> GuardResult<Self> {
         let source_path = checked_relative_path(&source.relative_path)
             .map_err(|error| NamespacePathError::Conflict(error.to_string()))?;
@@ -120,15 +134,20 @@ impl NamespacePathGuard {
             &leaf,
             FILE_READ_ATTRIBUTES
                 | DELETE
+                | if directory_listing {
+                    FILE_LIST_DIRECTORY
+                } else {
+                    0
+                }
                 | if metadata_write {
                     WRITE_DAC | FILE_WRITE_ATTRIBUTES
                 } else {
                     0
                 },
             if exclusive { 0 } else { FILE_SHARE_READ },
-            false,
+            directory_listing,
         )?;
-        check_reparse(&source_handle, false)?;
+        check_reparse(&source_handle, directory_listing)?;
         let fresh = PhysicalSourceProof::capture_from_handle(root, &source_path, &source_handle)
             .map_err(NamespacePathError::Retry)?
             .ok_or_else(|| {
@@ -197,6 +216,7 @@ impl NamespacePathGuard {
             target_alias,
             exclusive,
             metadata_write,
+            directory_listing,
             _source_handle: source_handle,
             _held: held,
         })
@@ -274,6 +294,29 @@ impl NamespacePathGuard {
                 "file deletion requires exclusive file capability".into(),
             ));
         }
+        self.unlink_retaining_parents()
+    }
+
+    /// Enumerate the exclusive directory handle, then issue a native empty-only
+    /// disposition. The kernel emptiness check is final even if a child races
+    /// the enumeration. No child is opened, hydrated, or recursively removed.
+    pub(crate) fn delete_empty_directory(self) -> GuardResult<()> {
+        if !self.exclusive || !self.directory_listing || !self.source.is_dir {
+            return Err(NamespacePathError::Conflict(
+                "directory deletion requires exclusive listing capability".into(),
+            ));
+        }
+        self.revalidate_ancestry()?;
+        if !directory_is_empty(&self._source_handle)? {
+            return Err(NamespacePathError::Conflict(
+                "directory has local children; nonrecursive deletion refused".into(),
+            ));
+        }
+        drop(self.unlink_retaining_parents()?);
+        Ok(())
+    }
+
+    fn unlink_retaining_parents(self) -> GuardResult<HeldNamespaceParents> {
         self.revalidate_ancestry()?;
         let info = FILE_DISPOSITION_INFO_EX {
             Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
@@ -287,9 +330,18 @@ impl NamespacePathGuard {
             )
         };
         if ok == 0 {
-            return Err(NamespacePathError::Retry(
-                std::io::Error::last_os_error().into(),
-            ));
+            let error = std::io::Error::last_os_error();
+            return Err(
+                if error.raw_os_error()
+                    == Some(windows_sys::Win32::Foundation::ERROR_DIR_NOT_EMPTY as i32)
+                {
+                    NamespacePathError::Conflict(
+                        "directory acquired a child before deletion; contents retained".into(),
+                    )
+                } else {
+                    NamespacePathError::Retry(error.into())
+                },
+            );
         }
         drop(self._source_handle);
         Ok(HeldNamespaceParents { _held: self._held })
@@ -366,6 +418,74 @@ impl NamespacePathGuard {
         }
         drop(unsafe { File::from_raw_handle(raw.cast()) });
         Ok(true)
+    }
+}
+
+fn directory_is_empty(directory: &File) -> GuardResult<bool> {
+    // Aligned native records. Querying a directory never reads its children's
+    // content. Errors or malformed records cannot establish absence authority.
+    let mut buffer = vec![0u64; 8192];
+    let mut restart = true;
+    loop {
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                directory.as_raw_handle().cast(),
+                if restart {
+                    FileIdBothDirectoryRestartInfo
+                } else {
+                    FileIdBothDirectoryInfo
+                },
+                buffer.as_mut_ptr().cast(),
+                (buffer.len() * 8) as u32,
+            )
+        };
+        restart = false;
+        if ok == 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error()
+                == Some(windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES as i32)
+            {
+                return Ok(true);
+            }
+            return Err(NamespacePathError::Retry(error.into()));
+        }
+        let bytes = buffer.len() * 8;
+        let name_offset = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+        let mut offset = 0usize;
+        loop {
+            if offset + std::mem::size_of::<FILE_ID_BOTH_DIR_INFO>() > bytes {
+                return Err(NamespacePathError::Retry(anyhow::anyhow!(
+                    "invalid directory enumeration record"
+                )));
+            }
+            let record = unsafe {
+                &*buffer
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(offset)
+                    .cast::<FILE_ID_BOTH_DIR_INFO>()
+            };
+            let length = record.FileNameLength as usize;
+            if length == 0 || !length.is_multiple_of(2) || offset + name_offset + length > bytes {
+                return Err(NamespacePathError::Retry(anyhow::anyhow!(
+                    "invalid directory enumeration name"
+                )));
+            }
+            let name = unsafe { std::slice::from_raw_parts(record.FileName.as_ptr(), length / 2) };
+            if name != [b'.' as u16] && name != [b'.' as u16, b'.' as u16] {
+                return Ok(false);
+            }
+            let next = record.NextEntryOffset as usize;
+            if next == 0 {
+                break;
+            }
+            if next < name_offset + length || !next.is_multiple_of(8) || next > bytes - offset {
+                return Err(NamespacePathError::Retry(anyhow::anyhow!(
+                    "invalid directory enumeration offset"
+                )));
+            }
+            offset += next;
+        }
     }
 }
 

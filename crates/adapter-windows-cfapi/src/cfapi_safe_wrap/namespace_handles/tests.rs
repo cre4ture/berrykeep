@@ -51,6 +51,80 @@ fn exclusive_cold_delete_closes_source_before_reporting_absence() {
 }
 
 #[test]
+fn exclusive_directory_listing_and_final_disposition_preserve_children() {
+    let (root, provider) = registered_test_sync_root("namespace-empty-directory-capability");
+    crate::runtime::apply_action_plan(
+        &root.root_path,
+        &crate::adapter::CfapiActionPlan {
+            actions: vec![crate::adapter::CfapiAction::EnsureDirectory {
+                path: "directory".into(),
+                object_id: Some("directory-id".into()),
+                remote_version: Some("r1".into()),
+            }],
+        },
+        provider,
+        true,
+    )
+    .unwrap();
+    let source = proof(&root.root_path, "directory");
+    // A file-delete/read-only capability cannot be used to remove a directory.
+    assert!(matches!(
+        NamespacePathGuard::open_for_delete(&root.root_path, &source)
+            .unwrap()
+            .delete_file(),
+        Err(NamespacePathError::Conflict(_))
+    ));
+    create_clean_provider_placeholder(&root.root_path, provider, "directory/cold", "r1", "hash", 1);
+    let child = proof(&root.root_path, "directory/cold");
+    let guard =
+        NamespacePathGuard::open_for_empty_directory_delete(&root.root_path, &source).unwrap();
+    assert!(!directory_is_empty(&guard._source_handle).unwrap());
+    assert!(matches!(
+        guard.delete_empty_directory(),
+        Err(NamespacePathError::Conflict(_))
+    ));
+    assert_eq!(
+        proof(&root.root_path, "directory/cold").on_disk_data_size,
+        0
+    );
+    assert_eq!(
+        proof(&root.root_path, "directory/cold").physical_identity,
+        child.physical_identity
+    );
+    std::fs::remove_file(root.root_path.join("directory/cold")).unwrap();
+    std::fs::write(root.root_path.join("directory/.hidden"), b"retain").unwrap();
+    assert!(matches!(
+        NamespacePathGuard::open_for_empty_directory_delete(&root.root_path, &source)
+            .unwrap()
+            .delete_empty_directory(),
+        Err(NamespacePathError::Conflict(_))
+    ));
+    assert_eq!(
+        std::fs::read(root.root_path.join("directory/.hidden")).unwrap(),
+        b"retain"
+    );
+    std::fs::remove_file(root.root_path.join("directory/.hidden")).unwrap();
+    let guard =
+        NamespacePathGuard::open_for_empty_directory_delete(&root.root_path, &source).unwrap();
+    assert!(directory_is_empty(&guard._source_handle).unwrap());
+    let late_child = std::fs::write(root.root_path.join("directory/late"), b"late");
+    // Reproduce insertion AFTER the last successful empty enumeration. Some
+    // Windows paths permit insertion without opening a conflicting parent
+    // handle, so native nonrecursive disposition must be the final guard.
+    let disposition = guard.unlink_retaining_parents();
+    if late_child.is_ok() {
+        assert!(matches!(disposition, Err(NamespacePathError::Conflict(_))));
+        assert_eq!(
+            std::fs::read(root.root_path.join("directory/late")).unwrap(),
+            b"late"
+        );
+    } else {
+        assert!(disposition.is_ok());
+        assert!(!root.root_path.join("directory").exists());
+    }
+}
+
+#[test]
 fn physical_id_recovery_finds_moved_sources_without_reading_content() {
     let (root, provider) = registered_test_sync_root("namespace-recover-file-id");
     create_clean_provider_placeholder(&root.root_path, provider, "cold", "r1", "hash", 1);

@@ -389,12 +389,13 @@ is absent, preserving the first frozen payload and progress on later plans.
 Ordinary queue upserts are unsuitable: observed cache/content-check enrichment
 can change the candidate payload while its causal operation key stays the same.
 
-The executable file-delete executor uses the `cfapi-remote-namespace` scope and
+The executable namespace-delete executor uses the `cfapi-remote-namespace` scope and
 `enqueue_once`. Its production recovery/drain is wired before local absence and
 rename inference, and into existing work status/deadline processing. The planner
 caller is staged: snapshot reconciliation does not yet enqueue these candidates.
-Native tests enqueue real planned file jobs and replay them across executor
-reopens. Move/directory effects and their final caller cutover remain outstanding.
+Native tests enqueue real planned file and empty-directory jobs and replay them
+across executor reopens. Full planner integration and final caller cutover remain
+outstanding.
 
 Deletion requires a fresh clean cold or empty file under an exclusive source
 handle and the retained read-only ancestry capabilities. It never opens file
@@ -407,6 +408,24 @@ Rejected worker submissions retain admission through failure publication. The
 exclusive source also excludes ordinary file readers. Existing native sharing
 errors retain a retry deadline without requiring another remote event.
 
+Confirmed empty-directory deletion uses a dedicated exclusive, no-follow
+directory capability. `FILE_DIRECTORY_FILE` constrains listing access to a
+directory before it is opened. The executor checks the fresh clean binding and
+enumerates that held handle, skipping only `.` and `..`. It never opens children
+or removes them recursively. A child can arrive after enumeration even while
+the directory handle remains held, so the native nonrecursive disposition is
+the final emptiness check; a new child leaves a visible conflict and its contents
+intact. Dirty directories, ordinary replacements, case moves and redirecting
+reparses remain preserved. The same Prepared/Deleted receipt and atomic
+observation protocol applies to these directory jobs.
+
+Only directory-delete candidates without dependencies are executable in this
+stage. Planner dependencies describe semantic effects; they are not the issued
+occurrence keys, and move/delete scopes currently differ. The enqueuer rejects
+such directory dependency contracts until child receipts are linked explicitly.
+Nonempty directory integration, parent creation and directory moves remain later
+steps.
+
 Before the native delete disposition, the executor checkpoints the source proof.
 It closes the source while ancestry remains held, then checkpoints a positive
 deletion receipt. Exact namespace removal, source-revision fence and job completion
@@ -417,7 +436,7 @@ independent durable observation survives both publication CAS failure and later
 monitor scans. Malformed payload/progress becomes a visible conflict; an unknown
 origin reservation conservatively defers namespace work rather than disappearing.
 
-A file-delete pass executes at most 64 jobs. Active-origin protection is read once for the
+A namespace-delete pass executes at most 64 jobs. Active-origin protection is read once for the
 pass, and a complete error-aware recovery inventory is acquired lazily once when
 a checkpointed source is missing. Physical identities of ordinary entries are
 retained too. A source found at another path, a replacement, incomplete traversal,
