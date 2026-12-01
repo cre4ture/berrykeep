@@ -215,7 +215,7 @@ fn durable_move_publication_cas_retains_independent_observation_after_effect() {
         .1;
     let registry = crate::namespace_fetches::NamespaceFetches::for_root(&work.root);
     let _exclusive = registry.exclude(id).unwrap();
-    let held = std::cell::RefCell::new(None);
+    let held = std::cell::RefCell::new(super::super::execution::MoveHolds::default());
     let protection = work.journal_protection().unwrap();
     let control = WorkStore::open(work.store.path()).unwrap();
     let independent = PriorPath {
@@ -289,7 +289,7 @@ fn durable_move_committed_publication_recovers_before_ram_refresh_without_echo()
         .unwrap()
         .unwrap();
     let protection = work.journal_protection().unwrap();
-    let held = std::cell::RefCell::new(None);
+    let held = std::cell::RefCell::new(super::super::execution::MoveHolds::default());
     let registry = crate::namespace_fetches::NamespaceFetches::for_root(&work.root);
     let file_id = PhysicalSourceProof::capture(&work.root, "A")
         .unwrap()

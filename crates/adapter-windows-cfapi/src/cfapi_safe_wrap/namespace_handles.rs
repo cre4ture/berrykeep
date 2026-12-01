@@ -19,6 +19,12 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_CLOUD;
+mod projection;
+pub(crate) use projection::{OwnedStage, StageOpen};
+
+pub(crate) struct HeldNamespaceParents {
+    _held: Vec<File>,
+}
 
 #[derive(Debug)]
 pub enum NamespacePathError {
@@ -228,42 +234,7 @@ impl NamespacePathGuard {
             ));
         }
         self.revalidate_ancestry()?;
-        let leaf = target.rsplit('/').next().expect("checked nonempty path");
-        let units: Vec<u16> = leaf.encode_utf16().collect();
-        let offset = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
-        let length = (offset + units.len() * 2).max(std::mem::size_of::<FILE_RENAME_INFORMATION>());
-        // Aligned storage for the variable-length native structure.
-        let mut storage = vec![0u64; length.div_ceil(8)];
-        let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
-        unsafe {
-            (*info).FileNameLength = (units.len() * 2) as u32;
-            std::ptr::copy_nonoverlapping(
-                units.as_ptr(),
-                (*info).FileName.as_mut_ptr(),
-                units.len(),
-            );
-        }
-        let mut io = IO_STATUS_BLOCK::default();
-        let status = unsafe {
-            NtSetInformationFile(
-                self._source_handle.as_raw_handle().cast(),
-                &mut io,
-                info.cast(),
-                length as u32,
-                FileRenameInformation,
-            )
-        };
-        if status < 0 {
-            let error =
-                std::io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32);
-            return Err(if error.kind() == std::io::ErrorKind::AlreadyExists {
-                NamespacePathError::Conflict(
-                    "move destination already exists; both objects retained".into(),
-                )
-            } else {
-                NamespacePathError::Retry(error.into())
-            });
-        }
+        rename_file_handle(&self._source_handle, &target)?;
         self.source.relative_path = target;
         Ok(())
     }
@@ -287,51 +258,20 @@ impl NamespacePathGuard {
         identity: &crate::helpers::PlaceholderFileIdentity,
         size: u64,
     ) -> GuardResult<()> {
-        use windows_sys::Win32::Storage::CloudFilters::*;
         if !self.exclusive || !self.metadata_write || self.source.is_dir {
             return Err(NamespacePathError::Conflict(
                 "metadata rebinding requires exclusive file move capability".into(),
             ));
         }
-        let size = i64::try_from(size).map_err(|_| {
-            NamespacePathError::Conflict("target size exceeds filesystem limit".into())
-        })?;
         self.revalidate_ancestry()?;
-        let raw = self._source_handle.as_raw_handle().cast();
-        // The only dirty transition permitted here is our receipt-proven rename.
-        super::set_in_sync_state(raw, CF_IN_SYNC_STATE_IN_SYNC, None)
-            .map_err(NamespacePathError::Retry)?;
-        let metadata = CF_FS_METADATA {
-            FileSize: size,
-            BasicInfo: FILE_BASIC_INFO {
-                LastWriteTime: identity
-                    .remote_modified_at_unix
-                    .and_then(crate::helpers::unix_seconds_to_windows_file_time)
-                    .unwrap_or(0),
-                ..Default::default()
-            },
-        };
-        super::update_placeholder(
-            raw,
-            Some(&metadata),
-            &identity.encoded(),
-            None,
-            CF_UPDATE_FLAG_MARK_IN_SYNC | CF_UPDATE_FLAG_ALLOW_PARTIAL | CF_UPDATE_FLAG_DEHYDRATE,
-        )
-        .map_err(NamespacePathError::Retry)
+        bind_cold_file(&self._source_handle, identity, size)
     }
 
-    /// Consumes the exclusive source handle, retaining its protected ancestry
-    /// until the delete disposition has been committed by closing that handle.
-    /// The caller must checkpoint durable origin and exclude queued FETCH_DATA first.
-    pub(crate) fn delete_file(self) -> GuardResult<()> {
-        self.delete_file_observing(|| {})
-    }
-
-    fn delete_file_observing(self, source_closed: impl FnOnce()) -> GuardResult<()> {
+    /// Retain both source ancestry and target capabilities until journal/RAM publication.
+    pub(crate) fn delete_retaining_parents(self) -> GuardResult<HeldNamespaceParents> {
         if !self.exclusive || self.source.is_dir {
             return Err(NamespacePathError::Conflict(
-                "file deletion requires an exclusive file capability".into(),
+                "file deletion requires exclusive file capability".into(),
             ));
         }
         self.revalidate_ancestry()?;
@@ -352,8 +292,19 @@ impl NamespacePathGuard {
             ));
         }
         drop(self._source_handle);
+        Ok(HeldNamespaceParents { _held: self._held })
+    }
+    /// Consumes the exclusive source handle, retaining its protected ancestry
+    /// until the delete disposition has been committed by closing that handle.
+    /// The caller must checkpoint durable origin and exclude queued FETCH_DATA first.
+    pub(crate) fn delete_file(self) -> GuardResult<()> {
+        self.delete_file_observing(|| {})
+    }
+
+    fn delete_file_observing(self, source_closed: impl FnOnce()) -> GuardResult<()> {
+        let parents = self.delete_retaining_parents()?;
         source_closed();
-        drop(self._held);
+        drop(parents);
         Ok(())
     }
 
@@ -555,6 +506,17 @@ fn open_relative(
     sharing: u32,
     directory: bool,
 ) -> GuardResult<File> {
+    open_relative_with_ea(parent, component, access, sharing, directory, None)
+}
+
+fn open_relative_with_ea(
+    parent: &File,
+    component: &str,
+    access: u32,
+    sharing: u32,
+    directory: bool,
+    creation_ea: Option<&[u8]>,
+) -> GuardResult<File> {
     // A single component plus OPEN_REPARSE_POINT prevents unchecked intermediate resolution.
     if component.contains(['/', '\\', ':', '\0']) {
         return Err(NamespacePathError::Conflict(
@@ -594,13 +556,17 @@ fn open_relative(
             std::ptr::null(),
             0,
             sharing,
-            FILE_OPEN,
+            if creation_ea.is_some() {
+                windows_sys::Wdk::Storage::FileSystem::FILE_CREATE
+            } else {
+                FILE_OPEN
+            },
             FILE_OPEN_REPARSE_POINT
                 | FILE_OPEN_FOR_BACKUP_INTENT
                 | FILE_SYNCHRONOUS_IO_NONALERT
                 | if directory { FILE_DIRECTORY_FILE } else { 0 },
-            std::ptr::null(),
-            0,
+            creation_ea.map_or(std::ptr::null(), |ea| ea.as_ptr().cast()),
+            creation_ea.map_or(0, |ea| ea.len() as u32),
         )
     };
     if result < 0 {
@@ -640,3 +606,72 @@ fn cloud_tag(tag: u32) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+fn rename_file_handle(file: &File, target: &str) -> GuardResult<()> {
+    let leaf = target.rsplit('/').next().expect("checked target path");
+    let units: Vec<u16> = leaf.encode_utf16().collect();
+    let offset = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
+    let length = (offset + units.len() * 2).max(std::mem::size_of::<FILE_RENAME_INFORMATION>());
+    // Aligned storage for the variable-length native structure.
+    let mut storage = vec![0u64; length.div_ceil(8)];
+    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+    unsafe {
+        (*info).FileNameLength = (units.len() * 2) as u32;
+        std::ptr::copy_nonoverlapping(units.as_ptr(), (*info).FileName.as_mut_ptr(), units.len());
+    }
+    let mut io = IO_STATUS_BLOCK::default();
+    let status = unsafe {
+        NtSetInformationFile(
+            file.as_raw_handle().cast(),
+            &mut io,
+            info.cast(),
+            length as u32,
+            FileRenameInformation,
+        )
+    };
+    if status < 0 {
+        let error =
+            std::io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32);
+        return Err(if error.kind() == std::io::ErrorKind::AlreadyExists {
+            NamespacePathError::Conflict(
+                "move destination already exists; both objects retained".into(),
+            )
+        } else {
+            NamespacePathError::Retry(error.into())
+        });
+    }
+    Ok(())
+}
+
+fn bind_cold_file(
+    file: &File,
+    identity: &crate::helpers::PlaceholderFileIdentity,
+    size: u64,
+) -> GuardResult<()> {
+    use windows_sys::Win32::Storage::CloudFilters::*;
+    let size = i64::try_from(size)
+        .map_err(|_| NamespacePathError::Conflict("target size exceeds filesystem limit".into()))?;
+
+    let raw = file.as_raw_handle().cast();
+    // The only dirty transition permitted here is our receipt-proven rename.
+    super::set_in_sync_state(raw, CF_IN_SYNC_STATE_IN_SYNC, None)
+        .map_err(NamespacePathError::Retry)?;
+    let metadata = CF_FS_METADATA {
+        FileSize: size,
+        BasicInfo: FILE_BASIC_INFO {
+            LastWriteTime: identity
+                .remote_modified_at_unix
+                .and_then(crate::helpers::unix_seconds_to_windows_file_time)
+                .unwrap_or(0),
+            ..Default::default()
+        },
+    };
+    super::update_placeholder(
+        raw,
+        Some(&metadata),
+        &identity.encoded(),
+        None,
+        CF_UPDATE_FLAG_MARK_IN_SYNC | CF_UPDATE_FLAG_ALLOW_PARTIAL | CF_UPDATE_FLAG_DEHYDRATE,
+    )
+    .map_err(NamespacePathError::Retry)
+}

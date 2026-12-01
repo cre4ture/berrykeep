@@ -354,6 +354,9 @@ impl Uploader for JournaledUploader {
                 .enqueue_upload(path, object_id, revision, length)?;
             anyhow::bail!("upload is waiting for its pending namespace operation: {path}");
         }
+        if !path.ends_with('/') && self.work.projection_reserves_upload(path)? {
+            anyhow::bail!("upload is waiting for its owned projection origin: {path}");
+        }
         if let Some(observed) = observed
             && observed.object_id.as_deref().is_some()
             && (observed.object_id.as_deref() != object_id

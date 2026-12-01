@@ -1,5 +1,6 @@
 use super::super::*;
 use super::{FileMove, MovePhase, MoveProgress, REMOTE_MOVE_SCOPE};
+mod projection;
 mod recovery;
 use crate::placeholder_metadata::{
     RemoteObjectResolution, ResolvedRemoteObject,

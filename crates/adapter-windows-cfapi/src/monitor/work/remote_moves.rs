@@ -1,4 +1,4 @@
-//! Immutable same-parent file placements. A completion occurrence is distinct
+//! Immutable file placements. A completion occurrence is distinct
 //! from object revision: replication may restore a path without changing either
 //! the object, inode or revision.
 use super::journal::JournalPayload;
@@ -11,6 +11,7 @@ use crate::placeholder_metadata::{NamespacePathError, NamespacePathGuard};
 use sync_agent_core::sync_work::{ObservationChange, PublicationOutcome, WorkLease};
 
 mod execution;
+mod projection;
 pub(super) const REMOTE_MOVE_SCOPE: &str = "cfapi-remote-file-move";
 pub(super) const PLACEMENT_SCOPE: &str = "cfapi-accepted-placement";
 pub(super) const MOVE_FENCE_SCOPE: &str = "cfapi-remote-move-sources";
@@ -47,6 +48,13 @@ struct FileMove {
     target_placement: Placement,
     target: sync_core::NamespaceEntry,
     source_fence: Option<RevisionFence>,
+    route: MoveRoute,
+}
+
+#[derive(Serialize, Deserialize)]
+enum MoveRoute {
+    SameParent,
+    Projection { path: String, nonce: uuid::Uuid },
 }
 
 impl journal::JournalPayload for FileMove {
@@ -76,8 +84,6 @@ impl journal::JournalPayload for FileMove {
                 && journal::path(&source.relative_path).as_deref()
                     == Some(source.relative_path.as_str())
                 && journal::path(target_path).as_deref() == Some(target_path.as_str())
-                && source.relative_path.rsplit_once('/').map(|(p, _)| p)
-                    == target_path.rsplit_once('/').map(|(p, _)| p)
                 && source.relative_path != *target_path
                 && self.target.kind == sync_core::EntryKind::File
                 && self.target.path == *target_path
@@ -95,6 +101,24 @@ impl journal::JournalPayload for FileMove {
             "unsupported or inconsistent immutable file placement"
         );
         self.target_identity()?;
+        match &self.route {
+            MoveRoute::SameParent => anyhow::ensure!(
+                parent(&source.relative_path) == parent(target_path),
+                "same-parent route differs"
+            ),
+            MoveRoute::Projection { path, nonce } => {
+                anyhow::ensure!(
+                    parent(&source.relative_path) != parent(target_path)
+                        && journal::path(path).as_deref() == Some(path.as_str())
+                        && parent(path) == parent(target_path)
+                        && path.rsplit('/').next()
+                            == Some(format!(".berrykeep-stage-{nonce}").as_str())
+                        && path != target_path
+                        && !nonce.is_nil(),
+                    "invalid issued projection stage"
+                );
+            }
+        }
         if let Some(previous) = &self.previous_placement {
             previous.validate_key(id.expect("validated ID"))?;
         }
@@ -191,12 +215,6 @@ impl CfapiWork {
             else {
                 continue;
             };
-            // Cross-directory projection has a distinct capability/protocol.
-            anyhow::ensure!(
-                effect.source.relative_path.rsplit_once('/').map(|(p, _)| p)
-                    == target_path.rsplit_once('/').map(|(p, _)| p),
-                "cross-directory file move requires staged projection"
-            );
             let id = effect
                 .source
                 .object_id
@@ -243,6 +261,18 @@ impl CfapiWork {
                 },
                 target: matching[0].clone(),
                 source_fence,
+                route: if parent(&effect.source.relative_path) == parent(target_path) {
+                    MoveRoute::SameParent
+                } else {
+                    let nonce = uuid::Uuid::new_v4();
+                    MoveRoute::Projection {
+                        path: parent(target_path).map_or_else(
+                            || format!(".berrykeep-stage-{nonce}"),
+                            |parent| format!("{parent}/.berrykeep-stage-{nonce}"),
+                        ),
+                        nonce,
+                    }
+                },
             };
             let mut job = PlannedWork::new(
                 operation_key(effect, payload.previous_placement.as_ref())?,
@@ -267,6 +297,9 @@ impl CfapiWork {
             sources.push(intent.effect.source.clone());
             paths.insert(intent.effect.source.relative_path);
             paths.insert(intent.target.path);
+            if let MoveRoute::Projection { path, .. } = intent.route {
+                paths.insert(path);
+            }
         }
         Ok((sources, paths))
     }
@@ -277,3 +310,7 @@ impl CfapiWork {
 
 #[cfg(test)]
 mod tests;
+
+fn parent(path: &str) -> Option<&str> {
+    path.rsplit_once('/').map(|(parent, _)| parent)
+}

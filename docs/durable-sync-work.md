@@ -496,8 +496,8 @@ moves, including case-only names. Its enqueue input must contain exactly matchin
 object/revision target metadata with a known logical size; required identity
 fields must round-trip within the CFAPI identity limit before any rename. This
 slice supports clean cold or empty files and existing destination parents.
-Resident/modified/partial source bytes remain conflicts. Cross-directory
-projection, directory effects and production snapshot-planner cutover follow
+Resident/modified/partial source bytes remain conflicts. Directory effects and
+production snapshot-planner cutover follow
 separately; the production planner does not enqueue these staged file jobs yet.
 Each origin scope drains at most 64 jobs per worker turn.
 
@@ -523,3 +523,32 @@ local-mutation fences remain absolute. Proof lookups stay batched by selected
 current keys, and causal history is retained on disk until a safe authoritative
 retirement protocol exists. Baseline and inventory RAM mutexes never overlap
 during materialization or namespace publication.
+
+Cross-directory cold/empty-file moves use an owned staging inode in the existing
+target parent. `NtCreateFile(FILE_CREATE)` installs its origin EA atomically with
+creation. The EA carries the immutable journal key and nonce; recovery additionally
+requires its frozen physical identity once checkpointed. Names or prefixes alone
+never establish ownership. Exact stage paths join both known and unsupported-row
+reservations. A moved ordinary stage is also deferred by a metadata-only EA lookup
+and an indexed, fresh active-job lookup, including when that envelope is unsupported;
+completed jobs do not block later local uploads.
+
+Progress records Creating, Created, Ready, Published and SourceDeleted. Newly
+created targets receive their own FETCH exclusion before conversion or binding;
+both admissions and strong ancestry capabilities remain through publication.
+Created recovery permits the owned, empty intermediate left between conversion
+and sizing. Ready requires the exact clean cold binding/size and never clears a
+later dirty flag. Nonreplacing same-parent staging publication can recover an
+equivalent target only with the nonce, checkpointed inode and exact target binding.
+Source cleanup uses the original exclusive handle, retains its ancestry after
+unlink, and checkpoints a positive receipt before atomic completion. Replayed
+cleanup checks a complete inventory for moved-source counterevidence while allowing
+only its exact authorized new target to share the object ID.
+
+A missing pre-checkpoint stage or missing source without a cleanup receipt stays
+an explicit ambiguity; it cannot create a second inode or retire local provenance.
+Unrelated destinations, replacement/dangling paths and modified/nonempty stages
+are preserved. Pre-effect sharing failures retry independently of new snapshots.
+Native tests cover conversion-before-sizing recovery, every creation/publication/
+cleanup boundary, independent nonce/inode proofs, source and target FETCH gates,
+collisions, reparse redirection, moved-stage upload suppression and zero-size files.

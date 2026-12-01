@@ -1,4 +1,14 @@
 use super::*;
+use crate::placeholder_metadata::source_proof::SourceInventory;
+
+type RecoveryInventory =
+    std::rc::Rc<std::cell::OnceCell<std::result::Result<SourceInventory, String>>>;
+#[derive(Default)]
+pub(super) struct MoveHolds {
+    pub(super) same_parent: Option<NamespacePathGuard>,
+    pub(super) projection: Option<super::projection::ProjectionHold>,
+    pub(super) recovery: RecoveryInventory,
+}
 
 type EffectResult<T> = std::result::Result<T, NamespacePathError>;
 pub(super) struct AcceptedMove {
@@ -19,6 +29,7 @@ fn value<T: Serialize>(v: T) -> EffectResult<serde_json::Value> {
 
 impl CfapiWork {
     pub(in crate::monitor::work) fn drain_remote_file_moves(&self) -> Result<()> {
+        let recovery = RecoveryInventory::default();
         for _ in 0..64 {
             let Some(lease) = self
                 .store
@@ -31,10 +42,11 @@ impl CfapiWork {
                 .as_str()
                 .unwrap_or("");
             let target_path = lease.work.payload["target"]["path"].as_str().unwrap_or("");
-            let gates = crate::path_operations::gates([
-                self.root.join(source_path),
-                self.root.join(target_path),
-            ]);
+            let mut paths = vec![self.root.join(source_path), self.root.join(target_path)];
+            if let Some(stage) = lease.work.payload["route"]["Projection"]["path"].as_str() {
+                paths.push(self.root.join(stage));
+            }
+            let gates = crate::path_operations::gates(paths);
             let _paths = gates
                 .iter()
                 .map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner()))
@@ -46,7 +58,11 @@ impl CfapiWork {
                 .and_then(|id| fetches.exclude(id));
             // Retain source capability AND FETCH exclusion until observations
             // and both RAM views have been published. Never overlap RAM locks.
-            let held = std::cell::RefCell::new(None);
+            let held = std::cell::RefCell::new(MoveHolds {
+                same_parent: None,
+                projection: None,
+                recovery: recovery.clone(),
+            });
             let accepted = std::cell::RefCell::new(None);
             let (result, publication) =
                 self.store.execute_with_observations(&lease, || {
@@ -120,25 +136,15 @@ impl CfapiWork {
         lease: &WorkLease,
         protection: &journal::JournalProtection,
         fetch_excluded: bool,
-        held: &std::cell::RefCell<Option<NamespacePathGuard>>,
+        held: &std::cell::RefCell<MoveHolds>,
     ) -> EffectResult<(Vec<ObservationChange>, AcceptedMove)> {
         let job: FileMove = journal::decode(&lease.work)
             .map_err(|e| conflict(format!("invalid durable move payload: {e:#}")))?;
-        let progress: Option<MoveProgress> = lease
-            .progress
-            .clone()
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|e| conflict(format!("invalid durable move progress: {e}")))?;
         let source = &job.effect.source;
         let id = source.object_id.as_deref().expect("validated ID");
         let target = &job.target;
         let target_revision = target.version.as_deref().expect("validated revision");
-        if source.provider_instance_id != Some(self.provider)
-            || progress
-                .as_ref()
-                .is_some_and(|p| !source.same_binding(&p.source))
-        {
+        if source.provider_instance_id != Some(self.provider) {
             return Err(conflict("provider/source proof changed"));
         }
         for path in [&source.relative_path, &target.path] {
@@ -199,28 +205,43 @@ impl CfapiWork {
                 "queued or active FETCH_DATA owns move source"
             )));
         }
-        let checkpoint = |phase| -> EffectResult<()> {
-            if !self
-                .store
-                .checkpoint(
-                    lease,
-                    &value(MoveProgress {
-                        phase,
-                        source: source.clone(),
-                    })?,
-                )
-                .map_err(retry)?
+        if let MoveRoute::Projection { .. } = &job.route {
+            self.apply_projection(lease, &job, held)?;
+        } else {
+            let progress: Option<MoveProgress> = lease
+                .progress
+                .clone()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| conflict(format!("invalid durable move progress: {e}")))?;
+            if progress
+                .as_ref()
+                .is_some_and(|p| !source.same_binding(&p.source))
             {
-                return Err(conflict("move ownership superseded"));
+                return Err(conflict("move checkpoint source changed"));
             }
-            Ok(())
-        };
-        let phase = progress
-            .as_ref()
-            .map(|p| p.phase)
-            .unwrap_or(MovePhase::Prepared);
-        let guard = if phase == MovePhase::Prepared {
-            let mut guard = NamespacePathGuard::open_for_move(
+            let checkpoint = |phase| -> EffectResult<()> {
+                if !self
+                    .store
+                    .checkpoint(
+                        lease,
+                        &value(MoveProgress {
+                            phase,
+                            source: source.clone(),
+                        })?,
+                    )
+                    .map_err(retry)?
+                {
+                    return Err(conflict("move ownership superseded"));
+                }
+                Ok(())
+            };
+            let phase = progress
+                .as_ref()
+                .map(|p| p.phase)
+                .unwrap_or(MovePhase::Prepared);
+            let guard = if phase == MovePhase::Prepared {
+                let mut guard = NamespacePathGuard::open_for_move(
                 &self.root,
                 source,
                 Some(&target.path),
@@ -235,82 +256,84 @@ impl CfapiWork {
                 }
                 other => other,
             })?;
-            if !super::super::remote_namespace::clean_nonresident_or_empty(guard.source_proof())
-                || guard.source_proof().logical_size != source.logical_size
-            {
-                return Err(conflict(
-                    "move requires clean cold or empty source; resident/dirty/partial bytes retained",
-                ));
-            }
-            checkpoint(MovePhase::Prepared)?;
-            guard.rename_same_parent(&target.path)?;
-            // A crash before this positive receipt remains an explicit conflict;
-            // missing source or matching target by itself is not effect authority.
-            checkpoint(MovePhase::Renamed)?;
-            guard
-        } else {
-            if !crate::path_operations::canonical_key(std::path::Path::new(&source.relative_path))
+                if !super::super::remote_namespace::clean_nonresident_or_empty(guard.source_proof())
+                    || guard.source_proof().logical_size != source.logical_size
+                {
+                    return Err(conflict(
+                        "move requires clean cold or empty source; resident/dirty/partial bytes retained",
+                    ));
+                }
+                checkpoint(MovePhase::Prepared)?;
+                guard.rename_same_parent(&target.path)?;
+                // A crash before this positive receipt remains an explicit conflict;
+                // missing source or matching target by itself is not effect authority.
+                checkpoint(MovePhase::Renamed)?;
+                guard
+            } else {
+                if !crate::path_operations::canonical_key(std::path::Path::new(
+                    &source.relative_path,
+                ))
                 .eq(&crate::path_operations::canonical_key(
                     std::path::Path::new(&target.path),
-                ))
-            {
-                match std::fs::symlink_metadata(self.root.join(&source.relative_path)) {
-                    Ok(_) => {
-                        return Err(conflict(
-                            "source path reappeared after move receipt; replacement retained",
-                        ));
+                )) {
+                    match std::fs::symlink_metadata(self.root.join(&source.relative_path)) {
+                        Ok(_) => {
+                            return Err(conflict(
+                                "source path reappeared after move receipt; replacement retained",
+                            ));
+                        }
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                            ) => {}
+                        Err(error) => return Err(retry(error.into())),
                     }
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                        ) => {}
-                    Err(error) => return Err(retry(error.into())),
                 }
+                let fresh = PhysicalSourceProof::capture(&self.root, &target.path)
+                    .map_err(retry)?
+                    .ok_or_else(|| {
+                        conflict("receipt target missing or unbound; user placement retained")
+                    })?;
+                if fresh.physical_identity != source.physical_identity
+                    || fresh.object_id != source.object_id
+                    || fresh.provider_instance_id != source.provider_instance_id
+                    || fresh.is_dir
+                    || !((fresh.identity_path == source.identity_path
+                        && fresh.revision == source.revision)
+                        || (fresh.identity_path == target.path
+                            && fresh.revision.as_deref() == Some(target_revision)))
+                {
+                    return Err(conflict(
+                        "receipt target physical or namespace binding changed",
+                    ));
+                }
+                NamespacePathGuard::open_for_move(&self.root, &fresh, None)?
+            };
+            let fresh = guard.refresh_proof(&self.root)?;
+            let already_bound = fresh.identity_path == target.path
+                && fresh.revision.as_deref() == Some(target_revision)
+                && fresh.logical_size == target.size_bytes.expect("validated size")
+                && fresh.modified_data_size == 0
+                && fresh.in_sync;
+            if !already_bound {
+                if phase == MovePhase::Bound
+                    || fresh.modified_data_size != 0
+                    || fresh.on_disk_data_size != 0
+                    || fresh.logical_size != source.logical_size
+                {
+                    return Err(conflict(
+                        "moved receipt acquired local or unexpected content; no metadata rebase",
+                    ));
+                }
+                let identity = job
+                    .target_identity()
+                    .map_err(|e| conflict(format!("invalid target binding: {e:#}")))?;
+                guard.bind_moved_file(&identity, target.size_bytes.expect("validated size"))?;
             }
-            let fresh = PhysicalSourceProof::capture(&self.root, &target.path)
-                .map_err(retry)?
-                .ok_or_else(|| {
-                    conflict("receipt target missing or unbound; user placement retained")
-                })?;
-            if fresh.physical_identity != source.physical_identity
-                || fresh.object_id != source.object_id
-                || fresh.provider_instance_id != source.provider_instance_id
-                || fresh.is_dir
-                || !((fresh.identity_path == source.identity_path
-                    && fresh.revision == source.revision)
-                    || (fresh.identity_path == target.path
-                        && fresh.revision.as_deref() == Some(target_revision)))
-            {
-                return Err(conflict(
-                    "receipt target physical or namespace binding changed",
-                ));
-            }
-            NamespacePathGuard::open_for_move(&self.root, &fresh, None)?
-        };
-        let fresh = guard.refresh_proof(&self.root)?;
-        let already_bound = fresh.identity_path == target.path
-            && fresh.revision.as_deref() == Some(target_revision)
-            && fresh.logical_size == target.size_bytes.expect("validated size")
-            && fresh.modified_data_size == 0
-            && fresh.in_sync;
-        if !already_bound {
-            if phase == MovePhase::Bound
-                || fresh.modified_data_size != 0
-                || fresh.on_disk_data_size != 0
-                || fresh.logical_size != source.logical_size
-            {
-                return Err(conflict(
-                    "moved receipt acquired local or unexpected content; no metadata rebase",
-                ));
-            }
-            let identity = job
-                .target_identity()
-                .map_err(|e| conflict(format!("invalid target binding: {e:#}")))?;
-            guard.bind_moved_file(&identity, target.size_bytes.expect("validated size"))?;
+            checkpoint(MovePhase::Bound)?;
+            held.borrow_mut().same_parent = Some(guard);
         }
-        checkpoint(MovePhase::Bound)?;
-        *held.borrow_mut() = Some(guard);
         Ok((
             vec![
                 ObservationChange {
