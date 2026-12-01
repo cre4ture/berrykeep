@@ -1,4 +1,5 @@
 use super::*;
+use sync_agent_core::sync_work::WorkConflict;
 mod namespace;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, clap::ValueEnum)]
@@ -14,7 +15,7 @@ struct ResolutionRequest {
     path: String,
     strategy: ResolutionStrategy,
     scope: String,
-    reviewed: PlannedWork,
+    reviewed: WorkConflict,
 }
 
 fn payload_error(scope: &str, job: &PlannedWork) -> Option<String> {
@@ -82,12 +83,6 @@ fn validated_resolution_path(path: &str) -> Result<String> {
     Ok(path)
 }
 
-fn review_token(scope: &str, work: &PlannedWork) -> Result<String> {
-    Ok(blake3::hash(&serde_json::to_vec(&(scope, work))?)
-        .to_hex()
-        .to_string())
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ConflictDescription {
     pub path: String,
@@ -109,6 +104,13 @@ impl ConflictDescription {
 }
 
 impl CfapiWork {
+    fn is_current_review(&self, scope: &str, reviewed: &WorkConflict) -> Result<bool> {
+        Ok(self
+            .store
+            .conflict_detail(scope, &reviewed.work.key)?
+            .is_some_and(|current| current.same_review(reviewed)))
+    }
+
     /// Enqueue the caller's exact reviewed intent. A newer conflict must be
     /// reviewed again; a path alone never authorizes whatever happens to be current.
     pub(crate) fn request_resolution(
@@ -116,8 +118,9 @@ impl CfapiWork {
         path: &str,
         strategy: ResolutionStrategy,
         scope: &str,
-        reviewed: &PlannedWork,
+        reviewed: &WorkConflict,
     ) -> Result<()> {
+        let work = &reviewed.work;
         let path = validated_resolution_path(path)?;
         anyhow::ensure!(
             matches!(strategy, ResolutionStrategy::KeepLocal),
@@ -125,18 +128,17 @@ impl CfapiWork {
         );
         match scope {
             UPLOAD_SCOPE => {
-                journal::decode::<journal::UploadWork>(reviewed)?;
+                journal::decode::<journal::UploadWork>(work)?;
                 anyhow::ensure!(
-                    reviewed.key == path
-                        && reviewed.payload["path"].as_str() == Some(path.as_str()),
+                    work.key == path && work.payload["path"].as_str() == Some(path.as_str()),
                     "reviewed upload does not match the requested file"
                 );
-                upload_binding(reviewed)?;
+                upload_binding(work)?;
             }
             LOCAL_SCOPE => {
-                let intent = journal::decode::<LocalMutation>(reviewed)?;
+                let intent = journal::decode::<LocalMutation>(work)?;
                 anyhow::ensure!(
-                    intent.object_id() == reviewed.key && namespace::mutation_path(&intent) == path,
+                    intent.object_id() == work.key && namespace::mutation_path(&intent) == path,
                     "reviewed namespace intent does not match the requested path"
                 );
             }
@@ -146,8 +148,8 @@ impl CfapiWork {
         }
         anyhow::ensure!(
             store
-                .conflict_detail(scope, &reviewed.key)?
-                .is_some_and(|current| current.work == *reviewed),
+                .conflict_detail(scope, &work.key)?
+                .is_some_and(|current| current.same_review(reviewed)),
             "conflict changed since review; list and review it again"
         );
         let request = ResolutionRequest {
@@ -180,8 +182,8 @@ impl CfapiWork {
                 if payload_error(scope, &conflict.work).is_some() {
                     continue;
                 }
-                if review_token(scope, &conflict.work)? == token {
-                    return Self::request_resolution(store, &path, strategy, scope, &conflict.work);
+                if conflict.review_token(scope)? == token {
+                    return Self::request_resolution(store, &path, strategy, scope, &conflict);
                 }
             }
         }
@@ -233,13 +235,13 @@ impl CfapiWork {
     ) -> Result<WorkResult> {
         let path = validated_resolution_path(&request.path)?;
         if !matches!(request.strategy, ResolutionStrategy::KeepLocal)
-            || request.reviewed.key != path
+            || request.reviewed.work.key != path
         {
             return Ok(WorkResult::Conflict(
                 "unsupported conflict decision; original conflict retained".into(),
             ));
         }
-        let (id, reviewed_revision) = upload_binding(&request.reviewed)?;
+        let (id, reviewed_revision) = upload_binding(&request.reviewed.work)?;
         let full = self.root.join(path.replace('/', "\\"));
         let gate = crate::path_operations::gate(&full);
         let _operation = gate.lock().unwrap_or_else(|e| e.into_inner());
@@ -248,11 +250,7 @@ impl CfapiWork {
                 "unsupported journal reservation protects this reviewed upload choice".into(),
             ));
         }
-        if !self
-            .store
-            .conflict_detail(UPLOAD_SCOPE, &path)?
-            .is_some_and(|current| current.work == request.reviewed)
-        {
+        if !self.is_current_review(UPLOAD_SCOPE, &request.reviewed)? {
             // Includes replay after authorization succeeded before this job's ack.
             return Ok(WorkResult::Complete);
         }
@@ -321,6 +319,9 @@ impl CfapiWork {
             ));
         }
         if !self.store.checkpoint(lease, &head)? {
+            return Ok(WorkResult::Complete);
+        }
+        if !self.is_current_review(UPLOAD_SCOPE, &request.reviewed)? {
             return Ok(WorkResult::Complete);
         }
         self.record_fence(
@@ -453,7 +454,7 @@ impl CfapiWork {
                     continue;
                 }
                 let token = if scope == UPLOAD_SCOPE || scope == LOCAL_SCOPE {
-                    Some(review_token(scope, &conflict.work)?)
+                    Some(conflict.review_token(scope)?)
                 } else {
                     None
                 };

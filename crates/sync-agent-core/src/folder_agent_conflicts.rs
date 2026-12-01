@@ -62,33 +62,48 @@ pub fn resolve_conflict_action(
     path: &str,
     strategy: ConflictResolutionStrategy,
     delete_conflict_copies_on_finish: bool,
+    review_token: Option<&str>,
 ) -> Result<ConflictResolutionResult> {
     let normalized_path = validate_user_relative_path_input(path)?;
 
-    if crate::folder_agent_runtime::materialization::unsupported_path(
+    let conflict = state_store.load_conflict(&normalized_path)?;
+    let path_state = crate::folder_agent_runtime::materialization::control_path_state(
         state_store,
         &normalized_path,
-    )? || state_store
-        .load_conflict(&normalized_path)?
-        .as_ref()
-        .is_some_and(crate::folder_agent_runtime::materialization::unsupported_conflict)
+    )?;
+    if path_state.unsupported
+        || conflict
+            .as_ref()
+            .is_some_and(crate::folder_agent_runtime::materialization::unsupported_conflict)
     {
         bail!(
             "unsupported queued operation cannot be resolved by this version; its work and local content are retained"
         );
     }
 
-    if let Some(conflict) = state_store
-        .load_conflict(&normalized_path)?
-        .filter(|conflict| conflict.reason == "queued_remote_materialization")
+    if review_token.is_some()
+        && conflict
+            .as_ref()
+            .is_none_or(|row| row.reason != "queued_remote_materialization")
     {
+        bail!("queued conflict changed; list and review it again before choosing a resolution");
+    }
+
+    if let Some(conflict) =
+        conflict.filter(|conflict| conflict.reason == "queued_remote_materialization")
+    {
+        let expected = conflict_review_token(&conflict)?
+            .ok_or_else(|| anyhow::anyhow!("unsupported queued conflict review"))?;
+        if review_token != Some(expected.as_str()) {
+            bail!("queued conflict requires its listed review token; refresh and review it again");
+        }
         crate::folder_agent_runtime::materialization::authorize_queued_conflict(
             state_store,
             &conflict,
             strategy,
             delete_conflict_copies_on_finish,
         )?;
-        let removed_conflict_rows = state_store.remove_conflict(&normalized_path)?;
+        let removed_conflict_rows = state_store.remove_reviewed_conflict(&conflict)?;
         return Ok(ConflictResolutionResult {
             path: normalized_path,
             strategy,
@@ -97,6 +112,12 @@ pub fn resolve_conflict_action(
             removed_conflict_rows,
             removed_conflict_copy_files: 0,
         });
+    }
+
+    if path_state.queued_conflict {
+        bail!(
+            "a durable queued conflict requires its listed review token; refresh and review it again"
+        );
     }
 
     match strategy {
@@ -258,6 +279,11 @@ pub fn resolve_conflict_action(
             }
         }
     }
+}
+
+/// Opaque token for the exact queued review shown by either the CLI or UI.
+pub fn conflict_review_token(conflict: &crate::StoredConflict) -> Result<Option<String>> {
+    crate::folder_agent_runtime::materialization::queued_review_token(conflict)
 }
 
 pub fn upload_local_file(

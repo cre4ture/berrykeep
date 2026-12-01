@@ -522,6 +522,14 @@ impl StartupStateStore {
         Ok(removed)
     }
 
+    /// Preserve a newer conflict published while a reviewed choice was applied.
+    pub fn remove_reviewed_conflict(&self, reviewed: &StoredConflict) -> Result<usize> {
+        Ok(self.sqlite_connection()?.execute(
+            "DELETE FROM conflicts WHERE path=?1 AND reason=?2 AND details_json=?3 AND created_unix_ms=?4",
+            params![reviewed.path,reviewed.reason,reviewed.details_json,reviewed.created_unix_ms],
+        )?)
+    }
+
     pub fn quarantine_corrupt(&self) -> Result<()> {
         if !self.path.exists() {
             return Ok(());

@@ -1,8 +1,8 @@
 use super::*;
-use crate::sync_work::{PlannedWork, WorkResult};
+use crate::sync_work::{PlannedWork, WorkConflict, WorkResult};
 use serde_json::json;
 
-fn conflicted() -> (WorkStore, WorkStore, PlannedWork) {
+fn conflicted() -> (WorkStore, WorkStore, WorkConflict) {
     let path = crate::test_support::test_root().join("work.sqlite");
     let journal = WorkStore::open(&path).unwrap();
     let work = PlannedWork::new("file", "file", json!({"revision":1}));
@@ -19,7 +19,8 @@ fn conflicted() -> (WorkStore, WorkStore, PlannedWork) {
         )
         .unwrap();
     let control = WorkStore::open(path).unwrap();
-    (journal, control, work)
+    let review = journal.conflict_detail(SCOPE, &work.key).unwrap().unwrap();
+    (journal, control, review)
 }
 
 #[test]

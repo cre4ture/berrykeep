@@ -367,6 +367,7 @@ fn a_fresh_implicit_parent_supersedes_pending_and_conflicted_ancestor_absence() 
     for conflicted in [false, true] {
         let mut f = Fixture::new();
         let old = queue_parent_absence(&mut f, conflicted);
+        let old_review = f.journal.conflict_detail(SCOPE, &old.key).unwrap();
         assert_eq!(old.key, "2:parent");
         if conflicted {
             assert!(f.state.load_conflict("parent").unwrap().is_some());
@@ -380,12 +381,14 @@ fn a_fresh_implicit_parent_supersedes_pending_and_conflicted_ancestor_absence() 
         let mut old_choice = old.payload.clone();
         old_choice["resolution"] =
             serde_json::to_value(crate::ConflictResolutionStrategy::KeepRemote).unwrap();
-        assert!(
-            !f.journal
-                .authorize_conflict(SCOPE, &old, &old_choice)
-                .unwrap(),
-            "a superseded absence cannot authorize removal of new remote children"
-        );
+        if let Some(old_review) = old_review {
+            assert!(
+                !f.journal
+                    .authorize_conflict(SCOPE, &old_review, &old_choice)
+                    .unwrap(),
+                "a superseded absence cannot authorize removal of new remote children"
+            );
+        }
         f.journal = WorkStore::open(f.journal.path()).unwrap();
         f.apply(vec![fresh_child()], &[]).unwrap();
         assert!(f.backend.local_entries.contains_key("parent/new-child"));

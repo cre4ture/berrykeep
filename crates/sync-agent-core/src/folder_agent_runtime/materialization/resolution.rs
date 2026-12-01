@@ -1,11 +1,14 @@
 use super::*;
+#[cfg(test)]
+mod tests;
 
 const CONFLICT_REASON: &str = "queued_remote_materialization";
 
-pub(super) fn publish_conflict(state: &StartupStateStore, job: &PlannedWork) -> Result<()> {
+pub(super) fn publish_conflict(state: &StartupStateStore, review: &WorkConflict) -> Result<()> {
+    let job = &review.work;
     match payload::decode(job) {
         Ok(work) => {
-            state.upsert_conflict(&work.path, CONFLICT_REASON, &serde_json::to_string(job)?)
+            state.upsert_conflict(&work.path, CONFLICT_REASON, &serde_json::to_string(review)?)
         }
         Err(_) => {
             let path = if payload::path_valid(&job.resource) {
@@ -25,17 +28,30 @@ pub(super) fn publish_conflict(state: &StartupStateStore, job: &PlannedWork) -> 
 pub(super) fn clear_resolved_conflict(
     journal: &WorkStore,
     state: &StartupStateStore,
-    path: &str,
+    observed: &crate::StoredConflict,
 ) -> Result<()> {
-    let Some(conflict) = state.load_conflict(path)? else {
+    if observed.reason != CONFLICT_REASON && observed.reason != payload::UNSUPPORTED_REASON {
         return Ok(());
-    };
-    let stale_unsupported = conflict.reason == payload::UNSUPPORTED_REASON
-        && !payload::blocked(path, &payload::reservation_paths(journal)?);
-    if conflict.reason == CONFLICT_REASON || stale_unsupported {
-        state.remove_conflict(path)?;
     }
+    if payload::has_queued_conflict(journal, &observed.path)?
+        || (observed.reason == payload::UNSUPPORTED_REASON
+            && payload::blocked(&observed.path, &payload::reservation_paths(journal)?))
+    {
+        return Ok(());
+    }
+    state.remove_reviewed_conflict(observed)?;
     Ok(())
+}
+
+pub(crate) fn queued_review_token(conflict: &crate::StoredConflict) -> Result<Option<String>> {
+    if conflict.reason != CONFLICT_REASON || payload::unsupported_conflict(conflict) {
+        return Ok(None);
+    }
+    let review: WorkConflict = serde_json::from_str(&conflict.details_json)?;
+    if payload::decode(&review.work)?.path != conflict.path {
+        return Ok(None);
+    }
+    Ok(Some(review.review_token(SCOPE)?))
 }
 
 pub(crate) fn authorize_queued_conflict(
@@ -44,8 +60,8 @@ pub(crate) fn authorize_queued_conflict(
     strategy: crate::ConflictResolutionStrategy,
     delete_copies: bool,
 ) -> Result<()> {
-    let job: PlannedWork = serde_json::from_str(&conflict.details_json)?;
-    let mut work = payload::decode(&job)?;
+    let review: WorkConflict = serde_json::from_str(&conflict.details_json)?;
+    let mut work = payload::decode(&review.work)?;
     if work.path != conflict.path {
         anyhow::bail!("queued conflict path does not match the reviewed operation");
     }
@@ -53,7 +69,7 @@ pub(crate) fn authorize_queued_conflict(
     work.preserve = false;
     work.delete_conflict_copies = delete_copies;
     let journal = WorkStore::open(state.path.with_file_name("sync-work.sqlite"))?;
-    if !journal.authorize_conflict(SCOPE, &job, &serde_json::to_value(work)?)? {
+    if !journal.authorize_conflict(SCOPE, &review, &serde_json::to_value(work)?)? {
         anyhow::bail!("queued conflict changed; refresh the conflict before choosing a resolution");
     }
     Ok(())

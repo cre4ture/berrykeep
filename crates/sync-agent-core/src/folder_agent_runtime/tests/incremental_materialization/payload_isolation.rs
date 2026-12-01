@@ -199,7 +199,7 @@ fn unsupported_completed_diagnostics_survive_startup_conflict_replacement_and_ca
     ] {
         assert!(
             crate::resolve_conflict_action(
-                &data, None, None, None, None, &f.scope, &f.state, "blocked", strategy, true
+                &data, None, None, None, None, &f.scope, &f.state, "blocked", strategy, true, None
             )
             .is_err()
         );
@@ -325,6 +325,7 @@ fn conflict_table_replacement_cannot_open_a_legacy_resolution_bypass() {
         "blocked",
         crate::ConflictResolutionStrategy::KeepLocal,
         false,
+        None,
     );
     assert!(
         result.is_err(),
@@ -491,7 +492,8 @@ fn controls_detect_unselected_unknown_descendants_and_old_diagnostics() {
                 &f.state,
                 "parent",
                 strategy,
-                true
+                true,
+                None
             )
             .is_err()
         );

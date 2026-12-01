@@ -23,7 +23,7 @@ impl CfapiWork {
         request: &ResolutionRequest,
         uploader: &dyn Uploader,
     ) -> Result<WorkResult> {
-        let intent = match journal::decode::<LocalMutation>(&request.reviewed) {
+        let intent = match journal::decode::<LocalMutation>(&request.reviewed.work) {
             Ok(intent) => intent,
             Err(error) => {
                 return Ok(WorkResult::Conflict(format!(
@@ -33,7 +33,7 @@ impl CfapiWork {
         };
         if !matches!(request.strategy, ResolutionStrategy::KeepLocal)
             || mutation_path(&intent) != validated_resolution_path(&request.path)?
-            || intent.object_id() != request.reviewed.key
+            || intent.object_id() != request.reviewed.work.key
         {
             return Ok(WorkResult::Conflict(
                 "unsupported namespace choice; original conflict retained".into(),
@@ -59,11 +59,7 @@ impl CfapiWork {
                 "unsupported journal reservation protects this reviewed namespace choice".into(),
             ));
         }
-        if !self
-            .store
-            .conflict_detail(LOCAL_SCOPE, &request.reviewed.key)?
-            .is_some_and(|current| current.work == request.reviewed)
-        {
+        if !self.is_current_review(LOCAL_SCOPE, &request.reviewed)? {
             return Ok(WorkResult::Complete);
         }
         let id = intent.object_id();
@@ -193,6 +189,9 @@ impl CfapiWork {
             )
         };
         if !self.store.checkpoint(lease, &head)? {
+            return Ok(WorkResult::Complete);
+        }
+        if !self.is_current_review(LOCAL_SCOPE, &request.reviewed)? {
             return Ok(WorkResult::Complete);
         }
         match head {

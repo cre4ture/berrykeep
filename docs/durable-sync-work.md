@@ -153,6 +153,23 @@ subsequent startup. Normal scheduling checks terminal
 retention at most once per day and retains seven days of historical terminal jobs,
 in addition to current desired completions and active prerequisites.
 
+Conflict choices bind to a persisted occurrence proof as well as the full work
+contract. Schema 5 assigns a fresh unpredictable proof atomically whenever a claim
+finishes in Conflict; cancellation, authorization and completion invalidate it.
+Unchanged plans and reopen preserve it, while a later identical conflict receives
+a different proof. Upgrades assign legacy conflicts their proof once under the
+same transaction that serializes schema migration. Diagnostic reason text does
+not authorize work. Conflict proofs are always read fresh; payload-envelope stamps
+deliberately ignore ordinary lifecycle changes and cannot cache these proofs.
+Both adapters carry the originally listed opaque review token through controls
+and replay. The folder CLI accepts `conflicts resolve <path> --review-token <token>`;
+JSON and table lists expose the token. The UI carries the token from its listed
+card and excludes the proof from rendered details. Missing or stale queued reviews
+are rejected even while startup replaces the diagnostic table. Conditional cleanup
+preserves newer publications and conflicts still present in the journal. Persisted
+CFAPI choices missing an occurrence proof become visible unsupported conflicts;
+they never acquire a fresh proof automatically.
+
 Unsupported folder operation payloads retain their original contract, progress,
 and dependencies. Selected opaque history is pinned against terminal pruning
 without rearming it or expanding partial reconciliation authority. A separate

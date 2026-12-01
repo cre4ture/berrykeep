@@ -5323,8 +5323,8 @@ mod tests {
                 crate::sync_work::now_ms(),
             )
             .unwrap();
-        let reviewed = journal.conflicts(scope).unwrap().remove(0);
-        let mut authorized = reviewed.payload.clone();
+        let reviewed = journal.conflict_details(scope).unwrap().remove(0);
+        let mut authorized = reviewed.work.payload.clone();
         authorized["resolution"] =
             serde_json::to_value(crate::ConflictResolutionStrategy::KeepRemote).unwrap();
         assert!(
@@ -5457,6 +5457,10 @@ mod tests {
                 "editing a conflicted path is not permission to overwrite it"
             );
             assert!(backend.operations.is_empty());
+            let review_token =
+                crate::conflict_review_token(&state.load_conflict("a.txt").unwrap().unwrap())
+                    .unwrap()
+                    .unwrap();
             crate::resolve_conflict_action(
                 &root,
                 Some("http://127.0.0.1:1"),
@@ -5468,6 +5472,7 @@ mod tests {
                 "a.txt",
                 strategy,
                 false,
+                Some(&review_token),
             )
             .unwrap();
             materialization::drain_remote_work(

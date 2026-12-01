@@ -435,8 +435,8 @@ pub(super) fn schedule_remote_snapshot<B: FolderAgentLocalBackend>(
     }
     if let Some(state) = state_store {
         let conflicts = match read_resources.as_ref() {
-            Some(resources) => journal.conflicts_for_resources(SCOPE, resources)?,
-            None => journal.conflicts(SCOPE)?,
+            Some(resources) => journal.conflict_details_for_resources(SCOPE, resources)?,
+            None => journal.conflict_details(SCOPE)?,
         };
         for job in conflicts {
             resolution::publish_conflict(state, &job)?;

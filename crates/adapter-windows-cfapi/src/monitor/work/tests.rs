@@ -95,6 +95,47 @@ fn seed_upload_conflict(work: &CfapiWork) {
 }
 
 #[test]
+fn bound_upload_list_token_is_not_reused_when_an_identical_conflict_returns() {
+    let work = CfapiWork::new(
+        root(),
+        uuid::Uuid::new_v4(),
+        WorkStore::open(":memory:").unwrap(),
+        RemoteAppliedTracker::default(),
+    )
+    .unwrap();
+    seed_upload_conflict(&work);
+    let old = CfapiWork::conflicts_in(&work.store)
+        .unwrap()
+        .remove(0)
+        .review_token
+        .unwrap();
+    work.store.cancel(UPLOAD_SCOPE, "a.txt").unwrap();
+    seed_upload_conflict(&work);
+    let fresh = CfapiWork::conflicts_in(&work.store)
+        .unwrap()
+        .remove(0)
+        .review_token
+        .unwrap();
+    assert_ne!(old, fresh);
+    assert!(
+        CfapiWork::request_reviewed_resolution(
+            &work.store,
+            "a.txt",
+            ResolutionStrategy::KeepLocal,
+            &old
+        )
+        .is_err()
+    );
+    CfapiWork::request_reviewed_resolution(
+        &work.store,
+        "a.txt",
+        ResolutionStrategy::KeepLocal,
+        &fresh,
+    )
+    .unwrap();
+}
+
+#[test]
 fn explicit_upload_resolution_rejects_a_superseded_review() {
     let work = CfapiWork::new(
         root(),
@@ -108,14 +149,13 @@ fn explicit_upload_resolution_rejects_a_superseded_review() {
         .store
         .conflict_detail(UPLOAD_SCOPE, "a.txt")
         .unwrap()
-        .unwrap()
-        .work;
+        .unwrap();
     let token = CfapiWork::conflicts_in(&work.store)
         .unwrap()
         .remove(0)
         .review_token
         .unwrap();
-    let mut newer = reviewed.clone();
+    let mut newer = reviewed.work.clone();
     newer.payload["revision"] = "r2".into();
     work.store.enqueue(UPLOAD_SCOPE, &[newer]).unwrap();
     let lease = work
@@ -204,8 +244,7 @@ fn explicit_bound_upload_keep_local_preserves_bytes_and_all_causal_fences() {
             .store
             .conflict_detail(UPLOAD_SCOPE, "a.txt")
             .unwrap()
-            .unwrap()
-            .work;
+            .unwrap();
         assert!(
             CfapiWork::request_resolution(
                 &work.store,
@@ -308,8 +347,7 @@ fn explicit_upload_resolution_replay_never_rebases_its_frozen_head() {
             .store
             .conflict_detail(UPLOAD_SCOPE, "a.txt")
             .unwrap()
-            .unwrap()
-            .work;
+            .unwrap();
         CfapiWork::request_resolution(
             &work.store,
             "a.txt",

@@ -1,5 +1,7 @@
 use super::*;
-use crate::sync_work::{ContentAvailability, PlannedWork, WorkResult, WorkStore, now_ms};
+use crate::sync_work::{
+    ContentAvailability, PlannedWork, WorkConflict, WorkResult, WorkStore, now_ms,
+};
 use serde::{Deserialize, Serialize};
 mod payload;
 mod planning;
@@ -8,11 +10,12 @@ mod scheduling;
 pub(super) use payload::{
     blocked as path_blocked, preserve_baseline as preserve_unsupported_baseline,
 };
-pub(crate) use payload::{unsupported_conflict, unsupported_path};
+pub(crate) use payload::{control_path_state, unsupported_conflict};
 #[cfg(test)]
 pub(super) use planning::folder_materialization_plan;
 use planning::schedule_remote_snapshot;
 pub(crate) use resolution::authorize_queued_conflict;
+pub(crate) use resolution::queued_review_token;
 pub(super) use scheduling::Schedule;
 
 const SCOPE: &str = "folder-materialization";
@@ -91,7 +94,7 @@ pub(super) fn blocked_local_paths(journal: &WorkStore) -> Result<BTreeSet<String
     Ok(paths)
 }
 pub(super) fn publish_conflicts(journal: &WorkStore, state: &StartupStateStore) -> Result<()> {
-    for job in journal.conflicts(SCOPE)? {
+    for job in journal.conflict_details(SCOPE)? {
         resolution::publish_conflict(state, &job)?;
     }
     payload::publish(journal, state)?;
@@ -238,10 +241,15 @@ pub(super) fn drain_remote_work<B: FolderAgentLocalBackend>(
             }
         };
         let mut item_outcome = RemoteApplyOutcome::default();
+        let mut observed_conflict = None;
         let retire = work.entry.is_none();
         let execute = || {
             let mut conflict = false;
             let result: Result<()> = (|| {
+                observed_conflict = state_store
+                    .map(|state| state.load_conflict(&work.path))
+                    .transpose()?
+                    .flatten();
                 if payload::blocked(&work.path, &reservations) {
                     anyhow::bail!(
                         "related unsupported folder operation retains namespace authority for {}",
@@ -523,8 +531,8 @@ pub(super) fn drain_remote_work<B: FolderAgentLocalBackend>(
             continue;
         }
         if matches!(result, WorkResult::Complete) {
-            if let Some(state) = state_store {
-                resolution::clear_resolved_conflict(journal, state, &work.path)?;
+            if let (Some(state), Some(observed)) = (state_store, observed_conflict.as_ref()) {
+                resolution::clear_resolved_conflict(journal, state, observed)?;
             }
             if work.delete_conflict_copies {
                 let _ = crate::delete_conflict_copies(&options.root_dir, &work.path)?;
@@ -546,8 +554,9 @@ pub(super) fn drain_remote_work<B: FolderAgentLocalBackend>(
         }
         if matches!(result, WorkResult::Conflict(_))
             && let Some(state) = state_store
+            && let Some(review) = journal.conflict_detail(SCOPE, &lease.work.key)?
         {
-            resolution::publish_conflict(state, &lease.work)?;
+            resolution::publish_conflict(state, &review)?;
         }
     }
     if options.run_once

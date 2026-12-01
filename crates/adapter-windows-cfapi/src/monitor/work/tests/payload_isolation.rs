@@ -550,12 +550,7 @@ fn reviewed_choices_cannot_bypass_unknown_accepted_receipt_reservations() {
         } else {
             path
         };
-        let reviewed = work
-            .store
-            .conflict_detail(scope, key)
-            .unwrap()
-            .unwrap()
-            .work;
+        let reviewed = work.store.conflict_detail(scope, key).unwrap().unwrap();
         CfapiWork::request_resolution(
             &work.store,
             path,

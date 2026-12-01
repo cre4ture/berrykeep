@@ -23,8 +23,9 @@ fn scope_envelope_stamp_ignores_execution_but_tracks_real_envelope_and_membershi
         .finish(&lease, WorkResult::Conflict("unsupported".into()), 102)
         .unwrap();
     assert_eq!(enqueued, store.envelope_stamp(scope).unwrap());
+    let reviewed = store.conflict_detail(scope, &item.key).unwrap().unwrap();
     store
-        .authorize_conflict(scope, &item, &json!({"revision":2}))
+        .authorize_conflict(scope, &reviewed, &json!({"revision":2}))
         .unwrap();
     let authorized = store.envelope_stamp(scope).unwrap();
     assert_ne!(enqueued, authorized);

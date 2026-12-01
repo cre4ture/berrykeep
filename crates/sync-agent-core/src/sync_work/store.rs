@@ -11,7 +11,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod envelope;
 mod heartbeat;
 pub use envelope::WorkEnvelopeStamp;
+mod conflicts;
 mod insertion;
+mod schema;
+pub use conflicts::WorkConflict;
 mod publication;
 mod selection;
 pub use publication::{ObservationChange, PublicationOutcome};
@@ -76,11 +79,6 @@ pub struct WorkChangeStamp {
     external_version: i64,
     local_changes: u64,
 }
-#[derive(Clone, Debug)]
-pub struct WorkConflict {
-    pub work: PlannedWork,
-    pub reason: String,
-}
 #[derive(Clone)]
 pub struct WorkStore {
     connection: Arc<Mutex<Connection>>,
@@ -136,7 +134,7 @@ impl WorkStore {
         {
             let mut connection = store.lock()?;
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute("UPDATE sync_work SET state='pending',token=token+1,lease_until=0,available_at=0 WHERE state='running'", [])?;
+            tx.execute("UPDATE sync_work SET state='pending',conflict_nonce=NULL,token=token+1,lease_until=0,available_at=0 WHERE state='running'", [])?;
             tx.execute("DELETE FROM sync_work_resources", [])?;
             tx.execute("DELETE FROM sync_work_ready", [])?;
             tx.execute("INSERT INTO sync_work_ready(scope,key,available_at)
@@ -180,75 +178,8 @@ impl WorkStore {
             CREATE TABLE IF NOT EXISTS sync_observations(scope TEXT PRIMARY KEY,payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS sync_path_observations(scope TEXT NOT NULL,path TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(scope,path));")?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version < 2 {
-            let has_finished = connection
-                .prepare("PRAGMA table_info(sync_work)")?
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .iter()
-                .any(|name| name == "finished_at");
-            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if !has_finished {
-                tx.execute(
-                    "ALTER TABLE sync_work ADD COLUMN finished_at INTEGER NOT NULL DEFAULT 0",
-                    [],
-                )?;
-            }
-            tx.execute("INSERT OR IGNORE INTO sync_work_dependencies(scope,key,dependency) SELECT w.scope,w.key,d.value FROM sync_work w,json_each(w.dependencies) d",[])?;
-            tx.execute_batch("DELETE FROM sync_work_ready;
-                INSERT INTO sync_work_ready(scope,key,available_at)
-                SELECT w.scope,w.key,CASE WHEN w.state='running' THEN w.lease_until ELSE max(w.available_at,coalesce(a.lease_until,0)) END
-                FROM sync_work w LEFT JOIN sync_work_resources a ON a.resource=w.resource
-                WHERE w.state IN ('pending','running') AND NOT EXISTS(
-                    SELECT 1 FROM sync_work_dependencies d LEFT JOIN sync_work p ON p.scope=d.scope AND p.key=d.dependency
-                    WHERE d.scope=w.scope AND d.key=w.key AND (p.state IS NULL OR p.state<>'complete'));
-                PRAGMA user_version=2;")?;
-            tx.commit()?;
-        }
-        if version < 3 {
-            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let has_progress = tx
-                .prepare("PRAGMA table_info(sync_work)")?
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .iter()
-                .any(|name| name == "progress");
-            if !has_progress {
-                tx.execute("ALTER TABLE sync_work ADD COLUMN progress TEXT", [])?;
-            }
-            tx.execute_batch("PRAGMA user_version=3")?;
-            tx.commit()?;
-        }
-        if version < 4 {
-            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let columns = tx
-                .prepare("PRAGMA table_info(sync_work)")?
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            if !columns.iter().any(|name| name == "folded_resource") {
-                tx.execute(
-                    "ALTER TABLE sync_work ADD COLUMN folded_resource TEXT NOT NULL DEFAULT ''",
-                    [],
-                )?;
-                let resources = tx
-                    .prepare("SELECT scope,key,resource FROM sync_work")?
-                    .query_map([], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                        ))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                for (scope, key, resource) in resources {
-                    tx.execute(
-                        "UPDATE sync_work SET folded_resource=?3 WHERE scope=?1 AND key=?2",
-                        params![scope, key, resource.to_lowercase()],
-                    )?;
-                }
-            }
-            tx.execute_batch("CREATE INDEX IF NOT EXISTS sync_work_folded_resource ON sync_work(folded_resource,scope,key); PRAGMA user_version=4;")?;
-            tx.commit()?;
+        if version < 5 {
+            schema::migrate(&mut connection)?;
         }
         connection.execute("CREATE INDEX IF NOT EXISTS sync_work_terminal ON sync_work(finished_at) WHERE state IN ('complete','cancelled')",[])?;
         let connection = Arc::new(Mutex::new(connection));
@@ -351,7 +282,7 @@ impl WorkStore {
             }
             let changed=tx.execute("INSERT INTO sync_work(scope,key,resource,payload,dependencies,folded_resource) VALUES(?1,?2,?3,?4,?5,?6)
                 ON CONFLICT(scope,key) DO UPDATE SET resource=excluded.resource,folded_resource=excluded.folded_resource,payload=excluded.payload,dependencies=excluded.dependencies,
-                generation=sync_work.generation+1,token=sync_work.token+1,state='pending',attempts=0,available_at=0,lease_until=0,error=NULL,progress=NULL,finished_at=0
+                generation=sync_work.generation+1,token=sync_work.token+1,state='pending',attempts=0,available_at=0,lease_until=0,error=NULL,progress=NULL,finished_at=0,conflict_nonce=NULL
                 WHERE sync_work.payload<>excluded.payload OR sync_work.dependencies<>excluded.dependencies OR sync_work.resource<>excluded.resource OR sync_work.state='cancelled'",
                 params![scope,item.key,item.resource,serde_json::to_string(&item.payload)?,serde_json::to_string(&item.depends_on)?,item.resource.to_lowercase()])?;
             if changed != 0 {
@@ -389,12 +320,12 @@ impl WorkStore {
                     .as_mut()
                     .expect("known changes")
                     .push(key.clone());
-                tx.execute("UPDATE sync_work SET state='cancelled',token=token+1,finished_at=?3 WHERE scope=?1 AND key=?2",params![scope,key,now_ms()])?;
+                tx.execute("UPDATE sync_work SET state='cancelled',conflict_nonce=NULL,token=token+1,finished_at=?3 WHERE scope=?1 AND key=?2",params![scope,key,now_ms()])?;
                 refresh_ready(&tx, scope, &key)?;
                 refresh_dependents(&tx, scope, &key)?;
             }
         } else if replace {
-            let cancelled = tx.execute("UPDATE sync_work SET state='cancelled',token=token+1,finished_at=?2 WHERE scope=?1 AND state<>'cancelled' AND NOT EXISTS(SELECT 1 FROM sync_work_desired d WHERE d.scope=sync_work.scope AND d.key=sync_work.key)",params![scope,now_ms()])? != 0;
+            let cancelled = tx.execute("UPDATE sync_work SET state='cancelled',conflict_nonce=NULL,token=token+1,finished_at=?2 WHERE scope=?1 AND state<>'cancelled' AND NOT EXISTS(SELECT 1 FROM sync_work_desired d WHERE d.scope=sync_work.scope AND d.key=sync_work.key)",params![scope,now_ms()])? != 0;
             envelopes_changed |= cancelled;
             if cancelled {
                 changed_keys = None;
@@ -547,7 +478,7 @@ impl WorkStore {
     pub fn cancel(&self, scope: &str, key: &str) -> Result<()> {
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed=tx.execute("UPDATE sync_work SET state='cancelled',token=token+1,finished_at=?3 WHERE scope=?1 AND key=?2 AND state IN ('pending','running','conflict')",params![scope,key,now_ms()])?;
+        let changed=tx.execute("UPDATE sync_work SET state='cancelled',conflict_nonce=NULL,token=token+1,finished_at=?3 WHERE scope=?1 AND key=?2 AND state IN ('pending','running','conflict')",params![scope,key,now_ms()])?;
         refresh_ready(&tx, scope, key)?;
         refresh_dependents(&tx, scope, key)?;
         tx.commit()?;
@@ -559,7 +490,7 @@ impl WorkStore {
     fn change_state(&self, scope: &str, key: &str, from: &str, to: &str) -> Result<()> {
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed=tx.execute("UPDATE sync_work SET state=?4,generation=generation+1,token=token+1,attempts=0,available_at=0,finished_at=0,progress=NULL WHERE scope=?1 AND key=?2 AND state=?3",params![scope,key,from,to])?;
+        let changed=tx.execute("UPDATE sync_work SET state=?4,conflict_nonce=NULL,generation=generation+1,token=token+1,attempts=0,available_at=0,finished_at=0,progress=NULL WHERE scope=?1 AND key=?2 AND state=?3",params![scope,key,from,to])?;
         refresh_ready(&tx, scope, key)?;
         refresh_dependents(&tx, scope, key)?;
         tx.commit()?;
@@ -567,40 +498,6 @@ impl WorkStore {
             self.bump_envelope(scope, Some(vec![key.to_owned()]));
         }
         Ok(())
-    }
-    /// Clear a conflict only after the adapter proves the desired state already
-    /// exists or has an explicit resolution. The payload check rejects stale proof.
-    pub fn complete_conflict(&self, scope: &str, work: &PlannedWork) -> Result<bool> {
-        let mut connection = self.lock()?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let applied=tx.execute("UPDATE sync_work SET state='complete',token=token+1,finished_at=?4,error=NULL WHERE scope=?1 AND key=?2 AND state='conflict' AND payload=?3",params![scope,work.key,serde_json::to_string(&work.payload)?,now_ms()])?==1;
-        if applied {
-            refresh_dependents(&tx, scope, &work.key)?;
-        }
-        tx.commit()?;
-        if applied {
-            self.bump_envelope(scope, Some(vec![work.key.clone()]));
-        }
-        Ok(applied)
-    }
-    /// Apply an explicit user resolution to exactly the conflict they reviewed.
-    pub fn authorize_conflict(
-        &self,
-        scope: &str,
-        work: &PlannedWork,
-        payload: &Value,
-    ) -> Result<bool> {
-        let mut connection = self.lock()?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let applied=tx.execute("UPDATE sync_work SET payload=?4,state='pending',generation=generation+1,token=token+1,attempts=0,available_at=0,error=NULL,progress=NULL WHERE scope=?1 AND key=?2 AND state='conflict' AND payload=?3",params![scope,work.key,serde_json::to_string(&work.payload)?,serde_json::to_string(payload)?])?==1;
-        if applied {
-            refresh_ready(&tx, scope, &work.key)?;
-        }
-        tx.commit()?;
-        if applied {
-            self.bump_envelope(scope, Some(vec![work.key.clone()]));
-        }
-        Ok(applied)
     }
     pub fn next_ready_at(&self, scope: &str) -> Result<Option<i64>> {
         Ok(self.lock()?.query_row(
@@ -655,38 +552,6 @@ impl WorkStore {
     }
     pub fn conflicts(&self, scope: &str) -> Result<Vec<PlannedWork>> {
         self.read_work(scope, "conflict")
-    }
-    pub fn conflict_details(&self, scope: &str) -> Result<Vec<WorkConflict>> {
-        self.read_conflict_details(scope, None)
-    }
-    pub fn conflict_detail(&self, scope: &str, key: &str) -> Result<Option<WorkConflict>> {
-        Ok(self
-            .read_conflict_details(scope, Some(key))?
-            .into_iter()
-            .next())
-    }
-    fn read_conflict_details(&self, scope: &str, key: Option<&str>) -> Result<Vec<WorkConflict>> {
-        let connection = self.lock()?;
-        let sql = if key.is_some() {
-            "SELECT key,resource,payload,dependencies,coalesce(error,'Sync operation conflict') FROM sync_work WHERE scope=?1 AND key=?2 AND state='conflict'"
-        } else {
-            "SELECT key,resource,payload,dependencies,coalesce(error,'Sync operation conflict') FROM sync_work WHERE scope=?1 AND state='conflict' AND ?2 IS NULL ORDER BY key"
-        };
-        let mut statement = connection.prepare(sql)?;
-        let mut rows = statement.query(params![scope, key])?;
-        let mut conflicts = Vec::new();
-        while let Some(row) = rows.next()? {
-            conflicts.push(WorkConflict {
-                work: PlannedWork {
-                    key: row.get(0)?,
-                    resource: row.get(1)?,
-                    payload: serde_json::from_str(&row.get::<_, String>(2)?)?,
-                    depends_on: serde_json::from_str(&row.get::<_, String>(3)?)?,
-                },
-                reason: row.get(4)?,
-            });
-        }
-        Ok(conflicts)
     }
     pub fn active_resources(&self, scope: &str) -> Result<Vec<String>> {
         Ok(self.lock()?.prepare("SELECT DISTINCT resource FROM sync_work WHERE scope=?1 AND state IN ('pending','running','conflict')")?.query_map([scope],|row|row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -808,7 +673,7 @@ fn finish_in_transaction(
             state = "complete";
         }
     }
-    let applied=tx.execute("UPDATE sync_work SET state=?5,error=?6,available_at=?7,lease_until=0,finished_at=?8 WHERE scope=?1 AND key=?2 AND generation=?3 AND token=?4 AND state='running' AND resource=?9
+    let applied=tx.execute("UPDATE sync_work SET state=?5,conflict_nonce=CASE WHEN ?5='conflict' THEN hex(randomblob(32)) ELSE NULL END,error=?6,available_at=?7,lease_until=0,finished_at=?8 WHERE scope=?1 AND key=?2 AND generation=?3 AND token=?4 AND state='running' AND resource=?9
             AND EXISTS(SELECT 1 FROM sync_work_resources a WHERE a.resource=sync_work.resource AND a.scope=?1 AND a.key=?2 AND a.generation=?3 AND a.token=?4)",params![lease.scope,lease.work.key,lease.generation,lease.token,state,error,now.saturating_add(delay),if state=="complete" || retire {now}else{0},lease.work.resource])?==1;
     if applied && retire {
         tx.execute(

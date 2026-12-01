@@ -1,4 +1,5 @@
 use super::*;
+mod occurrences;
 use crate::placeholder_metadata::{
     RemoteObjectResolution, ResolvedRemoteObject, ResolvedRemoteTombstone,
 };
@@ -112,7 +113,7 @@ fn journal() -> PathBuf {
     root.join("work.sqlite")
 }
 
-fn seed_conflict(work: &CfapiWork, intent: &LocalMutation) -> PlannedWork {
+fn seed_conflict(work: &CfapiWork, intent: &LocalMutation) -> WorkConflict {
     work.enqueue_intent(intent).unwrap();
     let lease = work
         .store
@@ -130,7 +131,6 @@ fn seed_conflict(work: &CfapiWork, intent: &LocalMutation) -> PlannedWork {
         .conflict_detail(LOCAL_SCOPE, intent.object_id())
         .unwrap()
         .unwrap()
-        .work
 }
 
 fn rename() -> LocalMutation {
@@ -203,11 +203,9 @@ fn namespace_delete_choice_requires_complete_absence_and_keeps_dependencies() {
             revision: "r1".into(),
             is_dir: false,
         };
-        let mut reviewed = seed_conflict(&work, &intent);
-        reviewed.depends_on = vec!["known-child".into()];
-        work.store
-            .enqueue(LOCAL_SCOPE, &[reviewed.clone()])
-            .unwrap();
+        let mut planned = seed_conflict(&work, &intent).work;
+        planned.depends_on = vec!["known-child".into()];
+        work.store.enqueue(LOCAL_SCOPE, &[planned]).unwrap();
         let lease = work
             .store
             .claim_key(LOCAL_SCOPE, "object-a", now_ms(), 120_000)
@@ -219,6 +217,11 @@ fn namespace_delete_choice_requires_complete_absence_and_keeps_dependencies() {
                 WorkResult::Conflict("remote advanced".into()),
                 now_ms(),
             )
+            .unwrap();
+        let reviewed = work
+            .store
+            .conflict_detail(LOCAL_SCOPE, "object-a")
+            .unwrap()
             .unwrap();
         if missing_root {
             std::fs::remove_dir(&root).unwrap();
@@ -429,8 +432,7 @@ fn namespace_rename_replay_requires_proven_receipt_before_content_upload() {
                 .store
                 .conflict_detail(LOCAL_SCOPE, "object-a")
                 .unwrap()
-                .unwrap()
-                .work;
+                .unwrap();
             CfapiWork::request_resolution(
                 &work.store,
                 "b.txt",

@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex};
 const INDEX_HTML: &str = include_str!("folder_agent_ui/index.html");
 const APP_CSS: &str = include_str!("folder_agent_ui/app.css");
 const APP_JS: &str = include_str!("folder_agent_ui/app.js");
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone)]
 pub struct FolderAgentUiState {
@@ -209,6 +211,7 @@ struct ConflictItem {
     created_unix_ms: i64,
     details: serde_json::Value,
     supported_strategies: Vec<ConflictResolutionStrategy>,
+    review_token: Option<String>,
 }
 
 fn keep_remote_supported(root_dir: &Path, conflict: &StoredConflict) -> bool {
@@ -228,8 +231,15 @@ async fn list_conflicts(State(state): State<FolderAgentUiState>) -> Response {
         let conflicts = inner.state_store.load_conflicts()?;
         let mut items = Vec::with_capacity(conflicts.len());
         for conflict in conflicts {
-            let details = serde_json::from_str::<serde_json::Value>(conflict.details_json.as_str())
-                .unwrap_or_else(|_| serde_json::Value::String(conflict.details_json.clone()));
+            let mut details =
+                serde_json::from_str::<serde_json::Value>(conflict.details_json.as_str())
+                    .unwrap_or_else(|_| serde_json::Value::String(conflict.details_json.clone()));
+            let review_token = crate::conflict_review_token(&conflict)?;
+            if let Ok(review) =
+                serde_json::from_str::<crate::sync_work::WorkConflict>(&conflict.details_json)
+            {
+                details = serde_json::to_value(&review.work)?;
+            }
             let unsupported =
                 crate::folder_agent_runtime::materialization::unsupported_conflict(&conflict);
             let mut supported = if unsupported {
@@ -246,6 +256,7 @@ async fn list_conflicts(State(state): State<FolderAgentUiState>) -> Response {
                 created_unix_ms: conflict.created_unix_ms,
                 details,
                 supported_strategies: supported,
+                review_token,
             });
         }
         Ok(items)
@@ -266,6 +277,7 @@ struct ResolveRequest {
     path: String,
     strategy: ConflictResolutionStrategy,
     delete_conflict_copies: Option<bool>,
+    review_token: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -299,6 +311,7 @@ async fn resolve_conflict(
             path.as_str(),
             strategy,
             delete_copies,
+            request.review_token.as_deref(),
         )
     })
     .await;

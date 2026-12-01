@@ -205,13 +205,34 @@ pub(super) fn inspect_related(
     reservation_paths(journal)
 }
 
-pub(crate) fn unsupported_path(state: &StartupStateStore, path: &str) -> Result<bool> {
+#[derive(Default)]
+pub(crate) struct ControlPathState {
+    pub unsupported: bool,
+    pub queued_conflict: bool,
+}
+
+pub(super) fn has_queued_conflict(journal: &WorkStore, path: &str) -> Result<bool> {
+    for job in journal.work_for_path_context(SCOPE, &[path.to_owned()], &[], cfg!(windows))? {
+        if journal.conflict_detail(SCOPE, &job.key)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn control_path_state(
+    state: &StartupStateStore,
+    path: &str,
+) -> Result<ControlPathState> {
     let journal_path = state.path.with_file_name("sync-work.sqlite");
     if !journal_path.try_exists()? {
-        return Ok(false);
+        return Ok(ControlPathState::default());
     }
     let journal = WorkStore::open(journal_path)?;
-    Ok(blocked(path, &inspect_related(&journal, path, true)?))
+    Ok(ControlPathState {
+        unsupported: blocked(path, &inspect_related(&journal, path, true)?),
+        queued_conflict: has_queued_conflict(&journal, path)?,
+    })
 }
 
 pub(super) fn publish(journal: &WorkStore, state: &StartupStateStore) -> Result<()> {
@@ -240,7 +261,9 @@ pub(super) fn publish(journal: &WorkStore, state: &StartupStateStore) -> Result<
 pub(crate) fn unsupported_conflict(conflict: &crate::StoredConflict) -> bool {
     conflict.reason == UNSUPPORTED_REASON
         || (conflict.reason == "queued_remote_materialization"
-            && serde_json::from_str::<PlannedWork>(&conflict.details_json)
+            && serde_json::from_str::<WorkConflict>(&conflict.details_json)
                 .ok()
-                .is_none_or(|job| decode(&job).is_err()))
+                .is_none_or(|review| {
+                    !decode(&review.work).is_ok_and(|work| work.path == conflict.path)
+                }))
 }
