@@ -254,25 +254,39 @@ impl CfapiWork {
     }
 
     pub(in crate::monitor::work) fn projection_reserves_upload(&self, path: &str) -> Result<bool> {
-        let Some(owner) =
-            OwnedStage::owner_at(&self.root.join(path)).map_err(anyhow::Error::new)?
-        else {
-            return Ok(false);
-        };
-        let Some(row) = self
-            .store
-            .active_work_for_keys(REMOTE_MOVE_SCOPE, std::slice::from_ref(&owner.key))?
-            .into_iter()
-            .next()
-        else {
-            return Ok(false);
-        };
-        match journal::decode::<FileMove>(&row) {
-            Ok(job) => {
-                Ok(matches!(job.route,MoveRoute::Projection {nonce,..} if nonce==owner.nonce))
+        // An owned directory can be moved while the provider is stopped. Its
+        // exact active EA also reserves descendants, never a name prefix.
+        let relative = crate::placeholder_metadata::source_proof::checked_relative_path(
+            path.trim_end_matches('/'),
+        )?;
+        let mut candidate = Some(relative.as_str());
+        while let Some(path) = candidate {
+            let Some(owner) =
+                OwnedStage::owner_at(&self.root.join(path)).map_err(anyhow::Error::new)?
+            else {
+                candidate = path.rsplit_once('/').map(|(parent, _)| parent);
+                continue;
+            };
+            let Some(row) = self
+                .store
+                .active_work_for_keys(REMOTE_MOVE_SCOPE, std::slice::from_ref(&owner.key))?
+                .into_iter()
+                .next()
+            else {
+                candidate = path.rsplit_once('/').map(|(parent, _)| parent);
+                continue;
+            };
+            if match journal::decode::<FileMove>(&row) {
+                Ok(job) => {
+                    matches!(job.route,MoveRoute::Projection {nonce,..} | MoveRoute::Anchored {nonce,..} if nonce==owner.nonce)
+                }
+                Err(_) => true, // Unknown active authority is reserved, never erased.
+            } {
+                return Ok(true);
             }
-            Err(_) => Ok(true), // Unknown active authority is reserved, never erased.
+            candidate = path.rsplit_once('/').map(|(parent, _)| parent);
         }
+        Ok(false)
     }
 }
 

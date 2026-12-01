@@ -10,6 +10,7 @@ use crate::placeholder_metadata::source_proof::PhysicalSourceProof;
 use crate::placeholder_metadata::{NamespacePathError, NamespacePathGuard};
 use sync_agent_core::sync_work::{ObservationChange, PublicationOutcome, WorkLease};
 
+mod anchored;
 mod execution;
 mod projection;
 pub(super) const REMOTE_MOVE_SCOPE: &str = "cfapi-remote-file-move";
@@ -56,6 +57,7 @@ struct FileMove {
 enum MoveRoute {
     SameParent,
     Projection { path: String, nonce: uuid::Uuid },
+    Anchored { path: String, nonce: uuid::Uuid },
 }
 
 impl journal::JournalPayload for FileMove {
@@ -105,7 +107,10 @@ impl journal::JournalPayload for FileMove {
         if let Some(fingerprint) = &self.warm_fingerprint {
             anyhow::ensure!(
                 !fingerprint.trim().is_empty()
-                    && matches!(self.route, MoveRoute::SameParent)
+                    && matches!(
+                        self.route,
+                        MoveRoute::SameParent | MoveRoute::Anchored { .. }
+                    )
                     && self.target.content_fingerprint.as_ref() == Some(fingerprint)
                     && self.target.size_bytes == Some(source.logical_size),
                 "warm move requires same exact source/target fingerprint and size"
@@ -126,6 +131,20 @@ impl journal::JournalPayload for FileMove {
                         && path != target_path
                         && !nonce.is_nil(),
                     "invalid issued projection stage"
+                );
+            }
+            MoveRoute::Anchored { path, nonce } => {
+                anyhow::ensure!(
+                    self.warm_fingerprint.is_some()
+                        && parent(&source.relative_path) != parent(target_path)
+                        && parent(target_path).is_some()
+                        && journal::path(path).as_deref() == Some(path.as_str())
+                        && parent(path) == parent(target_path)
+                        && path != target_path
+                        && path.rsplit('/').next()
+                            == Some(format!(".berrykeep-anchor-{nonce}").as_str())
+                        && !nonce.is_nil(),
+                    "invalid immutable directory anchor"
                 );
             }
         }
@@ -287,6 +306,27 @@ impl CfapiWork {
                 .path_observations_for_keys::<RevisionFence>(MOVE_FENCE_SCOPE, &[fence_key])?
                 .into_values()
                 .next();
+            let warm_fingerprint = if effect.source.on_disk_data_size > 0
+                || (matching[0].content_fingerprint.is_some()
+                    && matching[0].size_bytes == Some(effect.source.logical_size))
+            {
+                let gate =
+                    crate::path_operations::gate(&self.root.join(&effect.source.relative_path));
+                let _path = gate.lock().unwrap_or_else(|e| e.into_inner());
+                let certificate = NamespacePathGuard::open(&self.root, &effect.source, None)?
+                    .source_in_sync_fingerprint()?;
+                if effect.source.on_disk_data_size > 0 {
+                    Some(
+                        certificate.ok_or_else(|| {
+                            anyhow::anyhow!("warm move has no exact R1 fingerprint")
+                        })?,
+                    )
+                } else {
+                    certificate.filter(|fp| matching[0].content_fingerprint.as_ref() == Some(fp))
+                }
+            } else {
+                None
+            };
             let payload = FileMove {
                 effect: effect.clone(),
                 before,
@@ -300,24 +340,19 @@ impl CfapiWork {
                 },
                 target: matching[0].clone(),
                 source_fence,
-                warm_fingerprint: if effect.source.logical_size > 0
-                    && effect.source.on_disk_data_size > 0
-                {
-                    let gate =
-                        crate::path_operations::gate(&self.root.join(&effect.source.relative_path));
-                    let _path = gate.lock().unwrap_or_else(|e| e.into_inner());
-                    Some(
-                        NamespacePathGuard::open(&self.root, &effect.source, None)?
-                            .source_in_sync_fingerprint()?
-                            .ok_or_else(|| {
-                                anyhow::anyhow!("warm move has no exact R1 fingerprint")
-                            })?,
-                    )
-                } else {
-                    None
-                },
                 route: if parent(&effect.source.relative_path) == parent(target_path) {
                     MoveRoute::SameParent
+                } else if warm_fingerprint.is_some() {
+                    let nonce = uuid::Uuid::new_v4();
+                    let parent = parent(target_path).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "same-content cross-directory target parent cannot be root yet"
+                        )
+                    })?;
+                    MoveRoute::Anchored {
+                        path: format!("{parent}/.berrykeep-anchor-{nonce}"),
+                        nonce,
+                    }
                 } else {
                     let nonce = uuid::Uuid::new_v4();
                     MoveRoute::Projection {
@@ -328,6 +363,7 @@ impl CfapiWork {
                         nonce,
                     }
                 },
+                warm_fingerprint,
             };
             let mut job = PlannedWork::new(
                 operation_key(effect, payload.previous_placement.as_ref())?,
@@ -352,7 +388,9 @@ impl CfapiWork {
             sources.push(intent.effect.source.clone());
             paths.insert(intent.effect.source.relative_path);
             paths.insert(intent.target.path);
-            if let MoveRoute::Projection { path, .. } = intent.route {
+            if let MoveRoute::Projection { path, .. } | MoveRoute::Anchored { path, .. } =
+                intent.route
+            {
                 paths.insert(path);
             }
         }

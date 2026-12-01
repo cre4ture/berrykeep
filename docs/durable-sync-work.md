@@ -441,8 +441,8 @@ close, which commits unlinking. Its ancestry capability and FETCH exclusion
 remain held through positive receipt, atomic observation publication and RAM
 refresh. Partial/dirty data, concurrent moves, replacements, sharing failures,
 changed fingerprints and falsely clean same-size edits preserve the source.
-Warm cross-directory moves, cache eviction policy and automatic pinning remain
-separate work.
+Warm moves with changed content, automatic cache eviction and automatic pinning
+remain separate work.
 
 Confirmed empty-directory deletion uses a dedicated exclusive, no-follow
 directory capability. `FILE_DIRECTORY_FILE` constrains listing access to a
@@ -605,6 +605,45 @@ without changing unpinned preference, cache eviction across replay,
 false-clean edits, and immutable three-leg same-revision occurrences. Warm
 cross-directory copies and changed-content target invalidation are not implemented
 by this same-parent path.
+
+Verified same-content cross-directory moves use the original inode. Copying to a
+new inode cannot currently prove transfer of the hidden per-file AlwaysFull
+setting: documented CFAPI metadata exposes pin state but no getter for that
+override. Ordinary cross-parent rename under the strong directory guards fails
+with sharing violation 32, including the tested extended and full-path forms.
+
+The bounded cross-directory executor therefore creates a separate, named directory
+anchor with an atomic immutable-key/nonce EA. Its exclusive handle and exact
+physical/name proof keep the target parent nonempty. Only that target parent
+temporarily permits write sharing, while continuing to deny delete sharing; the
+root, other ancestors and source remain strongly held. Native tests verify that
+file/directory replacement (including POSIX forms), hardlinks, renaming and
+deleting cannot remove the directory anchor, and both reparse-set APIs refuse the
+nonempty parent. This also holds after another caller reverts a bound cloud
+directory to ordinary form. A nonreplacing extended rename suppresses pin-state
+inheritance and preserves the original inode, resident bytes and AlwaysFull
+policy. The exact R1/R2 fingerprint/size checks, held verification and
+cache-preserving metadata repair described above still apply.
+
+Intent freezes the anchor name/nonce before creation. Progress records the parent
+and anchor physical IDs, then separate positive rename, binding and anchor-delete
+receipts. Recovery after rename acquires a strong target parent directly; it does
+not reopen a write-sharing window through the moved source's ancestry. Before
+cleanup the parent is strengthened again. Cleanup uses the still-held exact
+anchor handle and a nonrecursive kernel delete; any late user child is preserved.
+The positive cleanup receipt precedes atomic namespace/occurrence/fence publication.
+Missing receipts remain visible ambiguity. Moved EA-owned anchor directories and
+their descendants remain reserved by active key/nonce, including unknown retained
+job schemas; a filename prefix never authorizes suppression or deletion.
+
+This executor currently requires an existing target parent physically disjoint
+from every held source ancestor/root. Overlapping/root target parents are refused
+before anchor creation. Those topologies, directory effects and final production
+planner cutover remain subsequent work. Native coverage includes all three source
+pin preferences with opposite parent policies, actual AlwaysFull on/off behavior,
+nonaligned multichunk files, cache eviction, restart/effect gaps, user collisions,
+source/target/anchor replacements, independent observations and repeated same-
+revision move occurrences with immutable completed history.
 
 Receipt recovery verifies the exact physical target and old/new authorized
 binding. Reappeared source names (including dangling reparses), moved/replaced

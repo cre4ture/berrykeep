@@ -19,8 +19,10 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_CLOUD;
+mod anchor;
 mod projection;
 mod warm;
+pub(crate) use anchor::DirectoryAnchor;
 pub(crate) use projection::{OwnedStage, StageOpen};
 
 pub(crate) struct HeldNamespaceParents {
@@ -739,7 +741,7 @@ fn cloud_tag(tag: u32) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 fn rename_file_handle(file: &File, target: &str) -> GuardResult<()> {
     let leaf = target.rsplit('/').next().expect("checked target path");

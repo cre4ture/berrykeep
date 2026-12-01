@@ -59,20 +59,7 @@ impl OwnedStage {
                 "projection parent spelling/ancestry changed".into(),
             ));
         }
-        if key.is_empty() || key.len() > 512 {
-            return Err(NamespacePathError::Conflict(
-                "invalid staged origin key".into(),
-            ));
-        }
-        let value_len = EA_VERSION.len() + 16 + key.len();
-        let mut ea = vec![0u8; 8 + EA_NAME.len() + 1 + value_len];
-        ea[5] = EA_NAME.len() as u8;
-        ea[6..8].copy_from_slice(&(value_len as u16).to_le_bytes());
-        ea[8..8 + EA_NAME.len()].copy_from_slice(EA_NAME);
-        let value = &mut ea[9 + EA_NAME.len()..];
-        value[..4].copy_from_slice(EA_VERSION);
-        value[4..20].copy_from_slice(nonce.as_bytes());
-        value[20..].copy_from_slice(key.as_bytes());
+        let ea = origin_ea(nonce, key)?;
         let file = open_relative_with_ea(
             &held[parent],
             &leaf,
@@ -309,7 +296,25 @@ fn validate_binding(
     Ok(())
 }
 
-fn read_owner(file: &File) -> GuardResult<Option<StageOwner>> {
+pub(super) fn origin_ea(nonce: uuid::Uuid, key: &str) -> GuardResult<Vec<u8>> {
+    if key.is_empty() || key.len() > 512 || nonce.is_nil() {
+        return Err(NamespacePathError::Conflict(
+            "invalid filesystem origin key/nonce".into(),
+        ));
+    }
+    let value_len = EA_VERSION.len() + 16 + key.len();
+    let mut ea = vec![0u8; 8 + EA_NAME.len() + 1 + value_len];
+    ea[5] = EA_NAME.len() as u8;
+    ea[6..8].copy_from_slice(&(value_len as u16).to_le_bytes());
+    ea[8..8 + EA_NAME.len()].copy_from_slice(EA_NAME);
+    let value = &mut ea[9 + EA_NAME.len()..];
+    value[..4].copy_from_slice(EA_VERSION);
+    value[4..20].copy_from_slice(nonce.as_bytes());
+    value[20..].copy_from_slice(key.as_bytes());
+    Ok(ea)
+}
+
+pub(super) fn read_owner(file: &File) -> GuardResult<Option<StageOwner>> {
     let mut list = vec![0u8; 5 + EA_NAME.len() + 1];
     list[4] = EA_NAME.len() as u8;
     list[5..5 + EA_NAME.len()].copy_from_slice(EA_NAME);

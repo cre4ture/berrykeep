@@ -1,6 +1,6 @@
 use super::*;
 
-fn fixture(
+pub(super) fn fixture(
     name: &str,
     target: &str,
     revision: &str,

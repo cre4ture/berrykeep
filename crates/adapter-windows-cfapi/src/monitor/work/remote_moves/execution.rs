@@ -7,6 +7,7 @@ type RecoveryInventory =
 pub(super) struct MoveHolds {
     pub(super) same_parent: Option<NamespacePathGuard>,
     pub(super) projection: Option<super::projection::ProjectionHold>,
+    pub(super) anchor: Option<crate::cfapi_safe_wrap::namespace_handles::DirectoryAnchor>,
     pub(super) recovery: RecoveryInventory,
 }
 
@@ -46,6 +47,9 @@ impl CfapiWork {
             if let Some(stage) = lease.work.payload["route"]["Projection"]["path"].as_str() {
                 paths.push(self.root.join(stage));
             }
+            if let Some(anchor) = lease.work.payload["route"]["Anchored"]["path"].as_str() {
+                paths.push(self.root.join(anchor));
+            }
             let gates = crate::path_operations::gates(paths);
             let _paths = gates
                 .iter()
@@ -61,6 +65,7 @@ impl CfapiWork {
             let held = std::cell::RefCell::new(MoveHolds {
                 same_parent: None,
                 projection: None,
+                anchor: None,
                 recovery: recovery.clone(),
             });
             let accepted = std::cell::RefCell::new(None);
@@ -207,6 +212,8 @@ impl CfapiWork {
         }
         if let MoveRoute::Projection { .. } = &job.route {
             self.apply_projection(lease, &job, held)?;
+        } else if let MoveRoute::Anchored { .. } = &job.route {
+            self.apply_anchored_move(lease, &job, held)?;
         } else {
             let progress: Option<MoveProgress> = lease
                 .progress
