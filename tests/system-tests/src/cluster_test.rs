@@ -4396,6 +4396,21 @@ mod tests {
                 "expected client identity file to be written"
             );
 
+            // Enrollment fan-out is asynchronous. The client may select either
+            // relay target, so both nodes must recognize the identity before PUT.
+            let identity = ClientIdentityMaterial::from_path(&client_identity_path)?;
+            for base_url in [&base_a, &base_b] {
+                let authenticated =
+                    AuthenticatedTestHttp::new(base_url.clone(), identity.clone());
+                wait_for_authenticated_cluster_status(
+                    &authenticated,
+                    StatusCode::OK,
+                    "relay target enrollment fan-out",
+                    160,
+                )
+                .await?;
+            }
+
             let put_output = run_cli(&[
                 "--bootstrap-file",
                 bootstrap_a_arg.as_str(),

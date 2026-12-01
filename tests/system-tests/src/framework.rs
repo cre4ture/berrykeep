@@ -1,12 +1,13 @@
 use anyhow::Context;
 use anyhow::{Result, bail};
 use client_sdk::{
-    ClientIdentityMaterial, ConnectionBootstrap, BerryKeepClient, enroll_connection_input_blocking,
+    BerryKeepClient, ClientIdentityMaterial, ConnectionBootstrap, enroll_connection_input_blocking,
 };
 use reqwest::StatusCode;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::path::PathBuf;
@@ -341,6 +342,23 @@ pub struct ChildGuard {
     _resource_guards: Vec<TestResourceGuard>,
     cleanup_commands: Vec<CleanupCommand>,
     require_graceful_shutdown: bool,
+    log_paths: Vec<PathBuf>,
+}
+
+fn child_log_tail(path: &Path) -> Result<String> {
+    const MAX_TAIL_BYTES: u64 = 16 * 1024;
+    let mut file = fs::File::open(path).context("failed opening child log")?;
+    let length = file
+        .metadata()
+        .context("failed reading child log metadata")?
+        .len();
+    file.seek(SeekFrom::Start(length.saturating_sub(MAX_TAIL_BYTES)))
+        .context("failed seeking child log tail")?;
+    let mut bytes = Vec::new();
+    file.take(MAX_TAIL_BYTES)
+        .read_to_end(&mut bytes)
+        .context("failed reading child log tail")?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[derive(Debug)]
@@ -441,6 +459,7 @@ impl ChildGuard {
             _resource_guards: resource_guards,
             cleanup_commands: Vec::new(),
             require_graceful_shutdown: false,
+            log_paths: Vec::new(),
         }
     }
 
@@ -449,6 +468,12 @@ impl ChildGuard {
         self
     }
 
+    pub fn with_log_paths(mut self, log_paths: Vec<PathBuf>) -> Self {
+        self.log_paths = log_paths;
+        self
+    }
+
+    #[cfg(windows)]
     pub fn id(&self) -> Option<u32> {
         self.child.as_ref().and_then(Child::id)
     }
@@ -495,15 +520,30 @@ impl ChildGuard {
 
         self._resource_guards.clear();
         if let Some(error) = stop_error {
-            return Err(error);
+            return Err(self.attach_shutdown_diagnostics(error));
         }
         Ok(())
+    }
+
+    fn attach_shutdown_diagnostics(&self, error: anyhow::Error) -> anyhow::Error {
+        if self.log_paths.is_empty() {
+            return error;
+        }
+        let mut context = format!("{error:#}");
+        for path in &self.log_paths {
+            let tail = child_log_tail(path)
+                .unwrap_or_else(|error| format!("<log unavailable: {error:#}>"));
+            context.push_str(&format!("\n--- {} (tail) ---\n{tail}", path.display()));
+        }
+        error.context(context)
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
     pub async fn stop_without_cleanup(&mut self) -> Result<()> {
         if let Some(child) = self.child.as_mut() {
-            stop_child(child, self.require_graceful_shutdown).await?;
+            if let Err(error) = stop_child(child, self.require_graceful_shutdown).await {
+                return Err(self.attach_shutdown_diagnostics(error));
+            }
             self.child = None;
         }
 
@@ -693,16 +733,7 @@ pub async fn start_zero_touch_server(bind: &str, data_dir: &Path) -> Result<Chil
             .try_wait()
             .context("failed to query zero-touch server-node process state")?
         {
-            let stderr_tail = std::fs::read_to_string(&stderr_log)
-                .unwrap_or_default()
-                .lines()
-                .rev()
-                .take(80)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n");
+            let stderr_tail = child_log_tail(&stderr_log).unwrap_or_default();
             bail!(
                 "zero-touch server-node exited early on {bind} with status {status}: {err}\n--- stderr (tail) ---\n{stderr_tail}"
             );
@@ -721,7 +752,9 @@ pub async fn start_zero_touch_server(bind: &str, data_dir: &Path) -> Result<Chil
         bail!("zero-touch server-node exited early on {bind} with status {status}");
     }
 
-    Ok(ChildGuard::with_resources(child, resource_guards).require_graceful_shutdown())
+    Ok(ChildGuard::with_resources(child, resource_guards)
+        .with_log_paths(vec![stdout_log, stderr_log])
+        .require_graceful_shutdown())
 }
 
 pub async fn start_open_server_with_data_dir(bind: &str, data_dir: &Path) -> Result<ChildGuard> {
@@ -943,16 +976,7 @@ async fn start_server_with_env_options_inner(
             .try_wait()
             .context("failed to query server-node process state")?
         {
-            let stderr_tail = std::fs::read_to_string(&stderr_log)
-                .unwrap_or_default()
-                .lines()
-                .rev()
-                .take(80)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n");
+            let stderr_tail = child_log_tail(&stderr_log).unwrap_or_default();
             bail!(
                 "server-node exited early on {bind} with status {status}: {err}\n--- stderr (tail) ---\n{stderr_tail}"
             );
@@ -969,7 +993,9 @@ async fn start_server_with_env_options_inner(
     {
         bail!("server-node exited early on {bind} with status {status}");
     }
-    Ok(ChildGuard::with_resources(child, resource_guards).require_graceful_shutdown())
+    Ok(ChildGuard::with_resources(child, resource_guards)
+        .with_log_paths(vec![stdout_log, stderr_log])
+        .require_graceful_shutdown())
 }
 
 pub async fn register_node(
@@ -1465,16 +1491,7 @@ pub async fn start_rendezvous_service_with_env(
             .try_wait()
             .context("failed to query rendezvous-service process state")?
         {
-            let stderr_tail = std::fs::read_to_string(&stderr_log)
-                .unwrap_or_default()
-                .lines()
-                .rev()
-                .take(80)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n");
+            let stderr_tail = child_log_tail(&stderr_log).unwrap_or_default();
             bail!(
                 "rendezvous-service exited early on {bind} with status {status}: {err}\n--- stderr (tail) ---\n{stderr_tail}"
             );
@@ -1493,7 +1510,9 @@ pub async fn start_rendezvous_service_with_env(
         bail!("rendezvous-service exited early on {bind} with status {status}");
     }
 
-    Ok(ChildGuard::with_resources(child, resource_guards).require_graceful_shutdown())
+    Ok(ChildGuard::with_resources(child, resource_guards)
+        .with_log_paths(vec![stdout_log, stderr_log])
+        .require_graceful_shutdown())
 }
 
 pub async fn wait_for_server(bind: &str, retries: usize) -> Result<()> {
@@ -1857,6 +1876,36 @@ pub fn first_chunk_file(root: PathBuf) -> Result<PathBuf> {
 mod tests {
     use super::*;
     use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn child_guard_shutdown_errors_include_bounded_log_tails() -> Result<()> {
+        let test_dir = fresh_data_dir("child-guard-stop-diagnostics");
+        let log = test_dir.join("stderr.log");
+        fs::write(
+            &log,
+            format!("{}\nshutdown diagnostic sentinel\n", "x".repeat(64 * 1024)),
+        )?;
+        let mut child = Command::new("sh").args(["-c", "exit 7"]).spawn()?;
+        child.wait().await?;
+        let mut guard = ChildGuard::with_resources(child, Vec::new())
+            .with_log_paths(vec![log])
+            .require_graceful_shutdown();
+        let error = guard
+            .stop()
+            .await
+            .expect_err("the failing child must remain a failure");
+        let message = error.to_string();
+        fs::remove_dir_all(test_dir)?;
+        assert!(
+            message.contains("shutdown diagnostic sentinel"),
+            "shutdown errors need child diagnostics: {message}"
+        );
+        assert!(
+            message.len() < 20 * 1024,
+            "diagnostics must not dump unbounded logs"
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn child_guard_stop_requests_graceful_shutdown() -> Result<()> {

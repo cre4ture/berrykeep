@@ -1059,7 +1059,18 @@ impl ServerDirectQuicRuntime {
 #[derive(Clone)]
 struct RendezvousEndpointClient {
     url: String,
-    control: RendezvousControlClient,
+    control: Arc<RendezvousControlClient>,
+}
+
+struct RendezvousRelayWakeTask {
+    control: Arc<RendezvousControlClient>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RendezvousRelayWakeTask {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -5826,7 +5837,7 @@ fn build_rendezvous_control_clients(
         )?;
         endpoints.push(RendezvousEndpointClient {
             url: url.clone(),
-            control,
+            control: Arc::new(control),
         });
     }
 
@@ -9198,13 +9209,16 @@ async fn run_server_listeners(
             if let Some(task) = local_status_server_task.take() {
                 task.await.context("local status server task join failure")??;
             }
+            info!(node_id = %state.node_id, "server node HTTP listeners stopped");
             if let Some(task) = embedded_rendezvous_task.take() {
                 task.await.context("embedded rendezvous supervisor task join failure")?;
             }
             shutdown_direct_quic_runtime(&state).await;
+            info!(node_id = %state.node_id, "server node network endpoints stopped");
             if let Err(err) = persist_upload_session_store_now(&state).await {
                 warn!(error = %err, "failed to persist upload session state during shutdown");
             }
+            info!(node_id = %state.node_id, "server node shutdown work completed");
             return Ok(());
         }
     }
@@ -12357,31 +12371,30 @@ fn spawn_rendezvous_relay_wake_task(
     })
 }
 
-fn spawn_rendezvous_relay_multiplex_agent(state: ServerState) {
+fn spawn_rendezvous_relay_multiplex_agent(state: ServerState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut accept_tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+        let mut accept_tasks: HashMap<String, RendezvousRelayWakeTask> = HashMap::new();
 
         loop {
             let clients = current_rendezvous_endpoint_clients(&state).await;
             if clients.is_empty() {
-                for (_, handle) in accept_tasks.drain() {
-                    handle.abort();
-                }
+                accept_tasks.clear();
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
 
-            let active_urls = clients
+            let active_clients = clients
                 .iter()
-                .map(|endpoint| endpoint.url.clone())
-                .collect::<HashSet<_>>();
+                .map(|endpoint| (endpoint.url.as_str(), &endpoint.control))
+                .collect::<HashMap<_, _>>();
 
-            accept_tasks.retain(|url, handle| {
-                let keep = active_urls.contains(url) && !handle.is_finished();
-                if !keep {
-                    handle.abort();
-                }
-                keep
+            // TLS reloads replace the control client even when its URL stays the same.
+            // Drop the old task so its next connection uses the refreshed identity and roots.
+            accept_tasks.retain(|url, task| {
+                active_clients
+                    .get(url.as_str())
+                    .is_some_and(|control| Arc::ptr_eq(control, &task.control))
+                    && !task.handle.is_finished()
             });
 
             for endpoint in clients {
@@ -12390,13 +12403,16 @@ fn spawn_rendezvous_relay_multiplex_agent(state: ServerState) {
                 }
                 accept_tasks.insert(
                     endpoint.url.clone(),
-                    spawn_rendezvous_relay_wake_task(state.clone(), endpoint),
+                    RendezvousRelayWakeTask {
+                        control: endpoint.control.clone(),
+                        handle: spawn_rendezvous_relay_wake_task(state.clone(), endpoint),
+                    },
                 );
             }
 
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-    });
+    })
 }
 
 fn spawn_replication_auditor(state: ServerState, interval_secs: u64) {

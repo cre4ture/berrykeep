@@ -19,6 +19,10 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 use x509_parser::prelude::FromDer;
 
+use crate::platform_roots::{
+    platform_root_certificates, platform_root_certificates_with_private_ca_fallback,
+};
+
 const WEBSOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SERVER_CERTIFICATE_DER_BYTES: usize = 64 * 1024;
 const MAX_SERVER_CERTIFICATE_DER_NESTING: usize = 64;
@@ -38,6 +42,12 @@ impl<T> AsyncIo for T where T: AsyncRead + AsyncWrite + Send + Unpin {}
 pub struct ExpectedNodeServerIdentity {
     pub node_id: NodeId,
     pub cluster_id: ClusterId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RootTrustScope {
+    ConfiguredCa,
+    PlatformAndConfiguredCa,
 }
 
 pub async fn connect_websocket(
@@ -63,11 +73,31 @@ pub async fn connect_websocket_with_expected_server_identity(
     expected_server_identity: Option<ExpectedNodeServerIdentity>,
     headers: &[(String, String)],
 ) -> Result<WebSocketStream<Box<dyn AsyncIo>>> {
+    connect_websocket_with_root_trust(
+        url,
+        server_ca_pem,
+        client_identity_pem,
+        expected_server_identity,
+        headers,
+        RootTrustScope::ConfiguredCa,
+    )
+    .await
+}
+
+pub(crate) async fn connect_websocket_with_root_trust(
+    url: &Url,
+    server_ca_pem: Option<&str>,
+    client_identity_pem: Option<&[u8]>,
+    expected_server_identity: Option<ExpectedNodeServerIdentity>,
+    headers: &[(String, String)],
+    root_trust_scope: RootTrustScope,
+) -> Result<WebSocketStream<Box<dyn AsyncIo>>> {
     let stream = open_websocket_io(
         url,
         server_ca_pem,
         client_identity_pem,
         expected_server_identity,
+        root_trust_scope,
     )
     .await?;
     let mut request = url
@@ -109,6 +139,7 @@ async fn open_websocket_io(
     server_ca_pem: Option<&str>,
     client_identity_pem: Option<&[u8]>,
     expected_server_identity: Option<ExpectedNodeServerIdentity>,
+    root_trust_scope: RootTrustScope,
 ) -> Result<Box<dyn AsyncIo>> {
     let host = url
         .host_str()
@@ -126,14 +157,16 @@ async fn open_websocket_io(
         "wss" => {
             let server_name = ServerName::try_from(host.to_string())
                 .context("failed building TLS server name")?;
+            let config = build_tls_client_config_with_root_trust_async(
+                server_ca_pem,
+                client_identity_pem,
+                expected_server_identity,
+                root_trust_scope,
+            )
+            .await?;
             let tls_stream = timeout(
                 WEBSOCKET_CONNECT_TIMEOUT,
-                TlsConnector::from(std::sync::Arc::new(build_tls_client_config(
-                    server_ca_pem,
-                    client_identity_pem,
-                    expected_server_identity,
-                )?))
-                .connect(server_name, tcp),
+                TlsConnector::from(Arc::new(config)).connect(server_name, tcp),
             )
             .await
             .with_context(|| {
@@ -148,33 +181,58 @@ async fn open_websocket_io(
     }
 }
 
+/// Builds direct-connection TLS configuration. A supplied CA defines the trust scope,
+/// even when the caller does not provide a stable node identity.
 pub fn build_tls_client_config(
     server_ca_pem: Option<&str>,
     client_identity_pem: Option<&[u8]>,
     expected_server_identity: Option<ExpectedNodeServerIdentity>,
 ) -> Result<rustls::ClientConfig> {
+    build_tls_client_config_with_root_trust(
+        server_ca_pem,
+        client_identity_pem,
+        expected_server_identity,
+        RootTrustScope::ConfiguredCa,
+    )
+}
+
+pub(crate) async fn build_tls_client_config_with_root_trust_async(
+    server_ca_pem: Option<&str>,
+    client_identity_pem: Option<&[u8]>,
+    expected_server_identity: Option<ExpectedNodeServerIdentity>,
+    root_trust_scope: RootTrustScope,
+) -> Result<rustls::ClientConfig> {
+    let server_ca_pem = server_ca_pem.map(str::to_owned);
+    let client_identity_pem = client_identity_pem.map(<[u8]>::to_vec);
+    // Loading the platform store can call blocking OS keychain APIs. Keep the
+    // first load, cache contention, and PEM parsing off async runtime threads.
+    tokio::task::spawn_blocking(move || {
+        build_tls_client_config_with_root_trust(
+            server_ca_pem.as_deref(),
+            client_identity_pem.as_deref(),
+            expected_server_identity,
+            root_trust_scope,
+        )
+    })
+    .await
+    .context("websocket TLS configuration task failed")?
+}
+
+fn build_tls_client_config_with_root_trust(
+    server_ca_pem: Option<&str>,
+    client_identity_pem: Option<&[u8]>,
+    expected_server_identity: Option<ExpectedNodeServerIdentity>,
+    root_trust_scope: RootTrustScope,
+) -> Result<rustls::ClientConfig> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let mut roots = RootCertStore::empty();
-    if let Some(server_ca_pem) = server_ca_pem {
-        let mut reader = std::io::Cursor::new(server_ca_pem.as_bytes());
-        for cert in CertificateDer::pem_reader_iter(&mut reader) {
-            let cert = cert.context("failed parsing websocket server CA certificate")?;
-            roots
-                .add(cert)
-                .context("failed adding websocket server CA certificate")?;
+    let roots = websocket_root_certificates(server_ca_pem, root_trust_scope, || {
+        if server_ca_pem.is_some() {
+            platform_root_certificates_with_private_ca_fallback()
+        } else {
+            platform_root_certificates()
         }
-    } else {
-        let native = rustls_native_certs::load_native_certs();
-        for cert in native.certs {
-            roots
-                .add(cert)
-                .context("failed adding native websocket root certificate")?;
-        }
-        if !native.errors.is_empty() && roots.is_empty() {
-            bail!("failed loading native root certificates for websocket TLS");
-        }
-    }
+    })?;
 
     let config = match expected_server_identity {
         Some(expected) => {
@@ -207,6 +265,42 @@ pub fn build_tls_client_config(
     };
 
     Ok(config)
+}
+
+fn websocket_root_certificates(
+    server_ca_pem: Option<&str>,
+    root_trust_scope: RootTrustScope,
+    load_native_roots: impl FnOnce() -> Result<RootCertStore>,
+) -> Result<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    if let Some(server_ca_pem) = server_ca_pem {
+        let mut reader = std::io::Cursor::new(server_ca_pem.as_bytes());
+        for cert in CertificateDer::pem_reader_iter(&mut reader) {
+            let cert = cert.context("failed parsing websocket server CA certificate")?;
+            roots
+                .add(cert)
+                .context("failed adding websocket server CA certificate")?;
+        }
+        if roots.is_empty() {
+            bail!("websocket server CA PEM contains no certificates");
+        }
+    }
+
+    // Only rendezvous callers opt into mixing platform roots with their private CA.
+    // Direct connections retain their configured CA scope, with or without a node identity.
+    if server_ca_pem.is_none() || root_trust_scope == RootTrustScope::PlatformAndConfiguredCa {
+        match load_native_roots() {
+            Ok(native_roots) => roots.roots.extend(native_roots.roots),
+            Err(_) if !roots.is_empty() => {
+                tracing::warn!("platform TLS root loading failed; retaining configured private CA")
+            }
+            Err(error) => return Err(error),
+        }
+        if roots.is_empty() {
+            bail!("failed loading native root certificates for websocket TLS");
+        }
+    }
+    Ok(roots)
 }
 
 fn expected_node_server_certificate_error(message: impl Into<String>) -> rustls::Error {
@@ -476,6 +570,265 @@ mod tests {
         KeyUsagePurpose, SanType,
     };
     use std::time::Instant;
+
+    #[test]
+    fn rendezvous_websocket_trusts_native_and_custom_cas() {
+        let (native_ca, _, native_server) = test_ca_and_server_certificate();
+        let (_, custom_ca_pem, custom_server) = test_ca_and_server_certificate();
+        let (_, _, untrusted_server) = test_ca_and_server_certificate();
+        let roots = websocket_root_certificates(
+            Some(&custom_ca_pem),
+            RootTrustScope::PlatformAndConfiguredCa,
+            || native_certificates(vec![native_ca]),
+        )
+        .unwrap();
+
+        assert_server_trust(&roots, &native_server, "rendezvous.example", true);
+        assert_server_trust(&roots, &custom_server, "rendezvous.example", true);
+        assert_server_trust(&roots, &untrusted_server, "rendezvous.example", false);
+        assert_server_trust(&roots, &native_server, "wrong-host.example", false);
+    }
+
+    #[test]
+    fn configured_ca_scope_does_not_load_platform_roots() {
+        let (_, custom_ca_pem, custom_server) = test_ca_and_server_certificate();
+        let (_, _, unrelated_server) = test_ca_and_server_certificate();
+        let roots =
+            websocket_root_certificates(Some(&custom_ca_pem), RootTrustScope::ConfiguredCa, || {
+                panic!("an explicit direct CA must not gain platform trust roots")
+            })
+            .unwrap();
+
+        assert_server_trust(&roots, &custom_server, "rendezvous.example", true);
+        assert_server_trust(&roots, &unrelated_server, "rendezvous.example", false);
+    }
+
+    #[test]
+    fn direct_websocket_keeps_custom_ca_without_expected_identity() {
+        let (native_ca, _, native_server) = test_ca_and_server_certificate();
+        let (_, custom_ca_pem, custom_server) = test_ca_and_server_certificate();
+        let roots =
+            websocket_root_certificates(Some(&custom_ca_pem), RootTrustScope::ConfiguredCa, || {
+                native_certificates(vec![native_ca])
+            })
+            .unwrap();
+
+        assert_server_trust(&roots, &custom_server, "rendezvous.example", true);
+        assert_server_trust(&roots, &native_server, "rendezvous.example", false);
+    }
+
+    #[test]
+    fn websocket_trusts_native_ca_without_custom_ca() {
+        let (native_ca, _, server) = test_ca_and_server_certificate();
+        let roots = websocket_root_certificates(None, RootTrustScope::ConfiguredCa, || {
+            native_certificates(vec![native_ca])
+        })
+        .unwrap();
+
+        assert_server_trust(&roots, &server, "rendezvous.example", true);
+    }
+
+    #[test]
+    fn websocket_keeps_custom_ca_when_native_loading_fails() {
+        let (_, custom_ca_pem, server) = test_ca_and_server_certificate();
+        let roots = websocket_root_certificates(
+            Some(&custom_ca_pem),
+            RootTrustScope::PlatformAndConfiguredCa,
+            native_certificate_loading_failure,
+        )
+        .unwrap();
+
+        assert_server_trust(&roots, &server, "rendezvous.example", true);
+    }
+
+    #[test]
+    fn websocket_reports_native_loading_failure_when_custom_ca_keeps_it_usable() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let (_, custom_ca_pem, server) = test_ca_and_server_certificate();
+        let captured = Arc::new(common::logging::LogBuffer::new(10));
+        let subscriber = tracing_subscriber::registry()
+            .with(common::logging::LogCaptureLayer::new(captured.clone()));
+        let roots = tracing::subscriber::with_default(subscriber, || {
+            websocket_root_certificates(
+                Some(&custom_ca_pem),
+                RootTrustScope::PlatformAndConfiguredCa,
+                native_certificate_loading_failure,
+            )
+        })
+        .unwrap();
+
+        assert_server_trust(&roots, &server, "rendezvous.example", true);
+        let logs = captured.render_text();
+        assert!(logs.contains("platform TLS trust roots are incomplete"));
+        assert!(logs.contains("native_store_errors=1"));
+    }
+
+    #[test]
+    fn websocket_reports_native_loading_failure_without_custom_ca() {
+        let error = websocket_root_certificates(
+            None,
+            RootTrustScope::ConfiguredCa,
+            native_certificate_loading_failure,
+        )
+        .expect_err("an unavailable trust store must fail explicitly");
+
+        assert!(
+            error
+                .to_string()
+                .contains("failed loading native root certificates")
+        );
+    }
+
+    #[test]
+    fn websocket_preserves_private_ca_when_platform_loader_returns_an_error() {
+        let (_, private_ca_pem, server) = test_ca_and_server_certificate();
+        let roots = websocket_root_certificates(
+            Some(&private_ca_pem),
+            RootTrustScope::PlatformAndConfiguredCa,
+            || Err(anyhow!("test platform loader failure")),
+        )
+        .expect("a platform loader error must not disable the configured private CA");
+        assert_server_trust(&roots, &server, "rendezvous.example", true);
+    }
+
+    #[test]
+    fn websocket_propagates_platform_loader_errors_without_a_private_ca() {
+        let error = websocket_root_certificates(None, RootTrustScope::ConfiguredCa, || {
+            Err(anyhow!("test platform loader failure"))
+        })
+        .expect_err("platform roots are required without a configured private CA");
+        assert!(error.to_string().contains("test platform loader failure"));
+    }
+
+    #[test]
+    fn websocket_rejects_invalid_custom_ca_even_with_native_roots() {
+        let (native_ca, _, _) = test_ca_and_server_certificate();
+        let result = websocket_root_certificates(
+            Some("-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n"),
+            RootTrustScope::PlatformAndConfiguredCa,
+            || native_certificates(vec![native_ca]),
+        );
+
+        assert!(
+            result.is_err(),
+            "invalid explicit trust material must be rejected"
+        );
+    }
+
+    #[test]
+    fn websocket_rejects_custom_ca_pem_without_certificates() {
+        for pem in ["", "not a certificate"] {
+            let (native_ca, _, _) = test_ca_and_server_certificate();
+            let error = websocket_root_certificates(
+                Some(pem),
+                RootTrustScope::PlatformAndConfiguredCa,
+                || native_certificates(vec![native_ca]),
+            )
+            .expect_err("an invalid explicit CA must not silently fall back to platform roots");
+
+            assert!(
+                error
+                    .to_string()
+                    .contains("CA PEM contains no certificates")
+            );
+        }
+    }
+
+    #[test]
+    fn websocket_uses_valid_native_roots_despite_unusable_entries() {
+        let (native_ca, _, server) = test_ca_and_server_certificate();
+        let roots = websocket_root_certificates(None, RootTrustScope::ConfiguredCa, || {
+            native_certificates(vec![CertificateDer::from(vec![0, 1, 2]), native_ca])
+        })
+        .unwrap();
+
+        assert_server_trust(&roots, &server, "rendezvous.example", true);
+    }
+
+    #[test]
+    fn websocket_ignored_platform_roots_are_debug_only() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let (native_ca, _, _) = test_ca_and_server_certificate();
+        let captured = Arc::new(common::logging::LogBuffer::new(10));
+        let subscriber = tracing_subscriber::registry()
+            .with(common::logging::LogCaptureLayer::new(captured.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            websocket_root_certificates(None, RootTrustScope::ConfiguredCa, || {
+                native_certificates(vec![CertificateDer::from(vec![0, 1, 2]), native_ca])
+            })
+            .unwrap();
+        });
+
+        let logs = captured.render_text();
+        assert!(
+            logs.contains("DEBUG"),
+            "ignored entries should be diagnostic: {logs}"
+        );
+        assert!(logs.contains("certificates_ignored=1"));
+        assert!(
+            !logs.contains("WARN"),
+            "a usable store must not warn: {logs}"
+        );
+    }
+
+    fn native_certificates(certs: Vec<CertificateDer<'static>>) -> Result<RootCertStore> {
+        let mut result = rustls_native_certs::CertificateResult::default();
+        result.certs = certs;
+        Ok(crate::platform_roots::parse_native_roots(result))
+    }
+
+    fn native_certificate_loading_failure() -> Result<RootCertStore> {
+        let mut result = rustls_native_certs::CertificateResult::default();
+        result.errors.push(rustls_native_certs::Error {
+            context: "test native certificate store unavailable",
+            kind: rustls_native_certs::ErrorKind::Io {
+                inner: io::Error::new(io::ErrorKind::NotFound, "test trust store absent"),
+                path: "test-trust-store.pem".into(),
+            },
+        });
+        Ok(crate::platform_roots::parse_native_roots(result))
+    }
+
+    fn test_ca_and_server_certificate() -> (CertificateDer<'static>, String, CertificateDer<'static>)
+    {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = params.self_signed(&key).unwrap();
+        let issuer = Issuer::from_params(&params, key);
+        let mut server_params =
+            CertificateParams::new(vec!["rendezvous.example".to_string()]).unwrap();
+        server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let server = server_params
+            .signed_by(&KeyPair::generate().unwrap(), &issuer)
+            .unwrap();
+        (ca.der().clone(), ca.pem(), server.der().clone())
+    }
+
+    fn assert_server_trust(
+        roots: &RootCertStore,
+        server: &CertificateDer<'_>,
+        hostname: &'static str,
+        trusted: bool,
+    ) {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let verifier = WebPkiServerVerifier::builder(Arc::new(roots.clone()))
+            .build()
+            .unwrap();
+        let result = verifier.verify_server_cert(
+            server,
+            &[],
+            &ServerName::try_from(hostname).unwrap(),
+            &[],
+            UnixTime::now(),
+        );
+        assert!(
+            result.is_ok() == trusted,
+            "unexpected server trust for {hostname}"
+        );
+    }
 
     #[tokio::test]
     async fn connect_websocket_times_out_for_unreachable_host() {

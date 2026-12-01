@@ -30,6 +30,10 @@ after updating this document.
   - Linux FUSE mount binary build + artifact (`linux-fuse-mount-binary-ubuntu`)
   - Windows CFAPI compile check lane
 - Coverage gate excludes `crates/adapter-linux-fuse/` for current MVP stage.
+- The system-test harness builds its OS integration artifact only on Linux and
+  Windows, so portable cluster/client tests also build on macOS. Reproduce with
+  `cargo +nightly -Z bindeps test --manifest-path tests/system-tests/Cargo.toml --lib`.
+  Source of truth: `tests/system-tests/Cargo.toml` and `docs/ci-runbook.md`.
 
 ## Rust dependency security
 
@@ -66,6 +70,12 @@ after updating this document.
 - Replication planner stabilized with low-churn semantics and tolerance controls.
 - Upload idempotency behavior improved (unchanged payload can reuse existing version).
 - Web/CLI browsing and snapshot/version flows expanded.
+- Server binaries bound the final Tokio runtime drain to five seconds after
+  service shutdown, so stalled blocking work cannot hold process exit indefinitely.
+  The same bound applies before propagating service errors or panic payloads.
+  The service future is boxed before entering the runtime wrapper to keep setup
+  and runtime startup within the Windows main thread's default stack budget.
+  Shutdown logs distinguish listener, network, persistence, and runtime teardown.
 - Linux Server Node releases use one verified static musl binary per CPU ABI.
   The current portable variants are generic x86_64 and AArch64; client, FUSE,
   and rendezvous packaging remains distribution-specific.
@@ -88,6 +98,36 @@ after updating this document.
   model/persistence/API/transport regressions, four-process retirement, and UI smoke.
   Quick checks: `cargo test --locked -p server-node-sdk --lib retirement`,
   `pnpm --dir web typecheck`, and `just context-check`.
+
+### Rendezvous TLS lifecycle
+
+- Live certificate or trust-root reloads replace relay wake tasks by client instance,
+  so unchanged rendezvous URLs cannot retain expired credentials.
+- Configured rendezvous WebSocket connections combine platform and configured private roots,
+  including the public-CA or cluster-CA fallback, matching HTTP trust for mixed
+  public/private services and private-only deployments. Direct connections retain
+  their configured CA scope, with or without a stable node identity. Relay ticket
+  URLs gain platform trust only when their origin matches the effective rendezvous
+  configuration, including authenticated cluster-managed contact lists; other
+  ticket URLs retain the configured CA scope.
+- Public wake and tunnel connector APIs retain the supplied CA scope; only the
+  configured rendezvous client opts into mixed trust.
+- WebSocket TLS setup runs on blocking workers and shares a parsed platform-root
+  snapshot refreshed every five minutes; private CA changes apply per connection.
+  The web-service proxy reuses the exported transport helper instead of a separate cache.
+  Usable snapshots expire after five minutes. Empty stores are retried after five
+  seconds when platform roots are required; private CA fallback connections keep
+  the five-minute empty-store backoff. OS reads run outside the shared cache lock;
+  cache poisoning is recoverable. Successful publish generations prevent stalled
+  reads from replacing newer snapshots, including intentional root withdrawals.
+  Failed empty reads cannot supersede a usable concurrent read.
+- Platform loader errors or zero usable roots emit a warning while a configured
+  private CA remains usable. Ignored entries in a usable store are debug diagnostics.
+- Quick validation: `cargo +stable test -p transport-sdk -p server-node-sdk --lib`.
+- Source of truth: `crates/server-node-sdk/src/lib.rs`,
+  `crates/transport-sdk/src/websocket_client.rs`,
+  `crates/transport-sdk/src/platform_roots.rs`, and the node certificate renewal
+  decision and global rendezvous operations documents.
 
 ### Android
 
