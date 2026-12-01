@@ -410,6 +410,20 @@ impl ClusterService {
         nodes
     }
 
+    /// Descriptor metadata is available before membership admission. Distribution
+    /// must continue to use `node` and `list_nodes`, which only expose admitted nodes.
+    pub fn peer_candidate(&self, node_id: NodeId) -> Option<&NodeDescriptor> {
+        self.nodes
+            .get(&node_id)
+            .or_else(|| self.pending_nodes.get(&node_id))
+    }
+
+    fn peer_candidate_mut(&mut self, node_id: NodeId) -> Option<&mut NodeDescriptor> {
+        self.nodes
+            .get_mut(&node_id)
+            .or_else(|| self.pending_nodes.get_mut(&node_id))
+    }
+
     pub fn membership_ready(&self) -> bool {
         self.nodes.contains_key(&self.local_node)
     }
@@ -547,7 +561,7 @@ impl ClusterService {
         capacity_bytes: u64,
         storage_stats: Option<NodeStorageStatsSummary>,
     ) -> bool {
-        if let Some(node) = self.nodes.get_mut(&node_id) {
+        if let Some(node) = self.peer_candidate_mut(node_id) {
             node.free_bytes = free_bytes;
             node.capacity_bytes = capacity_bytes;
             if let Some(storage_stats) = storage_stats {
@@ -564,7 +578,7 @@ impl ClusterService {
         node_id: NodeId,
         storage_stats: NodeStorageStatsSummary,
     ) -> bool {
-        if let Some(node) = self.nodes.get_mut(&node_id) {
+        if let Some(node) = self.peer_candidate_mut(node_id) {
             node.storage_stats = Some(storage_stats);
             true
         } else {
@@ -2399,6 +2413,38 @@ mod tests {
         );
         assert!(!svc.placement_for_key("file").selected_nodes.contains(&peer));
         assert!(!svc.has_metadata_commit_quorum());
+    }
+
+    #[test]
+    fn retirement_pending_local_storage_updates_preserve_admission_fence() {
+        let local = NodeId::new_v4();
+        let mut svc = ClusterService::new(local, ReplicationPolicy::default(), 60);
+        svc.register_node(mk_node(local, "dc", "rack", 100));
+        svc.require_membership_sync(local);
+        let stats = NodeStorageStatsSummary {
+            collected_at_unix: 1,
+            latest_snapshot_id: None,
+            latest_snapshot_created_at_unix: None,
+            latest_snapshot_object_count: 0,
+            chunk_store_bytes: 7,
+            manifest_store_bytes: 0,
+            metadata_db_bytes: 0,
+            media_cache_bytes: 0,
+            latest_snapshot_logical_bytes: 0,
+            latest_snapshot_unique_chunk_bytes: 0,
+        };
+        assert!(svc.update_node_storage(local, 200, 300, Some(stats.clone())));
+        assert_eq!(svc.pending_nodes[&local].free_bytes, 200);
+        assert_eq!(svc.pending_nodes[&local].capacity_bytes, 300);
+        assert_eq!(svc.pending_nodes[&local].storage_stats, Some(stats.clone()));
+        let updated_stats = NodeStorageStatsSummary {
+            chunk_store_bytes: 8,
+            ..stats
+        };
+        assert!(svc.update_node_storage_stats(local, updated_stats.clone()));
+        assert_eq!(svc.pending_nodes[&local].storage_stats, Some(updated_stats));
+        assert!(!svc.membership_ready());
+        assert!(svc.placement_for_key("file").selected_nodes.is_empty());
     }
 
     #[test]

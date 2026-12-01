@@ -26720,6 +26720,14 @@ async fn rendezvous_presence_heartbeat_retries_all_endpoints_until_all_connected
         enabled: false,
         interval_secs: 30,
     };
+    super::apply_local_node_connection_priority(&state, 9)
+        .await
+        .unwrap();
+    state
+        .cluster
+        .lock()
+        .await
+        .require_membership_sync(state.node_id);
 
     let bind_addr_a = free_bind_addr();
     let bind_addr_b = free_bind_addr();
@@ -26789,13 +26797,20 @@ async fn rendezvous_presence_heartbeat_retries_all_endpoints_until_all_connected
 
     let registrations_a = Arc::new(Mutex::new(0u64));
     let registrations_a_state = registrations_a.clone();
+    let observed_registrations = Arc::new(Mutex::new(Vec::new()));
+    let observed_registrations_state = observed_registrations.clone();
     let app_a = Router::new().route(
         "/control/presence/register",
         post(
             move |Json(registration): Json<transport_sdk::PresenceRegistration>| {
                 let registrations_a_state = registrations_a_state.clone();
+                let observed_registrations_state = observed_registrations_state.clone();
                 async move {
                     *registrations_a_state.lock().await += 1;
+                    observed_registrations_state
+                        .lock()
+                        .await
+                        .push(registration.clone());
                     let updated_at_unix = super::unix_ts();
                     Json(transport_sdk::RegisterPresenceResponse {
                         accepted: true,
@@ -26832,6 +26847,20 @@ async fn rendezvous_presence_heartbeat_retries_all_endpoints_until_all_connected
         },
     )
     .await;
+
+    for registration in observed_registrations.lock().await.iter() {
+        assert_eq!(
+            registration
+                .labels
+                .get(transport_sdk::NODE_CONNECTION_PRIORITY_LABEL)
+                .map(String::as_str),
+            Some("9"),
+            "pending membership must retain configured rendezvous priority"
+        );
+        assert!(registration.capacity_bytes.is_some());
+        assert!(registration.free_bytes.is_some());
+    }
+    assert!(!state.cluster.lock().await.membership_ready());
 
     {
         let registration_state = state.network.rendezvous_registration_state.lock().await;
@@ -28321,6 +28350,58 @@ async fn local_node_connection_priority_updates_presence_labels() {
         super::current_local_node_connection_priority(&state).await,
         0
     );
+    cleanup_test_state(&state).await;
+}
+
+#[tokio::test]
+async fn pending_membership_keeps_local_admin_configuration_and_enrollment() {
+    let mut state = build_test_state(1, false, MainTestBackend::Sqlite).await;
+    let admin_token = fresh_test_secret("pending-local-configuration");
+    state.access.admin_control.admin_token = Some(admin_token.clone());
+    let expected_issuer_url = super::local_public_enrollment_issuer_url(&state).await;
+    assert!(expected_issuer_url.is_some());
+    state
+        .cluster
+        .lock()
+        .await
+        .require_membership_sync(state.node_id);
+
+    let app = super::build_server_apps(&state).public_app;
+    let (status, view) = execute_admin_control_request(
+        &app,
+        Method::PUT,
+        "/api/v1/auth/node-connection-priority",
+        Some(&admin_token),
+        Some(serde_json::json!({ "priority": 9 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["priority"], 9);
+    assert_eq!(
+        super::current_local_node_connection_priority(&state).await,
+        9
+    );
+    assert_eq!(
+        super::local_public_enrollment_issuer_url(&state).await,
+        expected_issuer_url
+    );
+    super::refresh_local_node_reachability(&state)
+        .await
+        .unwrap();
+    assert_eq!(
+        super::current_local_node_connection_priority(&state).await,
+        9
+    );
+    let cluster = state.cluster.lock().await;
+    assert!(!cluster.membership_ready());
+    assert!(cluster.list_nodes().is_empty());
+    assert!(
+        cluster
+            .placement_for_key("pending-local")
+            .selected_nodes
+            .is_empty()
+    );
+    drop(cluster);
     cleanup_test_state(&state).await;
 }
 

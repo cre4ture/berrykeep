@@ -9536,10 +9536,7 @@ fn spawn_rendezvous_presence_heartbeat(
 
             let local_descriptor = {
                 let cluster = state.cluster.lock().await;
-                cluster
-                    .list_nodes()
-                    .into_iter()
-                    .find(|node| node.node_id == state.node_id)
+                cluster.peer_candidate(state.node_id).cloned()
             };
             let registration =
                 build_rendezvous_presence_registration(&state, local_descriptor.as_ref());
@@ -28927,9 +28924,7 @@ fn update_persisted_node_enrollment_if_possible(
 async fn current_local_node_connection_priority(state: &ServerState) -> i16 {
     let cluster = state.cluster.lock().await;
     cluster
-        .peer_candidates()
-        .into_iter()
-        .find(|node| node.node_id == state.node_id)
+        .peer_candidate(state.node_id)
         .and_then(|node| transport_sdk::node_connection_priority_from_labels(&node.labels).ok())
         .unwrap_or_default()
 }
@@ -28969,11 +28964,7 @@ fn persist_node_connection_priority_if_possible(
 async fn apply_local_node_connection_priority(state: &ServerState, priority: i16) -> Result<()> {
     let changed = {
         let mut cluster = state.cluster.lock().await;
-        let Some(mut descriptor) = cluster
-            .list_nodes()
-            .into_iter()
-            .find(|node| node.node_id == state.node_id)
-        else {
+        let Some(mut descriptor) = cluster.peer_candidate(state.node_id).cloned() else {
             bail!("local node descriptor is unavailable");
         };
         if priority == 0 {
@@ -29206,10 +29197,7 @@ async fn refresh_local_node_reachability(state: &ServerState) -> Result<()> {
 
     let changed = {
         let mut cluster = state.cluster.lock().await;
-        let existing = cluster
-            .peer_candidates()
-            .into_iter()
-            .find(|node| node.node_id == state.node_id);
+        let existing = cluster.peer_candidate(state.node_id).cloned();
         let labels = existing
             .as_ref()
             .map(|node| node.labels.clone())
@@ -32401,14 +32389,10 @@ fn downsample_storage_stats_samples(
 async fn local_public_enrollment_issuer_url(state: &ServerState) -> Option<String> {
     let mut cluster = state.cluster.lock().await;
     cluster.update_health_and_detect_offline_transition();
-    cluster
-        .list_nodes()
-        .into_iter()
-        .find(|node| node.node_id == state.node_id)
-        .and_then(|node| {
-            node.public_api_url()
-                .map(|url| url.trim_end_matches('/').to_string())
-        })
+    cluster.peer_candidate(state.node_id).and_then(|node| {
+        node.public_api_url()
+            .map(|url| url.trim_end_matches('/').to_string())
+    })
 }
 
 async fn apply_node_heartbeat(

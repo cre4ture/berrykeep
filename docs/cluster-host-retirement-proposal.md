@@ -212,7 +212,9 @@ At startup, a node with remembered peers stays pending until membership exchange
 completes. Cluster placement, peer transfers, repair, cleanup, and metadata commit
 quorum wait; local offline-first access, client enrollment through the local public
 endpoint, and administrative recovery remain available. Bootstrap bundles retain
-that local endpoint while excluding pending remote peers.
+that local endpoint while excluding pending remote peers. Local priority and
+endpoint updates and rendezvous presence retain descriptor labels and current
+storage capacity throughout this wait without admitting the node to distribution.
 An empty local ledger is insufficient to self-admit: a restored backup can predate
 the first retirement. Timeout-based self-admission would let an old identity resume
 distribution without learning its removal. Distribution therefore waits for a
