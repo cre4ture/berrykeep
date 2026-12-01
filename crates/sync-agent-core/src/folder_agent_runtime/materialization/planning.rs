@@ -175,29 +175,84 @@ pub(super) fn schedule_remote_snapshot<B: FolderAgentLocalBackend>(
             .into_iter()
             .collect::<Vec<_>>()
     });
-    let (active, all) = match read_resources.as_ref() {
+    let (active, mut all) = match read_resources.as_ref() {
         Some(resources) => (
             journal.active_work_for_resources(SCOPE, resources)?,
             journal.work_for_resources(SCOPE, resources)?,
         ),
         None => (journal.work(SCOPE)?, journal.all_work(SCOPE)?),
     };
-    let mut pending = all
+    if let Some(resources) = changed_resources.as_ref() {
+        let entries = snapshot
+            .remote
+            .iter()
+            .filter_map(|entry| {
+                scope
+                    .remote_to_local(&entry.path)
+                    .map(|path| (path, entry.clone()))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut destructive = Vec::new();
+        for path in resources {
+            // Ensuring an existing directory cannot recursively replace its children.
+            // All potentially destructive work also refreshes this selection at execution.
+            let directory_marker = payload::path_valid(path)
+                && snapshot_proves_directory(&entries, path)
+                && backend
+                    .local_entry_state(options, path)?
+                    .is_some_and(|entry| entry.kind == LocalEntryKind::Directory);
+            if !directory_marker {
+                destructive.push(path.clone());
+            }
+        }
+        all.extend(journal.work_for_path_context(
+            SCOPE,
+            read_resources.as_ref().expect("partial resources"),
+            &destructive,
+            cfg!(windows),
+        )?);
+        all = all
+            .into_iter()
+            .map(|job| (job.key.clone(), job))
+            .collect::<BTreeMap<_, _>>()
+            .into_values()
+            .collect();
+    }
+    let unknown = payload::classify(journal, &all)?;
+    let unknown_keys = unknown
+        .iter()
+        .map(|job| job.key.as_str())
+        .collect::<BTreeSet<_>>();
+    let reservations = payload::reservation_paths(journal)?;
+    let retained = all
         .iter()
         .filter(|job| {
-            job.payload
-                .get("entry")
-                .is_some_and(|entry| !entry.is_null())
+            payload::blocked(&job.resource, &reservations)
+                && changed_resources
+                    .as_ref()
+                    .is_none_or(|resources| resources.contains(&job.resource))
         })
         .cloned()
         .collect::<Vec<_>>();
-    pending.extend(
-        active
-            .into_iter()
-            .filter(|job| job.payload.get("entry").is_none_or(|entry| entry.is_null())),
-    );
+    let mut pending = all
+        .iter()
+        .filter(|job| {
+            !unknown_keys.contains(job.key.as_str())
+                && job
+                    .payload
+                    .get("entry")
+                    .is_some_and(|entry| !entry.is_null())
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    pending.extend(active.into_iter().filter(|job| {
+        !unknown_keys.contains(job.key.as_str())
+            && job.payload.get("entry").is_none_or(|entry| entry.is_null())
+    }));
     let mut work =
         folder_materialization_plan(snapshot, scope, changed_paths, remote_index, &pending)?;
+    work.retain(|job| !payload::blocked(&job.resource, &reservations));
+    work.extend(retained);
     let previous = all
         .into_iter()
         .map(|item| (item.key.clone(), item))
@@ -225,7 +280,10 @@ pub(super) fn schedule_remote_snapshot<B: FolderAgentLocalBackend>(
     let mut captured_tree = None;
     let mut fingerprints: BTreeMap<String, String> = BTreeMap::new();
     for item in &mut work {
-        let mut payload: FolderWork = serde_json::from_value(item.payload.clone())?;
+        if payload::blocked(&item.resource, &reservations) {
+            continue;
+        }
+        let mut payload = payload::decode(item)?;
         if let Some(previous) = previous.get(&item.key) {
             let previous_work: FolderWork = serde_json::from_value(previous.payload.clone())?;
             if same_remote_materialization(previous_work.entry.as_ref(), payload.entry.as_ref()) {
@@ -383,6 +441,7 @@ pub(super) fn schedule_remote_snapshot<B: FolderAgentLocalBackend>(
         for job in conflicts {
             resolution::publish_conflict(state, &job)?;
         }
+        payload::publish(journal, state)?;
     }
     Ok(())
 }

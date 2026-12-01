@@ -219,6 +219,37 @@ impl WorkStore {
             tx.execute_batch("PRAGMA user_version=3")?;
             tx.commit()?;
         }
+        if version < 4 {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let columns = tx
+                .prepare("PRAGMA table_info(sync_work)")?
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if !columns.iter().any(|name| name == "folded_resource") {
+                tx.execute(
+                    "ALTER TABLE sync_work ADD COLUMN folded_resource TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
+                let resources = tx
+                    .prepare("SELECT scope,key,resource FROM sync_work")?
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for (scope, key, resource) in resources {
+                    tx.execute(
+                        "UPDATE sync_work SET folded_resource=?3 WHERE scope=?1 AND key=?2",
+                        params![scope, key, resource.to_lowercase()],
+                    )?;
+                }
+            }
+            tx.execute_batch("CREATE INDEX IF NOT EXISTS sync_work_folded_resource ON sync_work(folded_resource,scope,key); PRAGMA user_version=4;")?;
+            tx.commit()?;
+        }
         connection.execute("CREATE INDEX IF NOT EXISTS sync_work_terminal ON sync_work(finished_at) WHERE state IN ('complete','cancelled')",[])?;
         let connection = Arc::new(Mutex::new(connection));
         Ok(Self {
@@ -318,11 +349,11 @@ impl WorkStore {
             {
                 bail!("sync work requires a key/resource and cannot depend on itself");
             }
-            let changed=tx.execute("INSERT INTO sync_work(scope,key,resource,payload,dependencies) VALUES(?1,?2,?3,?4,?5)
-                ON CONFLICT(scope,key) DO UPDATE SET resource=excluded.resource,payload=excluded.payload,dependencies=excluded.dependencies,
+            let changed=tx.execute("INSERT INTO sync_work(scope,key,resource,payload,dependencies,folded_resource) VALUES(?1,?2,?3,?4,?5,?6)
+                ON CONFLICT(scope,key) DO UPDATE SET resource=excluded.resource,folded_resource=excluded.folded_resource,payload=excluded.payload,dependencies=excluded.dependencies,
                 generation=sync_work.generation+1,token=sync_work.token+1,state='pending',attempts=0,available_at=0,lease_until=0,error=NULL,progress=NULL,finished_at=0
                 WHERE sync_work.payload<>excluded.payload OR sync_work.dependencies<>excluded.dependencies OR sync_work.resource<>excluded.resource OR sync_work.state='cancelled'",
-                params![scope,item.key,item.resource,serde_json::to_string(&item.payload)?,serde_json::to_string(&item.depends_on)?])?;
+                params![scope,item.key,item.resource,serde_json::to_string(&item.payload)?,serde_json::to_string(&item.depends_on)?,item.resource.to_lowercase()])?;
             if changed != 0 {
                 envelopes_changed = true;
                 changed_keys

@@ -153,6 +153,25 @@ subsequent startup. Normal scheduling checks terminal
 retention at most once per day and retains seven days of historical terminal jobs,
 in addition to current desired completions and active prerequisites.
 
+Unsupported folder operation payloads retain their original contract, progress,
+and dependencies. Selected opaque history is pinned against terminal pruning
+without rearming it or expanding partial reconciliation authority. A separate
+durable reservation protects the declared resource and raw path hints, including
+completed operations. Invalid unbounded paths conservatively reserve the root.
+Diagnostics survive replacement of the startup conflict list; unsupported choices
+are unavailable in the UI and rejected by the control API against the journal
+itself. Healthy disjoint jobs continue, while one-shot runs report incomplete work.
+Potentially destructive planning and execution inspect literal indexed descendant
+contracts before acting. Ensuring an existing directory reads only exact resources
+and ancestor context, keeping ordinary marker updates independent of child history.
+Local scans preserve the accepted baseline and hashes for reserved paths.
+Windows protection reads and reservations fold case, including Unicode, so a
+case-only alias cannot bypass an opaque ancestor or descendant. Journal schema 4
+adds an indexed derived resource key, populated once transactionally from existing
+resources and maintained by all journal resource writers. These reads return the
+original contracts; they do not alter ordinary resource equality, leases or write
+authority. Linux path selection remains literal.
+
 CFAPI uses the same journal under its local application-data sync-root state,
 scoped by provider instance, registered cluster identity, and normalized remote
 prefix. Endpoint labels and same-cluster failover do not select another journal. Startup first

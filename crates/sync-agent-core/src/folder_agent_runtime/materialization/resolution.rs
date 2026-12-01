@@ -3,15 +3,36 @@ use super::*;
 const CONFLICT_REASON: &str = "queued_remote_materialization";
 
 pub(super) fn publish_conflict(state: &StartupStateStore, job: &PlannedWork) -> Result<()> {
-    let work: FolderWork = serde_json::from_value(job.payload.clone())?;
-    state.upsert_conflict(&work.path, CONFLICT_REASON, &serde_json::to_string(job)?)
+    match payload::decode(job) {
+        Ok(work) => {
+            state.upsert_conflict(&work.path, CONFLICT_REASON, &serde_json::to_string(job)?)
+        }
+        Err(_) => {
+            let path = if payload::path_valid(&job.resource) {
+                job.resource.clone()
+            } else {
+                format!("journal:{}", job.key)
+            };
+            state.upsert_conflict(
+                &path,
+                payload::UNSUPPORTED_REASON,
+                &serde_json::to_string(job)?,
+            )
+        }
+    }
 }
 
-pub(super) fn clear_resolved_conflict(state: &StartupStateStore, path: &str) -> Result<()> {
-    if state
-        .load_conflict(path)?
-        .is_some_and(|conflict| conflict.reason == CONFLICT_REASON)
-    {
+pub(super) fn clear_resolved_conflict(
+    journal: &WorkStore,
+    state: &StartupStateStore,
+    path: &str,
+) -> Result<()> {
+    let Some(conflict) = state.load_conflict(path)? else {
+        return Ok(());
+    };
+    let stale_unsupported = conflict.reason == payload::UNSUPPORTED_REASON
+        && !payload::blocked(path, &payload::reservation_paths(journal)?);
+    if conflict.reason == CONFLICT_REASON || stale_unsupported {
         state.remove_conflict(path)?;
     }
     Ok(())
@@ -24,7 +45,7 @@ pub(crate) fn authorize_queued_conflict(
     delete_copies: bool,
 ) -> Result<()> {
     let job: PlannedWork = serde_json::from_str(&conflict.details_json)?;
-    let mut work: FolderWork = serde_json::from_value(job.payload.clone())?;
+    let mut work = payload::decode(&job)?;
     if work.path != conflict.path {
         anyhow::bail!("queued conflict path does not match the reviewed operation");
     }

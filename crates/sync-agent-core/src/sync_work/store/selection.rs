@@ -18,6 +18,32 @@ fn selected_json(keys: &[String]) -> Result<String> {
 }
 
 impl WorkStore {
+    /// Retain selected opaque contracts without rearming them or changing progress.
+    /// A concurrent contract replacement fails the entire retention request.
+    pub fn retain_contracts(&self, scope: &str, jobs: &[PlannedWork]) -> Result<bool> {
+        if jobs.is_empty() {
+            return Ok(true);
+        }
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for job in jobs {
+            let current = read_work_rows(&mut tx.prepare(
+                "SELECT key,resource,payload,dependencies FROM sync_work WHERE scope=?1 AND key=?2 AND state<>'cancelled'",
+            )?, params![scope, job.key])?;
+            if current.as_slice() != std::slice::from_ref(job) {
+                return Ok(false);
+            }
+        }
+        for job in jobs {
+            tx.execute(
+                "INSERT OR IGNORE INTO sync_work_desired(scope,key) VALUES(?1,?2)",
+                params![scope, job.key],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Exact keys avoid reading large healthy siblings sharing a grouped resource.
     pub fn active_work_for_keys(&self, scope: &str, keys: &[String]) -> Result<Vec<PlannedWork>> {
         let connection = self.lock()?;
@@ -30,6 +56,53 @@ impl WorkStore {
         resources: &[String],
     ) -> Result<Vec<PlannedWork>> {
         self.read_selected_work(scope, resources, "all")
+    }
+
+    /// Literal indexed resource subtrees, including completed retained contracts.
+    /// Callers using path resources can inspect destructive parent effects
+    /// without decoding unrelated history or broadening reconciliation authority.
+    pub fn work_for_resource_subtrees(
+        &self,
+        scope: &str,
+        roots: &[String],
+    ) -> Result<Vec<PlannedWork>> {
+        self.work_for_path_context(scope, roots, roots, false)
+    }
+
+    /// Read protection context without granting authority over returned resources.
+    /// Case folding is explicit; ordinary resource equality and leases stay literal.
+    pub fn work_for_path_context(
+        &self,
+        scope: &str,
+        exact: &[String],
+        subtrees: &[String],
+        fold_case: bool,
+    ) -> Result<Vec<PlannedWork>> {
+        let connection = self.lock()?;
+        let (column, index) = if fold_case {
+            ("folded_resource", "sync_work_folded_resource")
+        } else {
+            ("resource", "sync_work_resource")
+        };
+        let normalize = |paths: &[String]| {
+            paths
+                .iter()
+                .map(|path| {
+                    if fold_case {
+                        path.to_lowercase()
+                    } else {
+                        path.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        read_work_rows(&mut connection.prepare(&format!("WITH selected AS (
+            SELECT w.key FROM json_each(?2) requested CROSS JOIN sync_work w INDEXED BY {index}
+            WHERE w.scope=?1 AND w.{column}=requested.value AND w.state<>'cancelled'
+            UNION
+            SELECT w.key FROM json_each(?3) requested CROSS JOIN sync_work w INDEXED BY {index}
+            WHERE w.scope=?1 AND w.{column}>=requested.value||'/' AND w.{column}<requested.value||'0' AND w.state<>'cancelled'
+        ) SELECT w.key,w.resource,w.payload,w.dependencies FROM selected JOIN sync_work w ON w.scope=?1 AND w.key=selected.key ORDER BY w.key"))?, params![scope,selected_json(&normalize(exact))?,selected_json(&normalize(subtrees))?])
     }
 
     pub fn active_work_for_resources(

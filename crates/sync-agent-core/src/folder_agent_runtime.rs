@@ -1108,6 +1108,11 @@ fn run_folder_agent_inner<B: FolderAgentLocalBackend>(
         format!("Scanning {local_tree_label} and reconciling startup local changes");
 
     let blocked_startup_paths = materialization::blocked_local_paths(&materialization_journal)?;
+    materialization::preserve_unsupported_baseline(
+        &materialization_journal,
+        &mut local_state,
+        baseline_before_remote_sync.as_ref(),
+    )?;
     let initial_local_sync_outcome = run_with_status_heartbeat(
         status_callback.clone(),
         BlockingStatusProgress {
@@ -2220,16 +2225,7 @@ fn sync_local_changes<B: FolderAgentLocalBackend>(
         }
     };
     if let Some(blocked) = blocked_paths {
-        let related = |path: &str| {
-            blocked.contains(path)
-                || parent_directories(path)
-                    .iter()
-                    .any(|parent| blocked.contains(parent))
-                || blocked
-                    .range(format!("{path}/")..)
-                    .next()
-                    .is_some_and(|candidate| candidate.starts_with(&format!("{path}/")))
-        };
+        let related = |path: &str| materialization::path_blocked(path, blocked);
         current.retain(|path, _| !related(path));
         current.extend(
             local_state

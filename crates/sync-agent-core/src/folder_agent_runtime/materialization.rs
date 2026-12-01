@@ -1,9 +1,14 @@
 use super::*;
 use crate::sync_work::{ContentAvailability, PlannedWork, WorkResult, WorkStore, now_ms};
 use serde::{Deserialize, Serialize};
+mod payload;
 mod planning;
 mod resolution;
 mod scheduling;
+pub(super) use payload::{
+    blocked as path_blocked, preserve_baseline as preserve_unsupported_baseline,
+};
+pub(crate) use payload::{unsupported_conflict, unsupported_path};
 #[cfg(test)]
 pub(super) use planning::folder_materialization_plan;
 use planning::schedule_remote_snapshot;
@@ -59,7 +64,13 @@ pub(super) fn open(state: &StartupStateStore) -> Result<WorkStore> {
 pub(super) fn status_message(journal: &WorkStore, fallback: String) -> Result<String> {
     let status = journal.status(SCOPE)?;
     let remaining = status.pending + status.running;
-    Ok(if remaining > 0 || status.conflicts > 0 {
+    let unsupported = payload::count(journal)?;
+    Ok(if unsupported > 0 {
+        format!(
+            "Sync has {remaining} item(s) remaining, {} conflict(s) and {unsupported} unsupported operation(s) requiring attention",
+            status.conflicts
+        )
+    } else if remaining > 0 || status.conflicts > 0 {
         format!(
             "Sync has {remaining} item(s) remaining and {} conflict(s)",
             status.conflicts
@@ -70,12 +81,20 @@ pub(super) fn status_message(journal: &WorkStore, fallback: String) -> Result<St
 }
 
 pub(super) fn blocked_local_paths(journal: &WorkStore) -> Result<BTreeSet<String>> {
-    Ok(journal.active_resources(SCOPE)?.into_iter().collect())
+    let mut paths = payload::reservation_paths(journal)?;
+    paths.extend(
+        journal
+            .active_resources(SCOPE)?
+            .iter()
+            .map(|path| payload::reservation_key(path)),
+    );
+    Ok(paths)
 }
 pub(super) fn publish_conflicts(journal: &WorkStore, state: &StartupStateStore) -> Result<()> {
     for job in journal.conflicts(SCOPE)? {
         resolution::publish_conflict(state, &job)?;
     }
+    payload::publish(journal, state)?;
     Ok(())
 }
 
@@ -83,17 +102,9 @@ pub(super) fn resolution_paths(journal: &WorkStore) -> Result<BTreeSet<String>> 
     Ok(journal
         .work(SCOPE)?
         .into_iter()
-        .filter(|job| {
-            job.payload
-                .get("resolution")
-                .is_some_and(|value| !value.is_null())
-        })
-        .filter_map(|job| {
-            job.payload
-                .get("path")
-                .and_then(|value| value.as_str())
-                .map(ToOwned::to_owned)
-        })
+        .filter_map(|job| payload::decode(&job).ok())
+        .filter(|work| work.resolution.is_some())
+        .map(|work| work.path)
         .collect())
 }
 
@@ -201,6 +212,7 @@ pub(super) fn drain_remote_work<B: FolderAgentLocalBackend>(
     let mut current_tree = None;
     let mut outcome = RemoteApplyOutcome::default();
     let mut first_error = None;
+    let mut reservations = payload::reservation_paths(journal)?;
     let limit = if options.run_once {
         usize::MAX
     } else {
@@ -210,14 +222,59 @@ pub(super) fn drain_remote_work<B: FolderAgentLocalBackend>(
         let Some(lease) = journal.claim_next(SCOPE, now_ms(), 120_000)? else {
             break;
         };
-        let mut work: FolderWork = serde_json::from_value(lease.work.payload.clone())?;
+        let mut work = match payload::decode(&lease.work) {
+            Ok(work) => work,
+            Err(error) => {
+                let message = format!("unsupported folder journal payload: {error:#}");
+                let (_, applied) = journal.execute(&lease, || WorkResult::Conflict(message))?;
+                if applied {
+                    payload::record(journal, &lease.work, error)?;
+                    reservations = payload::reservation_paths(journal)?;
+                    if let Some(state) = state_store {
+                        payload::publish(journal, state)?;
+                    }
+                }
+                continue;
+            }
+        };
         let mut item_outcome = RemoteApplyOutcome::default();
         let retire = work.entry.is_none();
         let execute = || {
             let mut conflict = false;
             let result: Result<()> = (|| {
+                if payload::blocked(&work.path, &reservations) {
+                    anyhow::bail!(
+                        "related unsupported folder operation retains namespace authority for {}",
+                        work.path
+                    );
+                }
+                if work.entry.as_ref().is_some_and(|entry| {
+                    scope.remote_to_local(&entry.path).as_deref() != Some(work.path.as_str())
+                }) {
+                    conflict = true;
+                    anyhow::bail!("remote entry does not match the work's configured path scope");
+                }
                 if work.availability != ContentAvailability::Complete {
                     anyhow::bail!("folder backend requires complete contents");
+                }
+                if work.preserve && work.resolution.is_none() {
+                    return Ok(());
+                }
+                let current_kind = backend.local_entry_state(options, &work.path)?;
+                let destructive = work.resolution.is_some()
+                    || work
+                        .entry
+                        .as_ref()
+                        .is_none_or(|entry| entry.kind != EntryKind::Directory)
+                    || current_kind
+                        .as_ref()
+                        .is_none_or(|entry| entry.kind != LocalEntryKind::Directory);
+                reservations = payload::inspect_related(journal, &work.path, destructive)?;
+                if payload::blocked(&work.path, &reservations) {
+                    anyhow::bail!(
+                        "related unsupported folder operation retains namespace authority for {}",
+                        work.path
+                    );
                 }
                 if matches!(
                     work.resolution,
@@ -256,7 +313,7 @@ pub(super) fn drain_remote_work<B: FolderAgentLocalBackend>(
                         );
                     }
                 }
-                let mut current = backend.local_entry_state(options, &work.path)?;
+                let mut current = current_kind;
                 if let Some(entry) = work
                     .entry
                     .as_ref()
@@ -467,7 +524,7 @@ pub(super) fn drain_remote_work<B: FolderAgentLocalBackend>(
         }
         if matches!(result, WorkResult::Complete) {
             if let Some(state) = state_store {
-                resolution::clear_resolved_conflict(state, &work.path)?;
+                resolution::clear_resolved_conflict(journal, state, &work.path)?;
             }
             if work.delete_conflict_copies {
                 let _ = crate::delete_conflict_copies(&options.root_dir, &work.path)?;
@@ -499,9 +556,12 @@ pub(super) fn drain_remote_work<B: FolderAgentLocalBackend>(
         return Err(error);
     }
     let status = journal.status(SCOPE)?;
-    if options.run_once && (status.pending != 0 || status.running != 0 || status.conflicts != 0) {
+    let unsupported = payload::count(journal)?;
+    if options.run_once
+        && (status.pending != 0 || status.running != 0 || status.conflicts != 0 || unsupported != 0)
+    {
         anyhow::bail!(
-            "one-shot sync is incomplete: {} pending, {} running, {} conflicts; unfinished work is retained for retry",
+            "one-shot sync is incomplete: {} pending, {} running, {} conflicts, {unsupported} unsupported operations; unfinished work is retained for retry",
             status.pending,
             status.running,
             status.conflicts

@@ -2,6 +2,7 @@ use super::*;
 use crate::sync_work::{WorkResult, WorkStore, now_ms};
 
 mod baseline_effects;
+mod payload_isolation;
 
 const SCOPE: &str = "folder-materialization";
 

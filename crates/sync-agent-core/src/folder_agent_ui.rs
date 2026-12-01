@@ -230,8 +230,14 @@ async fn list_conflicts(State(state): State<FolderAgentUiState>) -> Response {
         for conflict in conflicts {
             let details = serde_json::from_str::<serde_json::Value>(conflict.details_json.as_str())
                 .unwrap_or_else(|_| serde_json::Value::String(conflict.details_json.clone()));
-            let mut supported = vec![ConflictResolutionStrategy::KeepLocal];
-            if keep_remote_supported(&inner.root_dir, &conflict) {
+            let unsupported =
+                crate::folder_agent_runtime::materialization::unsupported_conflict(&conflict);
+            let mut supported = if unsupported {
+                vec![]
+            } else {
+                vec![ConflictResolutionStrategy::KeepLocal]
+            };
+            if !unsupported && keep_remote_supported(&inner.root_dir, &conflict) {
                 supported.push(ConflictResolutionStrategy::KeepRemote);
             }
             items.push(ConflictItem {

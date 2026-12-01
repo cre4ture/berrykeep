@@ -30,9 +30,9 @@ impl WorkStore {
         let mut inserted = Vec::new();
         for item in work {
             let changed = tx.execute(
-                "INSERT INTO sync_work(scope,key,resource,payload,dependencies) VALUES(?1,?2,?3,?4,?5)
+                "INSERT INTO sync_work(scope,key,resource,payload,dependencies,folded_resource) VALUES(?1,?2,?3,?4,?5,?6)
                  ON CONFLICT(scope,key) DO NOTHING",
-                params![scope, item.key, item.resource, serde_json::to_string(&item.payload)?, serde_json::to_string(&item.depends_on)?],
+                params![scope, item.key, item.resource, serde_json::to_string(&item.payload)?, serde_json::to_string(&item.depends_on)?,item.resource.to_lowercase()],
             )?;
             if changed == 0 {
                 continue;

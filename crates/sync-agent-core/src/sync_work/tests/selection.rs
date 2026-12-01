@@ -1,6 +1,189 @@
 use super::*;
 
 #[test]
+fn case_folded_protection_context_is_indexed_and_does_not_change_authority() {
+    let (_, store) = store();
+    let child = PlannedWork::new("opaque", "ÄBC/Child", json!({"future":true}));
+    store
+        .enqueue_once("scope", std::slice::from_ref(&child))
+        .unwrap();
+    assert_eq!(
+        store
+            .work_for_path_context("scope", &[], &["äbc".into()], true)
+            .unwrap(),
+        vec![child.clone()]
+    );
+    assert!(
+        store
+            .work_for_path_context("scope", &[], &["äbc".into()], false)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .work_for_path_context("scope", &["äbc/child".into()], &[], true)
+            .unwrap(),
+        vec![child]
+    );
+    let mut moved = PlannedWork::new("move", "Old/Child", json!({}));
+    store
+        .enqueue("moves", std::slice::from_ref(&moved))
+        .unwrap();
+    moved.resource = "New/Child".into();
+    store
+        .reconcile_resources(
+            "moves",
+            &["Old/Child".into(), "New/Child".into()],
+            std::slice::from_ref(&moved),
+        )
+        .unwrap();
+    assert!(
+        store
+            .work_for_path_context("moves", &[], &["old".into()], true)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .work_for_path_context("moves", &[], &["new".into()], true)
+            .unwrap(),
+        vec![moved]
+    );
+}
+
+#[test]
+fn folded_resource_upgrade_preserves_original_envelopes_and_progress() {
+    let (root, store) = store();
+    let job = PlannedWork::new("legacy", "Üpper%_[x]/Child", json!({"opaque":true}));
+    store
+        .enqueue_once("scope", std::slice::from_ref(&job))
+        .unwrap();
+    let lease = store
+        .claim_key("scope", &job.key, now_ms(), 120_000)
+        .unwrap()
+        .unwrap();
+    store.checkpoint(&lease, &json!({"receipt":7})).unwrap();
+    store
+        .finish(&lease, WorkResult::Conflict("held".into()), now_ms())
+        .unwrap();
+    drop(store);
+    let path = root.join("work.sqlite");
+    rusqlite::Connection::open(&path).unwrap().execute_batch("DROP INDEX sync_work_folded_resource; ALTER TABLE sync_work DROP COLUMN folded_resource; PRAGMA user_version=3;").unwrap();
+    let store = WorkStore::open(&path).unwrap();
+    assert_eq!(
+        store
+            .work_for_path_context("scope", &[], &["üpper%_[x]".into()], true)
+            .unwrap(),
+        vec![job]
+    );
+    let connection = rusqlite::Connection::open(path).unwrap();
+    let progress: String = connection
+        .query_row("SELECT progress FROM sync_work", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&progress).unwrap(),
+        json!({"receipt":7})
+    );
+    let plan=connection.prepare("EXPLAIN QUERY PLAN SELECT key FROM sync_work INDEXED BY sync_work_folded_resource WHERE folded_resource>=?1||'/' AND folded_resource<?1||'0' AND scope='scope'").unwrap().query_map(["üpper%_[x]"],|row|row.get::<_,String>(3)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("SEARCH") && line.contains("sync_work_folded_resource")),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn opaque_retention_is_atomic_and_preserves_execution_progress() {
+    let (root, store) = store();
+    let job = op("opaque", 1);
+    store
+        .enqueue_once("scope", std::slice::from_ref(&job))
+        .unwrap();
+    let lease = store
+        .claim_key("scope", &job.key, now_ms(), 120_000)
+        .unwrap()
+        .unwrap();
+    store
+        .checkpoint(&lease, &json!({"accepted":"receipt"}))
+        .unwrap();
+    store.finish(&lease, WorkResult::Complete, 1).unwrap();
+    assert!(
+        !store
+            .retain_contracts("scope", &[job.clone(), op("missing", 1)])
+            .unwrap()
+    );
+    let connection = rusqlite::Connection::open(root.join("work.sqlite")).unwrap();
+    assert_eq!(
+        connection
+            .query_row("SELECT count(*) FROM sync_work_desired", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let before = store.envelope_stamp("scope").unwrap();
+    assert!(
+        store
+            .retain_contracts("scope", std::slice::from_ref(&job))
+            .unwrap()
+    );
+    assert_eq!(store.envelope_stamp("scope").unwrap(), before);
+    assert_eq!(store.prune(now_ms(), 0).unwrap(), 0);
+    let (state, progress): (String, String) = connection
+        .query_row(
+            "SELECT state,progress FROM sync_work WHERE scope='scope' AND key='opaque'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(state, "complete");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&progress).unwrap(),
+        json!({"accepted":"receipt"})
+    );
+    let mut changed = job;
+    changed.depends_on.push("different".into());
+    assert!(!store.retain_contracts("scope", &[changed]).unwrap());
+}
+
+#[test]
+fn subtree_selection_uses_literal_boundaries_and_ignores_other_history() {
+    let (root, store) = store();
+    let paths = [
+        "tree%_[x]",
+        "tree%_[x]/a",
+        "tree%_[x]/a/b",
+        "tree%_[x]0",
+        "treeOTHER/child",
+    ];
+    store
+        .enqueue_once(
+            "scope",
+            &paths
+                .iter()
+                .map(|path| PlannedWork::new(*path, *path, json!({})))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+    rusqlite::Connection::open(root.join("work.sqlite")).unwrap().execute("UPDATE sync_work SET payload='unrelated malformed history' WHERE resource='treeOTHER/child'",[]).unwrap();
+    let selected = store
+        .work_for_resource_subtrees("scope", &["tree%_[x]".into(), "tree%_[x]/a".into()])
+        .unwrap();
+    assert_eq!(
+        selected
+            .into_iter()
+            .map(|job| job.resource)
+            .collect::<Vec<_>>(),
+        paths[..3]
+    );
+    assert!(
+        store
+            .work_for_resource_subtrees("scope", &[])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn journal_change_stamp_tracks_local_and_external_writes_without_changing_on_reads() {
     let (root, store) = store();
     let first = store.change_stamp().unwrap();

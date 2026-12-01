@@ -65,6 +65,19 @@ pub fn resolve_conflict_action(
 ) -> Result<ConflictResolutionResult> {
     let normalized_path = validate_user_relative_path_input(path)?;
 
+    if crate::folder_agent_runtime::materialization::unsupported_path(
+        state_store,
+        &normalized_path,
+    )? || state_store
+        .load_conflict(&normalized_path)?
+        .as_ref()
+        .is_some_and(crate::folder_agent_runtime::materialization::unsupported_conflict)
+    {
+        bail!(
+            "unsupported queued operation cannot be resolved by this version; its work and local content are retained"
+        );
+    }
+
     if let Some(conflict) = state_store
         .load_conflict(&normalized_path)?
         .filter(|conflict| conflict.reason == "queued_remote_materialization")
