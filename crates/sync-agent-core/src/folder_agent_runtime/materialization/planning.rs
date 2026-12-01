@@ -35,14 +35,28 @@ pub(in crate::folder_agent_runtime) fn folder_materialization_plan(
         })
         .collect::<BTreeMap<_, _>>();
     let mut selected = BTreeMap::new();
+    let mut implicit_prerequisites = BTreeMap::new();
     let changed_local = changed.map(|paths| {
         paths
             .iter()
             .filter_map(|path| scope.remote_to_local(path).filter(|path| !path.is_empty()))
             .collect::<BTreeSet<_>>()
     });
-    for work in pending {
-        let work: FolderWork = serde_json::from_value(work.payload.clone())?;
+    for prior in pending {
+        let work = payload::decode(prior)?;
+        // Removing a marker does not remove a logical directory while a
+        // descendant still exists. Keep the original positive prerequisite,
+        // including its frozen preconditions and dependency contract. An
+        // explicit file overrides descendant evidence in inconsistent input.
+        let implicit_directory = work
+            .entry
+            .as_ref()
+            .is_some_and(|entry| entry.kind == EntryKind::Directory)
+            && !entries.contains_key(&work.path)
+            && snapshot_proves_directory(&entries, &work.path);
+        if implicit_directory {
+            implicit_prerequisites.insert(work.path.clone(), prior.clone());
+        }
         if let Some(paths) = changed_local.as_ref()
             && !paths.contains(&work.path)
         {
@@ -61,7 +75,7 @@ pub(in crate::folder_agent_runtime) fn folder_materialization_plan(
                 continue;
             }
         }
-        if entries.contains_key(&work.path) || work.entry.is_none() {
+        if entries.contains_key(&work.path) || work.entry.is_none() || implicit_directory {
             selected.insert(work.path, work.startup);
         }
     }
@@ -77,6 +91,10 @@ pub(in crate::folder_agent_runtime) fn folder_materialization_plan(
     // index is not proof of absence in an authoritative remote namespace.
     let mut work_by_path = BTreeMap::new();
     for (path, startup) in selected {
+        if let Some(prior) = implicit_prerequisites.get(&path) {
+            work_by_path.insert(path, prior.clone());
+            continue;
+        }
         let entry = entries.get(&path).cloned().or_else(|| {
             snapshot_proves_directory(&entries, &path).then(|| {
                 sync_core::NamespaceEntry::directory(
@@ -123,7 +141,7 @@ pub(in crate::folder_agent_runtime) fn folder_materialization_plan(
         // Existing directory prerequisites can remain outside write authority.
         // An explicit file wins over descendants in an inconsistent snapshot.
         for prior in pending {
-            let work: FolderWork = serde_json::from_value(prior.payload.clone())?;
+            let work = payload::decode(prior)?;
             if work
                 .entry
                 .as_ref()
@@ -137,7 +155,7 @@ pub(in crate::folder_agent_runtime) fn folder_materialization_plan(
         }
     }
     for (path, work) in &mut work_by_path {
-        if !work.key.starts_with("2:") {
+        if !work.key.starts_with("2:") && !implicit_prerequisites.contains_key(path) {
             work.depends_on = parent_directories(path)
                 .into_iter()
                 .filter_map(|parent| keys.get(&parent).cloned())

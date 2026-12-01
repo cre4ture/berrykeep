@@ -103,6 +103,14 @@ change deltas. Baseline subtree checks use literal indexed ranges, and consumed
 deletion jobs retire atomically so a later synced recreation gets fresh work.
 An unchanged completed revision retains its dependencies as well as its frozen
 payload; adding an explicit parent marker cannot replay an old child revision.
+If an explicit directory marker disappears while a descendant
+still proves an implicit directory, full/restart and marker-only planning retain
+the exact old positive directory prerequisite. Pending retries, conflicts,
+completion and checkpoints are preserved; neither parent preconditions nor child
+dependencies are rewritten to manufacture readiness. Explicit file entries take
+precedence over descendant evidence, and absence jobs or unsupported prerequisites
+never become fresh directory authority. Implicit evidence uses indexed prefix
+probes rather than a snapshot scan for each prior parent.
 Successful per-path baselines are persisted incrementally; backed-off work does
 not refresh the last-success timestamp or rewrite the whole baseline.
 This includes observed implicit parent directories, even when the remote namespace
