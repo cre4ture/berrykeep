@@ -265,5 +265,5 @@ fn a_fence_query_cannot_exceed_its_bounded_working_set() {
         work.read_fence_batch(vec!["key".into(); MAX_FENCE_READ_KEYS + 1])
             .is_err()
     );
-    assert!(work.read_fence_batch(Vec::new()).unwrap().0.is_empty());
+    assert!(work.read_fence_batch(Vec::new()).unwrap().local.is_empty());
 }

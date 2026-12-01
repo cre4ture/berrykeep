@@ -277,6 +277,7 @@ impl CfapiWork {
                 }
             }
         }
+        drop(inventory);
         self.store.observe_paths(BASELINE_SCOPE, &observed, &[])?;
         self.baseline
             .lock()

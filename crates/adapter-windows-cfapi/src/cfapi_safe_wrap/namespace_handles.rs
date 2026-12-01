@@ -10,7 +10,8 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT,
-    FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    FILE_RENAME_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation, NtCreateFile,
+    NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
     HANDLE, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
@@ -47,14 +48,15 @@ impl std::error::Error for NamespacePathError {
 type GuardResult<T> = Result<T, NamespacePathError>;
 
 #[derive(Debug)]
-/// Read-only acquisition capability. It keeps the opened physical ancestry and
-/// source stable against ordinary write/delete opens, but performs no effect.
-/// Target parents must already exist. All final effects still require durable
-/// intent/progress, fresh content policy and handle-based non-replacing APIs.
+/// Metadata-only acquisition keeps physical ancestry/source stable against
+/// ordinary write/delete opens. Exclusive effect methods additionally require
+/// the caller's durable intent/progress, fresh content policy and FETCH exclusion.
+/// Destination parents must already exist.
 pub struct NamespacePathGuard {
     source: PhysicalSourceProof,
     target_alias: bool,
     exclusive: bool,
+    metadata_write: bool,
     // Close the source before releasing its containing directories.
     _source_handle: File,
     _held: Vec<File>,
@@ -66,11 +68,30 @@ impl NamespacePathGuard {
         source: &PhysicalSourceProof,
         target: Option<&str>,
     ) -> GuardResult<Self> {
-        Self::acquire(root, source, target, false)
+        Self::acquire(root, source, target, false, false)
     }
 
     pub(crate) fn open_for_delete(root: &Path, source: &PhysicalSourceProof) -> GuardResult<Self> {
-        Self::acquire(root, source, None, true)
+        Self::acquire(root, source, None, true, false)
+    }
+
+    pub(crate) fn open_for_move(
+        root: &Path,
+        source: &PhysicalSourceProof,
+        target: Option<&str>,
+    ) -> GuardResult<Self> {
+        if let Some(target) = target
+            && source
+                .relative_path
+                .rsplit_once('/')
+                .map(|(parent, _)| parent)
+                != target.rsplit_once('/').map(|(parent, _)| parent)
+        {
+            return Err(NamespacePathError::Conflict(
+                "cross-directory move needs a separate staged projection capability".into(),
+            ));
+        }
+        Self::acquire(root, source, target, true, true)
     }
 
     fn acquire(
@@ -78,6 +99,7 @@ impl NamespacePathGuard {
         source: &PhysicalSourceProof,
         target: Option<&str>,
         exclusive: bool,
+        metadata_write: bool,
     ) -> GuardResult<Self> {
         let source_path = checked_relative_path(&source.relative_path)
             .map_err(|error| NamespacePathError::Conflict(error.to_string()))?;
@@ -90,7 +112,13 @@ impl NamespacePathGuard {
         let source_handle = open_relative(
             &held[parent],
             &leaf,
-            FILE_READ_ATTRIBUTES | DELETE,
+            FILE_READ_ATTRIBUTES
+                | DELETE
+                | if metadata_write {
+                    WRITE_DAC | FILE_WRITE_ATTRIBUTES
+                } else {
+                    0
+                },
             if exclusive { 0 } else { FILE_SHARE_READ },
             false,
         )?;
@@ -122,38 +150,47 @@ impl NamespacePathGuard {
         }
         let mut target_alias = false;
         if let Some(target) = target_path {
-            let (parent, leaf) = open_parent(&mut held, root_index, &target)?;
-            match open_relative(
-                &held[parent],
-                &leaf,
-                FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                false,
-            ) {
-                Ok(target_handle) => {
-                    check_reparse(&target_handle, false)?;
-                    let target_id =
-                        local_file_identity(&target_handle).map_err(NamespacePathError::Retry)?;
-                    if target_id != fresh.physical_identity {
-                        return Err(NamespacePathError::Conflict(
-                            "target already belongs to another local object".into(),
-                        ));
+            // The exclusive source cannot be reopened even for attributes. A
+            // case alias is proven by the exact parent and case-insensitive leaf;
+            // it is never removed or replaced by the executor.
+            let case_alias = source_path.eq_ignore_ascii_case(&target);
+            if case_alias {
+                target_alias = true;
+            } else {
+                let (parent, leaf) = open_parent(&mut held, root_index, &target)?;
+                match open_relative(
+                    &held[parent],
+                    &leaf,
+                    FILE_READ_ATTRIBUTES,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    false,
+                ) {
+                    Ok(target_handle) => {
+                        check_reparse(&target_handle, false)?;
+                        let target_id = local_file_identity(&target_handle)
+                            .map_err(NamespacePathError::Retry)?;
+                        if target_id != fresh.physical_identity {
+                            return Err(NamespacePathError::Conflict(
+                                "target already belongs to another local object".into(),
+                            ));
+                        }
+                        target_alias = true;
                     }
-                    target_alias = true;
+                    Err(NamespacePathError::Retry(error))
+                        if error.chain().any(|cause| {
+                            cause
+                                .downcast_ref::<std::io::Error>()
+                                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                        }) => {}
+                    Err(error) => return Err(error),
                 }
-                Err(NamespacePathError::Retry(error))
-                    if error.chain().any(|cause| {
-                        cause
-                            .downcast_ref::<std::io::Error>()
-                            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                    }) => {}
-                Err(error) => return Err(error),
             }
         }
         Ok(Self {
             source: fresh,
             target_alias,
             exclusive,
+            metadata_write,
             _source_handle: source_handle,
             _held: held,
         })
@@ -174,6 +211,114 @@ impl NamespacePathGuard {
             check_reparse(directory, true)?;
         }
         Ok(())
+    }
+
+    /// Native simple-leaf rename is relative to the held source's parent. No
+    /// destination root handle, replacing flag, or path-based final lookup.
+    pub(crate) fn rename_same_parent(&mut self, target: &str) -> GuardResult<()> {
+        let target = checked_relative_path(target)
+            .map_err(|e| NamespacePathError::Conflict(e.to_string()))?;
+        if !self.exclusive
+            || self.source.is_dir
+            || self.source.relative_path.rsplit_once('/').map(|(p, _)| p)
+                != target.rsplit_once('/').map(|(p, _)| p)
+        {
+            return Err(NamespacePathError::Conflict(
+                "rename requires exclusive same-parent file capability".into(),
+            ));
+        }
+        self.revalidate_ancestry()?;
+        let leaf = target.rsplit('/').next().expect("checked nonempty path");
+        let units: Vec<u16> = leaf.encode_utf16().collect();
+        let offset = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
+        let length = (offset + units.len() * 2).max(std::mem::size_of::<FILE_RENAME_INFORMATION>());
+        // Aligned storage for the variable-length native structure.
+        let mut storage = vec![0u64; length.div_ceil(8)];
+        let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+        unsafe {
+            (*info).FileNameLength = (units.len() * 2) as u32;
+            std::ptr::copy_nonoverlapping(
+                units.as_ptr(),
+                (*info).FileName.as_mut_ptr(),
+                units.len(),
+            );
+        }
+        let mut io = IO_STATUS_BLOCK::default();
+        let status = unsafe {
+            NtSetInformationFile(
+                self._source_handle.as_raw_handle().cast(),
+                &mut io,
+                info.cast(),
+                length as u32,
+                FileRenameInformation,
+            )
+        };
+        if status < 0 {
+            let error =
+                std::io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32);
+            return Err(if error.kind() == std::io::ErrorKind::AlreadyExists {
+                NamespacePathError::Conflict(
+                    "move destination already exists; both objects retained".into(),
+                )
+            } else {
+                NamespacePathError::Retry(error.into())
+            });
+        }
+        self.source.relative_path = target;
+        Ok(())
+    }
+
+    pub(crate) fn refresh_proof(&self, root: &Path) -> GuardResult<PhysicalSourceProof> {
+        PhysicalSourceProof::capture_from_handle(
+            root,
+            &self.source.relative_path,
+            &self._source_handle,
+        )
+        .map_err(NamespacePathError::Retry)?
+        .ok_or_else(|| {
+            NamespacePathError::Conflict("moved source lost its placeholder binding".into())
+        })
+    }
+
+    /// Caller owns the immutable origin, FETCH exclusion and exclusive source.
+    /// WRITE_DAC supplies metadata capability without requesting file data.
+    pub(crate) fn bind_moved_file(
+        &self,
+        identity: &crate::helpers::PlaceholderFileIdentity,
+        size: u64,
+    ) -> GuardResult<()> {
+        use windows_sys::Win32::Storage::CloudFilters::*;
+        if !self.exclusive || !self.metadata_write || self.source.is_dir {
+            return Err(NamespacePathError::Conflict(
+                "metadata rebinding requires exclusive file move capability".into(),
+            ));
+        }
+        let size = i64::try_from(size).map_err(|_| {
+            NamespacePathError::Conflict("target size exceeds filesystem limit".into())
+        })?;
+        self.revalidate_ancestry()?;
+        let raw = self._source_handle.as_raw_handle().cast();
+        // The only dirty transition permitted here is our receipt-proven rename.
+        super::set_in_sync_state(raw, CF_IN_SYNC_STATE_IN_SYNC, None)
+            .map_err(NamespacePathError::Retry)?;
+        let metadata = CF_FS_METADATA {
+            FileSize: size,
+            BasicInfo: FILE_BASIC_INFO {
+                LastWriteTime: identity
+                    .remote_modified_at_unix
+                    .and_then(crate::helpers::unix_seconds_to_windows_file_time)
+                    .unwrap_or(0),
+                ..Default::default()
+            },
+        };
+        super::update_placeholder(
+            raw,
+            Some(&metadata),
+            &identity.encoded(),
+            None,
+            CF_UPDATE_FLAG_MARK_IN_SYNC | CF_UPDATE_FLAG_ALLOW_PARTIAL | CF_UPDATE_FLAG_DEHYDRATE,
+        )
+        .map_err(NamespacePathError::Retry)
     }
 
     /// Consumes the exclusive source handle, retaining its protected ancestry

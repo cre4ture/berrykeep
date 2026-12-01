@@ -25,6 +25,7 @@ fn payload_error(scope: &str, job: &PlannedWork) -> Option<String> {
         RECEIPT_SCOPE => journal::decode::<ReceiptWork>(job).map(|_| ()),
         MATERIALIZATION_SCOPE => journal::decode::<Materialization>(job).map(|_| ()),
         REMOTE_NAMESPACE_SCOPE => remote_namespace::validate_payload(job),
+        REMOTE_MOVE_SCOPE => remote_moves::validate_payload(job),
         RESOLUTION_SCOPE => serde_json::from_value::<ResolutionRequest>(job.payload.clone())
             .map(|_| ())
             .map_err(Into::into),
@@ -420,6 +421,7 @@ impl CfapiWork {
             RECEIPT_SCOPE,
             RESOLUTION_SCOPE,
             REMOTE_NAMESPACE_SCOPE,
+            REMOTE_MOVE_SCOPE,
         ] {
             // A malformed dependency-blocked Pending or live Running row can
             // reserve a branch before it is eligible for quarantine. List it
@@ -441,13 +443,18 @@ impl CfapiWork {
                     ));
                     continue;
                 }
-                if scope == REMOTE_NAMESPACE_SCOPE {
+                if scope == REMOTE_NAMESPACE_SCOPE || scope == REMOTE_MOVE_SCOPE {
                     entries.push(ConflictDescription {
                         path: conflict.work.payload["effect"]["source"]["relative_path"]
                             .as_str()
                             .unwrap_or(&conflict.work.key)
                             .to_owned(),
-                        operation: "apply remote delete".into(),
+                        operation: if scope == REMOTE_MOVE_SCOPE {
+                            "apply remote move"
+                        } else {
+                            "apply remote delete"
+                        }
+                        .into(),
                         reason: conflict.reason,
                         review_token: None,
                     });

@@ -52,6 +52,9 @@ tracing.workspace = true
 walkdir = "2.3"
 
 # Prevent compilation on non-Windows targets
+[target.'cfg(windows)'.dev-dependencies]
+rusqlite.workspace = true
+
 [target.'cfg(not(windows))'.dependencies]
 # No dependencies; crate will not build
 

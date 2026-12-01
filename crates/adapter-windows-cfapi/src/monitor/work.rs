@@ -6,7 +6,9 @@ mod journal;
 use baseline::NamespaceBaseline;
 mod materialization;
 mod namespace;
+mod remote_moves;
 mod remote_namespace;
+use remote_moves::REMOTE_MOVE_SCOPE;
 use remote_namespace::REMOTE_NAMESPACE_SCOPE;
 #[cfg(test)]
 mod tests;
@@ -126,6 +128,7 @@ impl CfapiWork {
             RECEIPT_SCOPE,
             RESOLUTION_SCOPE,
             REMOTE_NAMESPACE_SCOPE,
+            REMOTE_MOVE_SCOPE,
             MATERIALIZATION_SCOPE,
         ]
         .into_iter()
@@ -145,6 +148,7 @@ impl CfapiWork {
             RECEIPT_SCOPE,
             RESOLUTION_SCOPE,
             REMOTE_NAMESPACE_SCOPE,
+            REMOTE_MOVE_SCOPE,
         ] {
             let status = self.store.status(scope)?;
             result.pending += status.pending;
@@ -190,12 +194,13 @@ impl CfapiWork {
     ) -> Result<()> {
         let unknown = self.journal_protection()?.unknown;
         let origin = self.remote_namespace_protection()?;
-        let reserved_paths = origin
-            .sources
-            .iter()
-            .map(|source| source.relative_path.as_str())
-            .collect::<HashSet<_>>();
-        let reserved = |path: &str| origin.unknown || reserved_paths.contains(path);
+        let reserved = |path: &str| {
+            origin.unknown
+                || origin
+                    .paths
+                    .iter()
+                    .any(|reserved| journal::paths_related(path, reserved))
+        };
         let receipts = self
             .retained::<ReceiptWork>(RECEIPT_SCOPE)?
             .known

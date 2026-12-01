@@ -139,12 +139,7 @@ impl CfapiWork {
             .collect::<BTreeSet<_>>();
         paths.extend(view.unknown.paths);
         let protection = self.remote_namespace_protection()?;
-        paths.extend(
-            protection
-                .sources
-                .into_iter()
-                .map(|source| source.relative_path),
-        );
+        paths.extend(protection.paths);
         if protection.unknown || global {
             paths.insert(String::new());
         }

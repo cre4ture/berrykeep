@@ -78,6 +78,11 @@ impl CfapiWork {
                     .into_iter()
                     .map(|row| (REMOTE_NAMESPACE_SCOPE, row)),
             );
+        let unknown = unknown.chain(
+            self.remote_move_unknown_rows()?
+                .into_iter()
+                .map(|row| (REMOTE_MOVE_SCOPE, row)),
+        );
         let mut rows = unknown
             .map(|(scope, row)| row_reservations(scope, &row.job))
             .collect::<Vec<_>>();
@@ -162,7 +167,7 @@ fn row_reservations(scope: &str, job: &PlannedWork) -> Reservations {
                 row.global = true;
             }
         }
-        REMOTE_NAMESPACE_SCOPE => {
+        REMOTE_NAMESPACE_SCOPE | REMOTE_MOVE_SCOPE => {
             row.add_id(job.resource.strip_prefix("remote-namespace:"));
         }
         _ => row.global = true,
@@ -185,7 +190,15 @@ fn add_hints(row: &mut Reservations, value: &serde_json::Value) {
     match value {
         serde_json::Value::Object(fields) => {
             for (field, value) in fields {
-                if ["path", "from", "to", "renamed_from", "relative_path"].contains(&field.as_str())
+                if [
+                    "path",
+                    "from",
+                    "to",
+                    "renamed_from",
+                    "relative_path",
+                    "target_path",
+                ]
+                .contains(&field.as_str())
                     && let Some(path) = value.as_str()
                 {
                     row.add_path(path);

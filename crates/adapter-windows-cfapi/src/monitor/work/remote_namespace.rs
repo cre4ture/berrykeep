@@ -41,6 +41,7 @@ struct PreparedDelete {
 #[derive(Default)]
 pub(in crate::monitor) struct RemoteNamespaceProtection {
     pub sources: Vec<PhysicalSourceProof>,
+    pub paths: BTreeSet<String>,
     /// A malformed origin is quarantined, but its reservation is not erased.
     /// No path is proven disjoint until the damaged intent is reviewed/repaired.
     pub unknown: bool,
@@ -93,6 +94,7 @@ impl CfapiWork {
     /// A recovery inventory is shared by the bounded pass and only needed for a
     /// missing, previously checkpointed source; idle polls do not scan the tree.
     pub(crate) fn drain_remote_namespace(&self) -> Result<()> {
+        self.drain_remote_file_moves()?;
         let recovery = std::cell::OnceCell::<std::result::Result<SourceInventory, String>>::new();
         for _ in 0..64 {
             let Some(lease) = self
@@ -136,6 +138,7 @@ impl CfapiWork {
                     // No fallible work follows commit. Refresh the in-memory
                     // namespace before another callback/monitor pass sees it.
                     baseline.remove(path);
+                    drop(baseline);
                     if let Some(id) = lease.work.payload["effect"]["source"]["object_id"].as_str()
                         && let Some(paths) = self
                             .inventory
@@ -377,14 +380,18 @@ impl CfapiWork {
     pub(in crate::monitor) fn remote_namespace_protection(
         &self,
     ) -> Result<RemoteNamespaceProtection> {
-        let sources = self
+        let mut sources: Vec<_> = self
             .retained::<FileDelete>(REMOTE_NAMESPACE_SCOPE)?
             .known
             .into_iter()
             .map(|(_, intent)| intent.effect.source)
             .collect();
+        let (moves, mut paths) = self.remote_move_reservations()?;
+        paths.extend(sources.iter().map(|source| source.relative_path.clone()));
+        sources.extend(moves);
         Ok(RemoteNamespaceProtection {
             sources,
+            paths,
             unknown: self.journal_protection()?.unknown.global,
         })
     }
@@ -402,7 +409,7 @@ fn binding_matches(source: &PhysicalSourceProof, before: &PriorPath) -> bool {
         && source.revision == before.revision
 }
 
-fn clean_nonresident_or_empty(source: &PhysicalSourceProof) -> bool {
+pub(super) fn clean_nonresident_or_empty(source: &PhysicalSourceProof) -> bool {
     !source.is_dir
         && source.in_sync
         && source.modified_data_size == 0
@@ -414,7 +421,7 @@ fn clean_nonresident_or_empty(source: &PhysicalSourceProof) -> bool {
         }
 }
 
-fn known_missing(error: &anyhow::Error) -> bool {
+pub(super) fn known_missing(error: &anyhow::Error) -> bool {
     error
         .chain()
         .filter_map(|cause| cause.downcast_ref::<std::io::Error>())

@@ -5,11 +5,23 @@ const MAX_FENCE_READ_KEYS: usize = 512;
 /// Short-lived selection for one current input chunk. Historical proofs stay
 /// on disk and are never copied into an executor-lifetime cache.
 #[derive(Default)]
-struct SelectedFences(HashSet<String>);
+struct SelectedFences {
+    local: HashSet<String>,
+    moved: HashSet<String>,
+    accepted: HashMap<String, remote_moves::Placement>,
+}
 
 impl SelectedFences {
-    fn suppresses(&self, id: Option<&str>, revision: Option<&str>) -> bool {
-        fence_lookup_key(id, revision).is_some_and(|key| self.0.contains(&key))
+    fn suppresses(&self, id: Option<&str>, revision: Option<&str>, path: &str) -> bool {
+        fence_lookup_key(id, revision).is_some_and(|key| {
+            self.local.contains(&key)
+                || (self.moved.contains(&key)
+                    && !id.zip(revision).is_some_and(|(id, revision)| {
+                        self.accepted
+                            .get(id)
+                            .is_some_and(|placement| placement.accepts(id, revision, path))
+                    }))
+        })
     }
 }
 
@@ -25,14 +37,33 @@ impl CfapiWork {
         let proofs = self
             .store
             .path_observations_for_keys::<RevisionFence>(FENCE_SCOPE, &keys)?;
-        for (key, proof) in &proofs {
+        let moved = self
+            .store
+            .path_observations_for_keys::<RevisionFence>(remote_moves::MOVE_FENCE_SCOPE, &keys)?;
+        for (key, proof) in proofs.iter().chain(moved.iter()) {
             anyhow::ensure!(
                 fence_lookup_key(Some(&proof.object_id), Some(&proof.revision)).as_deref()
                     == Some(key.as_str()),
                 "causal fence identity/revision does not match its selected key: {key}"
             );
         }
-        Ok(SelectedFences(proofs.into_keys().collect()))
+        let accepted = self
+            .store
+            .path_observations_for_keys::<remote_moves::Placement>(
+                remote_moves::PLACEMENT_SCOPE,
+                &moved
+                    .values()
+                    .map(|proof| proof.object_id.clone())
+                    .collect::<Vec<_>>(),
+            )?;
+        for (key, placement) in &accepted {
+            placement.validate_key(key)?;
+        }
+        Ok(SelectedFences {
+            local: proofs.into_keys().collect(),
+            moved: moved.into_keys().collect(),
+            accepted,
+        })
     }
 
     pub(super) fn unfenced_actions<'a>(
@@ -50,7 +81,11 @@ impl CfapiWork {
                     .collect(),
             )?;
             eligible.extend(batch.iter().filter(|action| {
-                !selected.suppresses(action_object_id(action), action_revision(action))
+                !selected.suppresses(
+                    action_object_id(action),
+                    action_revision(action),
+                    action_path(action),
+                )
             }));
         }
         Ok(eligible)
@@ -82,7 +117,11 @@ impl CfapiWork {
                 batch
                     .iter()
                     .filter(|entry| {
-                        selected.suppresses(entry.object_id.as_deref(), entry.version.as_deref())
+                        selected.suppresses(
+                            entry.object_id.as_deref(),
+                            entry.version.as_deref(),
+                            &entry.path,
+                        )
                     })
                     .filter_map(|entry| entry.object_id.clone()),
             );
@@ -121,8 +160,12 @@ impl CfapiWork {
             superseded.extend(
                 batch
                     .into_iter()
-                    .filter(|(_, prior)| {
-                        selected.suppresses(prior.object_id.as_deref(), prior.revision.as_deref())
+                    .filter(|(path, prior)| {
+                        selected.suppresses(
+                            prior.object_id.as_deref(),
+                            prior.revision.as_deref(),
+                            path,
+                        )
                     })
                     .map(|(path, _)| path.clone()),
             );

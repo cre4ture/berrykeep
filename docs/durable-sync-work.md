@@ -407,7 +407,7 @@ independent durable observation survives both publication CAS failure and later
 monitor scans. Malformed payload/progress becomes a visible conflict; an unknown
 origin reservation conservatively defers namespace work rather than disappearing.
 
-A pass executes at most 64 jobs. Active-origin protection is read once for the
+A file-delete pass executes at most 64 jobs. Active-origin protection is read once for the
 pass, and a complete error-aware recovery inventory is acquired lazily once when
 a checkpointed source is missing. Physical identities of ordinary entries are
 retained too. A source found at another path, a replacement, incomplete traversal,
@@ -490,3 +490,36 @@ well as versions: a replacement object at the same path with an explicitly reuse
 revision cannot inherit bytes from the previous object. Existing range alignment,
 cached overlap, cancellation and zero-range behavior remain in the separate
 deadline-driven hydration path.
+
+The staged durable namespace executor also accepts immutable same-parent file
+moves, including case-only names. Its enqueue input must contain exactly matching
+object/revision target metadata with a known logical size; required identity
+fields must round-trip within the CFAPI identity limit before any rename. This
+slice supports clean cold or empty files and existing destination parents.
+Resident/modified/partial source bytes remain conflicts. Cross-directory
+projection, directory effects and production snapshot-planner cutover follow
+separately; the production planner does not enqueue these staged file jobs yet.
+Each origin scope drains at most 64 jobs per worker turn.
+
+The move protocol checkpoints Prepared, a positive Renamed receipt, and a Bound
+receipt after repairing target identity/size and restoring InSync. A native
+nonreplacing simple-leaf rename uses the exclusive source handle while strong
+read-shared ancestry handles prevent replacement/reparse mutation. It never
+removes a same-physical destination alias. Source FETCH admission is excluded
+through filesystem work, atomic observation publication, and RAM/inventory
+updates; ordinary readers/sharing failures retain an independently retryable job.
+Success has no fallible database read between commit and RAM publication.
+
+Receipt recovery verifies the exact physical target and old/new authorized
+binding. Reappeared source names (including dangling reparses), moved/replaced
+targets and conflicting local content remain preserved. A crash after rename but
+before its positive receipt is explicitly ambiguous and retains a visible
+conflict. Atomic completion compares source/target baseline observations and the
+previous accepted-placement occurrence, then publishes the new target occurrence,
+source removal and causal source-revision fence together. Occurrences distinguish
+same-inode, same-revision A-to-B-to-A-to-B loops without rewriting old checkpoints.
+Move-origin fences permit only the exact currently accepted target placement;
+local-mutation fences remain absolute. Proof lookups stay batched by selected
+current keys, and causal history is retained on disk until a safe authoritative
+retirement protocol exists. Baseline and inventory RAM mutexes never overlap
+during materialization or namespace publication.
