@@ -315,7 +315,10 @@ cluster propagation; the new endpoint supplies richer progress information.
 Repeated deletion of an already-retired ID succeeds. Self/online removal returns
 `409`; a never-known, non-retired ID returns `404`.
 
-Peers advertise a durable `supports` record with membership protocol version 1.
+Peers advertise a durable `supports` record with membership protocol version 1. Positive capability version claims are retained
+independently of the locally negotiated version, so a future protocol upgrade can
+replay historical claims. Unknown decision kinds and retirement schemas still fail
+closed; compatibility for new decision semantics requires an upgraded reader.
 Creation refuses an online surviving peer with unknown or unsupported capability.
 An offline unknown peer produces a preflight warning instead of blocking removal;
 otherwise several permanently dead hosts could prevent each other from being

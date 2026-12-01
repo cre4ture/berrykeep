@@ -263,12 +263,11 @@ async fn status_locked(
         .into_iter()
         .filter(|node| !cluster.is_retired(node.node_id))
         .map(|node| node.node_id)
-        .partition(|node| {
-            *node == state.node_id || membership.applied_by(retirement.retirement_id, *node)
-        });
+        .partition(|node| membership.applied_by(retirement.retirement_id, *node));
+    let applied_locally = membership.applied_by(retirement.retirement_id, state.node_id);
     RetirementStatus {
         retirement,
-        applied_locally: true,
+        applied_locally,
         applied_nodes,
         pending_nodes,
         replication_factor: summary.policy.replication_factor,

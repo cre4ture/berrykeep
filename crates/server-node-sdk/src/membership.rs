@@ -88,8 +88,10 @@ impl MembershipRecord {
                 protocol_version,
                 ..
             } => {
-                if *protocol_version != PROTOCOL_VERSION {
-                    bail!("unsupported membership protocol");
+                // Capability history is durable data, independent of which wire
+                // version this binary negotiates. Keep older and newer claims.
+                if *protocol_version == 0 {
+                    bail!("invalid membership protocol version");
                 }
                 *cluster_id
             }
@@ -209,6 +211,46 @@ mod tests {
             reason: "Disk failed permanently".into(),
             created_at_unix: 123,
         })
+    }
+
+    #[test]
+    fn retirement_capability_history_preserves_versions_without_negotiating_them() {
+        let cluster = ClusterId::new_v4();
+        let peer = NodeId::new_v4();
+        let future = MembershipRecord::Supports {
+            cluster_id: cluster,
+            node_id: peer,
+            protocol_version: PROTOCOL_VERSION + 1,
+        };
+        let current = MembershipRecord::Supports {
+            cluster_id: cluster,
+            node_id: peer,
+            protocol_version: PROTOCOL_VERSION,
+        };
+        let mut state = MembershipState::new(cluster);
+        state.merge(&[future]).unwrap();
+        assert!(
+            !state.supports(peer),
+            "storing a capability does not negotiate an unsupported protocol"
+        );
+        state.merge(&[current]).unwrap();
+        assert!(state.supports(peer));
+        let stored = serde_json::to_vec(&state.records()).unwrap();
+        let records = serde_json::from_slice::<Vec<MembershipRecord>>(&stored).unwrap();
+        let mut restored = MembershipState::new(cluster);
+        restored.merge(&records).unwrap();
+        assert_eq!(restored.digest(), state.digest());
+        assert_eq!(restored.records().len(), 2);
+        assert!(restored.supports(peer));
+        assert!(
+            MembershipRecord::Supports {
+                cluster_id: cluster,
+                node_id: peer,
+                protocol_version: 0,
+            }
+            .validate(cluster)
+            .is_err()
+        );
     }
 
     #[test]

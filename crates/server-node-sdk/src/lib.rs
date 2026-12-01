@@ -7756,6 +7756,9 @@ async fn run_inner(
         status: cluster::NodeStatus::Online,
     });
 
+    // An empty ledger may be a backup from before the first retirement. Neither
+    // emptiness nor a timeout can safely admit it without consulting a peer.
+    // Local client IO and enrollment remain available while distribution waits.
     if !cluster.is_retired(config.node_id)
         && cluster
             .peer_candidates()

@@ -21037,7 +21037,7 @@ async fn build_test_state(
 
 #[tokio::test]
 async fn retirement_api_persists_before_ack_and_rejects_conflicting_retries() {
-    let state = build_test_state(1, false, MainTestBackend::Sqlite).await;
+    let mut state = build_test_state(1, false, MainTestBackend::Sqlite).await;
     let dead = NodeId::new_v4();
     {
         let mut cluster = state.cluster.lock().await;
@@ -21081,6 +21081,37 @@ async fn retirement_api_persists_before_ack_and_rejects_conflicting_retries() {
             .unwrap_err()
             .status,
         StatusCode::CONFLICT
+    );
+    // A view containing an imported record without our receipt must not claim local application.
+    let mut unreceipted = super::membership::MembershipState::new(state.cluster_id);
+    unreceipted
+        .merge(&[super::membership::MembershipRecord::Retirement(
+            result.retirement.clone(),
+        )])
+        .unwrap();
+    *state.membership.state.lock().await = unreceipted;
+    state.access.admin_control.admin_token = Some("receipt-status-admin".into());
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-berrykeep-admin-token",
+        "receipt-status-admin".parse().unwrap(),
+    );
+    let response = super::membership_service::retirement_status(
+        State(state.clone()),
+        headers,
+        Path(result.retirement.retirement_id),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status["applied_locally"], false);
+    assert!(
+        !status["applied_nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node == &state.node_id.to_string())
     );
     cleanup_test_state(&state).await;
 }
