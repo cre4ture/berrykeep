@@ -78,11 +78,6 @@ impl CfapiWork {
                     .into_iter()
                     .map(|row| (REMOTE_NAMESPACE_SCOPE, row)),
             );
-        let unknown = unknown.chain(
-            self.remote_move_unknown_rows()?
-                .into_iter()
-                .map(|row| (REMOTE_MOVE_SCOPE, row)),
-        );
         let mut rows = unknown
             .map(|(scope, row)| row_reservations(scope, &row.job))
             .collect::<Vec<_>>();
@@ -167,7 +162,7 @@ fn row_reservations(scope: &str, job: &PlannedWork) -> Reservations {
                 row.global = true;
             }
         }
-        REMOTE_NAMESPACE_SCOPE | REMOTE_MOVE_SCOPE => {
+        REMOTE_NAMESPACE_SCOPE => {
             row.add_id(job.resource.strip_prefix("remote-namespace:"));
         }
         _ => row.global = true,

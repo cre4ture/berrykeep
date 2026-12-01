@@ -1,6 +1,151 @@
 use super::*;
 
 #[test]
+fn observation_path_relations_are_indexed_literal_and_do_not_decode_context_payloads() {
+    let (_, store) = store();
+    store
+        .observe_paths(
+            "paths",
+            &[
+                ("a/blocked".into(), json!({"opaque":1})),
+                ("sibling".into(), json!(null)),
+                ("wild%/child".into(), json!(false)),
+                ("case/File".into(), json!(3)),
+            ],
+            &[],
+        )
+        .unwrap();
+    assert_eq!(store.path_observation_count("paths").unwrap(), 4);
+    assert_eq!(store.path_observation_count("other").unwrap(), 0);
+    assert_eq!(
+        store
+            .related_observation_paths("paths", &[String::new()])
+            .unwrap(),
+        std::collections::BTreeSet::from([String::new()])
+    );
+    assert_eq!(
+        store
+            .related_observation_paths(
+                "paths",
+                &[
+                    "a".into(),
+                    "a/blocked/child".into(),
+                    "a/other".into(),
+                    "wild%".into(),
+                    "wildX".into(),
+                    "case/file".into(),
+                    "sibling".into(),
+                    "sibling".into()
+                ]
+            )
+            .unwrap(),
+        std::collections::BTreeSet::from([
+            "a".into(),
+            "a/blocked/child".into(),
+            "wild%".into(),
+            "sibling".into()
+        ])
+    );
+    assert!(
+        store
+            .related_observation_paths("other", &["a".into()])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .related_observation_paths("paths", &[])
+            .unwrap()
+            .is_empty()
+    );
+    store
+        .observe_paths("paths", &[("".into(), json!({"global":true}))], &[])
+        .unwrap();
+    assert_eq!(
+        store
+            .related_observation_paths("paths", &["unrelated".into()])
+            .unwrap(),
+        std::collections::BTreeSet::from(["unrelated".into()])
+    );
+}
+
+#[test]
+fn exact_key_selection_includes_completed_contracts_without_changing_ownership() {
+    let (_, store) = store();
+    let complete = op("complete", 1);
+    let mut running = op("running", 2);
+    running.resource = "opaque-resource".into();
+    running.depends_on = vec![complete.key.clone()];
+    store
+        .enqueue_once(
+            "scope",
+            &[
+                complete.clone(),
+                running.clone(),
+                op("cancelled", 3),
+                op("unrelated", 4),
+            ],
+        )
+        .unwrap();
+    store.enqueue_once("other", &[op("complete", 99)]).unwrap();
+    let finished = store
+        .claim_key("scope", "complete", now_ms(), 120_000)
+        .unwrap()
+        .unwrap();
+    store
+        .finish(&finished, WorkResult::Complete, now_ms())
+        .unwrap();
+    let lease = store
+        .claim_key("scope", "running", now_ms(), 120_000)
+        .unwrap()
+        .unwrap();
+    let progress = json!({"frozen":"exact"});
+    assert!(store.checkpoint(&lease, &progress).unwrap());
+    store.cancel("scope", "cancelled").unwrap();
+    let before = store.status("scope").unwrap();
+    assert_eq!(
+        store
+            .work_for_keys(
+                "scope",
+                &[
+                    "running".into(),
+                    "complete".into(),
+                    "cancelled".into(),
+                    "missing".into(),
+                    "complete".into()
+                ]
+            )
+            .unwrap(),
+        vec![complete, running]
+    );
+    assert!(store.work_for_keys("scope", &[]).unwrap().is_empty());
+    assert!(
+        store
+            .work_for_keys("unknown", &["complete".into()])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store.work_for_keys("other", &["complete".into()]).unwrap(),
+        vec![op("complete", 99)]
+    );
+    assert_eq!(store.status("scope").unwrap(), before);
+    assert!(store.renew(&lease, now_ms(), 120_000).unwrap());
+    let saved: String = rusqlite::Connection::open(store.path())
+        .unwrap()
+        .query_row(
+            "SELECT progress FROM sync_work WHERE scope='scope' AND key='running'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&saved).unwrap(),
+        progress
+    );
+}
+
+#[test]
 fn duplicate_work_keys_reject_the_whole_plan_without_changing_live_work() {
     fn desired_keys(store: &WorkStore) -> Vec<String> {
         let connection = rusqlite::Connection::open(store.path()).unwrap();
@@ -507,4 +652,20 @@ fn partial_reconciliation_cannot_move_work_outside_its_authority() {
         .reconcile_resources("scope", &["a".into(), "b".into()], &[moved.clone()])
         .unwrap();
     assert_eq!(store.all_work("scope").unwrap(), vec![moved]);
+}
+
+#[test]
+fn observation_relation_ancestor_lookup_seeks_exact_keys_instead_of_scanning_a_scope() {
+    let (_, store) = store();
+    let plan = store.observation_relation_query_plan().unwrap();
+    assert!(
+        plan.iter().any(|step| step.contains("scope=? AND path=?")),
+        "{plan:?}"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|step| step.contains("SEARCH p") && step.ends_with("(scope=?)")),
+        "{plan:?}"
+    );
 }

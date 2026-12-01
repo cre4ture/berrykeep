@@ -42,6 +42,40 @@ fn moved(id: &str, path: &str) -> NamespaceRequest {
 }
 
 #[test]
+fn diagnostic_retirement_requires_unique_validated_lookup_even_without_a_source() {
+    let provider = Uuid::new_v4();
+    let inventory = SourceInventory::fixture(vec![], BTreeSet::new());
+    let invalid = NamespaceRequest {
+        object_id: "id".into(),
+        ..moved("other", "target")
+    };
+    for requests in [
+        vec![invalid],
+        vec![removed("id"), moved("id", "target")],
+        vec![NamespaceRequest {
+            source_revision: String::new(),
+            ..removed("id")
+        }],
+    ] {
+        let plan = plan_namespace(
+            &inventory,
+            &requests,
+            provider,
+            &NamespaceProtection::default(),
+        );
+        assert!(!plan.observed_object_ids.contains("id"), "{plan:?}");
+        assert!(plan.conflicts.contains_key("id"), "{plan:?}");
+    }
+    let plan = plan_namespace(
+        &inventory,
+        &[removed("id")],
+        provider,
+        &NamespaceProtection::default(),
+    );
+    assert!(plan.observed_object_ids.contains("id"));
+}
+
+#[test]
 fn absence_and_inconclusive_resolution_never_authorize_deletion() {
     let provider = Uuid::new_v4();
     let inventory =

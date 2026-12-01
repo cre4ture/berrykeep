@@ -5,10 +5,10 @@ fn durable_projection_empty_source_and_target_remain_metadata_only() {
     let (root, work) = fixture_sizes(0, 0);
     work.drain_remote_namespace().unwrap();
     assert_eq!(
-        work.store.status(REMOTE_MOVE_SCOPE).unwrap().completed,
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().completed,
         1,
         "{:?}",
-        work.store.conflict_details(REMOTE_MOVE_SCOPE).unwrap()
+        work.store.conflict_details(REMOTE_NAMESPACE_SCOPE).unwrap()
     );
     let proof = PhysicalSourceProof::capture(&work.root, "target/B")
         .unwrap()
@@ -31,7 +31,10 @@ fn durable_projection_preexisting_destination_and_nonempty_owned_stage_preserve_
         std::fs::write(root.root_path.join(&path), b"user content").unwrap();
         let work = reopen(work);
         work.drain_remote_namespace().unwrap();
-        assert_eq!(work.store.status(REMOTE_MOVE_SCOPE).unwrap().conflicts, 1);
+        assert_eq!(
+            work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().conflicts,
+            1
+        );
         assert_eq!(
             std::fs::read(root.root_path.join(path)).unwrap(),
             b"user content"
@@ -52,7 +55,10 @@ fn durable_projection_parent_sharing_failure_retries_creation_without_another_sn
         .open(root.root_path.join("target"))
         .unwrap();
     work.drain_remote_namespace().unwrap();
-    assert_eq!(work.store.status(REMOTE_MOVE_SCOPE).unwrap().pending, 1);
+    assert_eq!(
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().pending,
+        1
+    );
     drop(blocker);
     assert_eq!(
         std::fs::read_dir(root.root_path.join("target"))
@@ -63,10 +69,10 @@ fn durable_projection_parent_sharing_failure_retries_creation_without_another_sn
     super::super::make_retry_due(&work);
     work.drain_remote_namespace().unwrap();
     assert_eq!(
-        work.store.status(REMOTE_MOVE_SCOPE).unwrap().completed,
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().completed,
         1,
         "{:?}",
-        work.store.conflict_details(REMOTE_MOVE_SCOPE).unwrap()
+        work.store.conflict_details(REMOTE_NAMESPACE_SCOPE).unwrap()
     );
 }
 
@@ -92,7 +98,7 @@ fn durable_projection_redirected_target_ancestry_never_receives_effects() {
         String::from_utf8_lossy(&link.stderr)
     );
     work.drain_remote_namespace().unwrap();
-    let status = work.store.status(REMOTE_MOVE_SCOPE).unwrap();
+    let status = work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap();
     std::fs::remove_dir(root.root_path.join("target")).unwrap();
     std::fs::rename(
         root.root_path.join("saved-target"),

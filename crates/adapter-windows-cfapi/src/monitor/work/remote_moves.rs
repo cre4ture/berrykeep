@@ -1,11 +1,10 @@
 //! Immutable file placements. A completion occurrence is distinct
 //! from object revision: replication may restore a path without changing either
 //! the object, inode or revision.
-use super::journal::JournalPayload;
 use super::*;
-use crate::placeholder_metadata::namespace_plan::{
-    NamespaceEffect, NamespaceEffectKind, NamespacePlan,
-};
+#[cfg(test)]
+use crate::placeholder_metadata::namespace_plan::NamespacePlan;
+use crate::placeholder_metadata::namespace_plan::{NamespaceEffect, NamespaceEffectKind};
 use crate::placeholder_metadata::source_proof::PhysicalSourceProof;
 use crate::placeholder_metadata::{NamespacePathError, NamespacePathGuard};
 use sync_agent_core::sync_work::{ObservationChange, PublicationOutcome, WorkLease};
@@ -13,25 +12,29 @@ use sync_agent_core::sync_work::{ObservationChange, PublicationOutcome, WorkLeas
 mod anchored;
 mod execution;
 mod projection;
-pub(super) const REMOTE_MOVE_SCOPE: &str = "cfapi-remote-file-move";
+pub(super) use execution::RecoveryInventory;
 pub(super) const PLACEMENT_SCOPE: &str = "cfapi-accepted-placement";
 pub(super) const MOVE_FENCE_SCOPE: &str = "cfapi-remote-move-sources";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Placement {
-    occurrence: uuid::Uuid,
-    object_id: String,
-    path: String,
-    revision: String,
+    pub(super) occurrence: uuid::Uuid,
+    pub(super) object_id: String,
+    pub(super) path: String,
+    pub(super) revision: String,
+    pub(super) present: bool,
+    pub(super) accepted_work_key: String,
 }
 
 impl Placement {
     pub(super) fn accepts(&self, id: &str, revision: &str, path: &str) -> bool {
-        self.object_id == id && self.revision == revision && self.path == path
+        self.present && self.object_id == id && self.revision == revision && self.path == path
     }
     pub(super) fn validate_key(&self, key: &str) -> Result<()> {
         anyhow::ensure!(
             self.object_id == key
+                && !self.occurrence.is_nil()
+                && !self.accepted_work_key.is_empty()
                 && !self.revision.is_empty()
                 && journal::path(&self.path).as_deref() == Some(self.path.as_str()),
             "invalid accepted placement proof"
@@ -41,20 +44,20 @@ impl Placement {
 }
 
 #[derive(Serialize, Deserialize)]
-struct FileMove {
-    effect: NamespaceEffect,
-    before: PriorPath,
+pub(super) struct FileMove {
+    pub(super) effect: NamespaceEffect,
+    pub(super) before: PriorPath,
     target_before: Option<PriorPath>,
-    previous_placement: Option<Placement>,
-    target_placement: Placement,
-    target: sync_core::NamespaceEntry,
+    pub(super) previous_placement: Option<Placement>,
+    pub(super) target_placement: Placement,
+    pub(super) target: sync_core::NamespaceEntry,
     source_fence: Option<RevisionFence>,
-    route: MoveRoute,
+    pub(super) route: MoveRoute,
     warm_fingerprint: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
-enum MoveRoute {
+pub(super) enum MoveRoute {
     SameParent,
     Projection { path: String, nonce: uuid::Uuid },
     Anchored { path: String, nonce: uuid::Uuid },
@@ -71,6 +74,7 @@ impl journal::JournalPayload for FileMove {
         };
         let source = &self.effect.source;
         let id = source.object_id.as_deref().filter(|id| !id.is_empty());
+        self.target_placement.validate_key(id.unwrap_or_default())?;
         anyhow::ensure!(
             !source.is_dir
                 && id.is_some()
@@ -99,6 +103,8 @@ impl journal::JournalPayload for FileMove {
                 && self.target_placement.path == *target_path
                 && self.target_placement.object_id.as_str() == id.unwrap_or_default()
                 && self.target_placement.revision == *target_revision
+                && self.target_placement.present
+                && self.target_placement.accepted_work_key == job.key
                 && job.key == operation_key(&self.effect, self.previous_placement.as_ref())?
                 && job.resource == format!("remote-namespace:{}", id.unwrap_or_default()),
             "unsupported or inconsistent immutable file placement"
@@ -209,11 +215,15 @@ impl FileMove {
     }
 }
 
+#[cfg(test)]
 pub(super) fn validate_payload(job: &PlannedWork) -> Result<()> {
-    journal::decode::<FileMove>(job).map(|_| ())
+    namespace_issuance::validate_payload(job)
 }
 
-fn operation_key(effect: &NamespaceEffect, previous: Option<&Placement>) -> Result<String> {
+pub(super) fn operation_key(
+    effect: &NamespaceEffect,
+    previous: Option<&Placement>,
+) -> Result<String> {
     Ok(format!(
         "{}:{}",
         effect.key,
@@ -234,170 +244,97 @@ struct MoveProgress {
 }
 
 impl CfapiWork {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "production snapshot planner cutover follows staged file executor"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn enqueue_remote_file_moves(
         &self,
         plan: &NamespacePlan,
         snapshot: &sync_core::SyncSnapshot,
     ) -> Result<Vec<String>> {
-        let baseline = {
-            let baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
-            plan.effects
-                .iter()
-                .flat_map(|effect| {
-                    let target = match &effect.kind {
-                        NamespaceEffectKind::MoveFile { target_path, .. } => Some(target_path),
-                        _ => None,
-                    };
-                    std::iter::once(&effect.source.relative_path).chain(target)
-                })
-                .filter_map(|path| {
-                    baseline
-                        .get(path)
-                        .map(|entry| (path.clone(), entry.clone()))
-                })
-                .collect::<HashMap<_, _>>()
-        };
-        let mut jobs = Vec::new();
-        for effect in &plan.effects {
-            let NamespaceEffectKind::MoveFile {
-                target_path,
-                target_revision,
-            } = &effect.kind
-            else {
-                continue;
-            };
-            let id = effect
-                .source
-                .object_id
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("unbound move source"))?;
-            let before = baseline
-                .get(&effect.source.relative_path)
-                .ok_or_else(|| anyhow::anyhow!("unobserved move source"))?
-                .clone();
-            let matching = snapshot
-                .remote
-                .iter()
-                .filter(|entry| {
-                    entry.object_id.as_deref() == Some(id)
-                        && entry.path == *target_path
-                        && entry.version.as_deref() == Some(target_revision)
-                })
-                .collect::<Vec<_>>();
-            anyhow::ensure!(
-                matching.len() == 1,
-                "move requires one exact object/revision metadata entry"
-            );
-            let previous_placement = self
-                .store
-                .path_observations_for_keys::<Placement>(PLACEMENT_SCOPE, &[id.to_owned()])?
-                .remove(id);
-            let fence_key = fence_lookup_key(Some(id), effect.source.revision.as_deref())
-                .ok_or_else(|| anyhow::anyhow!("unversioned move source"))?;
-            let source_fence = self
-                .store
-                .path_observations_for_keys::<RevisionFence>(MOVE_FENCE_SCOPE, &[fence_key])?
-                .into_values()
-                .next();
-            let warm_fingerprint = if effect.source.on_disk_data_size > 0
-                || (matching[0].content_fingerprint.is_some()
-                    && matching[0].size_bytes == Some(effect.source.logical_size))
-            {
-                let gate =
-                    crate::path_operations::gate(&self.root.join(&effect.source.relative_path));
-                let _path = gate.lock().unwrap_or_else(|e| e.into_inner());
-                let certificate = NamespacePathGuard::open(&self.root, &effect.source, None)?
-                    .source_in_sync_fingerprint()?;
-                if effect.source.on_disk_data_size > 0 {
-                    Some(
-                        certificate.ok_or_else(|| {
-                            anyhow::anyhow!("warm move has no exact R1 fingerprint")
-                        })?,
-                    )
-                } else {
-                    certificate.filter(|fp| matching[0].content_fingerprint.as_ref() == Some(fp))
-                }
-            } else {
-                None
-            };
-            let payload = FileMove {
-                effect: effect.clone(),
-                before,
-                target_before: baseline.get(target_path).cloned(),
-                previous_placement,
-                target_placement: Placement {
-                    occurrence: uuid::Uuid::new_v4(),
-                    object_id: id.to_owned(),
-                    path: target_path.clone(),
-                    revision: target_revision.clone(),
-                },
-                target: matching[0].clone(),
-                source_fence,
-                route: if parent(&effect.source.relative_path) == parent(target_path) {
-                    MoveRoute::SameParent
-                } else if warm_fingerprint.is_some() {
-                    let nonce = uuid::Uuid::new_v4();
-                    let parent = parent(target_path).ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "same-content cross-directory target parent cannot be root yet"
-                        )
-                    })?;
-                    MoveRoute::Anchored {
-                        path: format!("{parent}/.berrykeep-anchor-{nonce}"),
-                        nonce,
-                    }
-                } else {
-                    let nonce = uuid::Uuid::new_v4();
-                    MoveRoute::Projection {
-                        path: parent(target_path).map_or_else(
-                            || format!(".berrykeep-stage-{nonce}"),
-                            |parent| format!("{parent}/.berrykeep-stage-{nonce}"),
-                        ),
-                        nonce,
-                    }
-                },
-                warm_fingerprint,
-            };
-            let mut job = PlannedWork::new(
-                operation_key(effect, payload.previous_placement.as_ref())?,
-                format!("remote-namespace:{id}"),
-                serde_json::to_value(&payload)?,
-            );
-            job.depends_on = effect.depends_on.clone();
-            payload.validate(&job)?;
-            jobs.push(job);
-        }
-        let inserted = self.store.enqueue_once(REMOTE_MOVE_SCOPE, &jobs)?;
-        self.notify();
-        Ok(inserted)
+        Ok(self.issue_namespace(plan, snapshot)?.inserted)
     }
-
-    pub(super) fn remote_move_reservations(
+    pub(super) fn prepare_file_move(
         &self,
-    ) -> Result<(Vec<PhysicalSourceProof>, BTreeSet<String>)> {
-        let mut sources = Vec::new();
-        let mut paths = BTreeSet::new();
-        for (_, intent) in self.retained::<FileMove>(REMOTE_MOVE_SCOPE)?.known {
-            sources.push(intent.effect.source.clone());
-            paths.insert(intent.effect.source.relative_path);
-            paths.insert(intent.target.path);
-            if let MoveRoute::Projection { path, .. } | MoveRoute::Anchored { path, .. } =
-                intent.route
-            {
-                paths.insert(path);
+        input: namespace_issuance::Preparation<'_>,
+    ) -> Result<FileMove> {
+        let namespace_issuance::Preparation {
+            effect,
+            before,
+            target_before,
+            target,
+            previous,
+            source_fence,
+            key,
+        } = input;
+        let NamespaceEffectKind::MoveFile {
+            target_path,
+            target_revision,
+        } = &effect.kind
+        else {
+            anyhow::bail!("unsupported move effect")
+        };
+        let target = target.ok_or_else(|| {
+            anyhow::anyhow!("move requires one exact object/revision metadata entry")
+        })?;
+        let id = effect
+            .source
+            .object_id
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("unbound move source"))?;
+        let warm_fingerprint = if effect.source.on_disk_data_size > 0
+            || (target.content_fingerprint.is_some()
+                && target.size_bytes == Some(effect.source.logical_size))
+        {
+            let certificate = self.capture_namespace_fingerprint(effect)?;
+            if effect.source.on_disk_data_size > 0 {
+                Some(
+                    certificate
+                        .ok_or_else(|| anyhow::anyhow!("warm move has no exact R1 fingerprint"))?,
+                )
+            } else {
+                certificate.filter(|fp| target.content_fingerprint.as_ref() == Some(fp))
             }
-        }
-        Ok((sources, paths))
-    }
-    pub(super) fn remote_move_unknown_rows(&self) -> Result<Vec<journal::UnknownRow>> {
-        self.unknown_rows::<FileMove>(REMOTE_MOVE_SCOPE)
+        } else {
+            None
+        };
+        let route = if parent(&effect.source.relative_path) == parent(target_path) {
+            MoveRoute::SameParent
+        } else if warm_fingerprint.is_some() {
+            let nonce = uuid::Uuid::new_v4();
+            let parent = parent(target_path).ok_or_else(|| {
+                anyhow::anyhow!("same-content cross-directory target parent cannot be root yet")
+            })?;
+            MoveRoute::Anchored {
+                path: format!("{parent}/.berrykeep-anchor-{nonce}"),
+                nonce,
+            }
+        } else {
+            let nonce = uuid::Uuid::new_v4();
+            MoveRoute::Projection {
+                path: parent(target_path).map_or_else(
+                    || format!(".berrykeep-stage-{nonce}"),
+                    |parent| format!("{parent}/.berrykeep-stage-{nonce}"),
+                ),
+                nonce,
+            }
+        };
+        Ok(FileMove {
+            effect: effect.clone(),
+            before,
+            target_before,
+            previous_placement: previous,
+            target_placement: Placement {
+                occurrence: uuid::Uuid::new_v4(),
+                object_id: id.into(),
+                path: target_path.clone(),
+                revision: target_revision.clone(),
+                present: true,
+                accepted_work_key: key,
+            },
+            target: target.clone(),
+            source_fence,
+            route,
+            warm_fingerprint,
+        })
     }
 }
 

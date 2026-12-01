@@ -164,10 +164,10 @@ fn durable_warm_cross_directory_move_preserves_verified_inode_without_fetch() {
     work.enqueue_remote_file_moves(&plan, &snapshot).unwrap();
     work.drain_remote_namespace().unwrap();
     assert_eq!(
-        work.store.status(REMOTE_MOVE_SCOPE).unwrap().completed,
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().completed,
         1,
         "{:?}",
-        work.store.conflict_details(REMOTE_MOVE_SCOPE).unwrap()
+        work.store.conflict_details(REMOTE_NAMESPACE_SCOPE).unwrap()
     );
     assert!(!root.root_path.join("cold").exists());
     let target = PhysicalSourceProof::capture(&root.root_path, "destination/B")

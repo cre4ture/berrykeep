@@ -20,7 +20,7 @@ pub(super) fn reopen(work: CfapiWork) -> CfapiWork {
 pub(super) fn stop_at(work: &CfapiWork, step: usize) {
     let lease = work
         .store
-        .claim_next(REMOTE_MOVE_SCOPE, now_ms(), 120_000)
+        .claim_next(REMOTE_NAMESPACE_SCOPE, now_ms(), 120_000)
         .unwrap()
         .unwrap();
     let job: FileMove = serde_json::from_value(lease.work.payload.clone()).unwrap();
@@ -89,10 +89,10 @@ fn durable_move_recovers_all_receipted_boundaries_without_a_fresh_snapshot() {
         let work = reopen(work);
         work.drain_remote_namespace().unwrap();
         assert_eq!(
-            work.store.status(REMOTE_MOVE_SCOPE).unwrap().completed,
+            work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().completed,
             1,
             "step{step}: {:?}",
-            work.store.conflict_details(REMOTE_MOVE_SCOPE).unwrap()
+            work.store.conflict_details(REMOTE_NAMESPACE_SCOPE).unwrap()
         );
         assert!(!root.root_path.join("A").exists());
         let target = PhysicalSourceProof::capture(&work.root, "B")
@@ -113,7 +113,10 @@ fn durable_move_effect_before_positive_receipt_retains_ambiguous_origin() {
     stop_at(&work, 2);
     let work = reopen(work);
     work.drain_remote_namespace().unwrap();
-    assert_eq!(work.store.status(REMOTE_MOVE_SCOPE).unwrap().conflicts, 1);
+    assert_eq!(
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().conflicts,
+        1
+    );
     assert!(root.root_path.join("B").exists());
     assert_eq!(
         PhysicalSourceProof::capture(&work.root, "B")
@@ -150,7 +153,7 @@ fn durable_move_positive_receipt_preserves_replacement_moved_or_dirty_target() {
         let work = reopen(work);
         work.drain_remote_namespace().unwrap();
         assert_eq!(
-            work.store.status(REMOTE_MOVE_SCOPE).unwrap().conflicts,
+            work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().conflicts,
             1,
             "variant{changed}"
         );
@@ -195,7 +198,7 @@ fn durable_move_positive_receipt_retains_dangling_reparse_at_old_source() {
     assert!(std::fs::symlink_metadata(root.root_path.join("A")).is_ok());
     let work = reopen(work);
     work.drain_remote_namespace().unwrap();
-    let status = work.store.status(REMOTE_MOVE_SCOPE).unwrap();
+    let status = work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap();
     std::fs::remove_dir(root.root_path.join("A")).unwrap();
     assert_eq!(
         status.conflicts, 1,
@@ -216,7 +219,7 @@ fn durable_move_publication_cas_retains_independent_observation_after_effect() {
     let (root, work) = fixture("move-post-effect-cas", "B", "R2");
     let lease = work
         .store
-        .claim_next(REMOTE_MOVE_SCOPE, now_ms(), 120_000)
+        .claim_next(REMOTE_NAMESPACE_SCOPE, now_ms(), 120_000)
         .unwrap()
         .unwrap();
     let id = PhysicalSourceProof::capture(&work.root, "A")
@@ -296,7 +299,7 @@ fn durable_move_committed_publication_recovers_before_ram_refresh_without_echo()
     let (root, work) = fixture("move-post-publication-crash", "B", "R2");
     let lease = work
         .store
-        .claim_next(REMOTE_MOVE_SCOPE, now_ms(), 120_000)
+        .claim_next(REMOTE_NAMESPACE_SCOPE, now_ms(), 120_000)
         .unwrap()
         .unwrap();
     let protection = work.journal_protection().unwrap();

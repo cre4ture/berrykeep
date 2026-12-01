@@ -65,6 +65,9 @@ pub struct NamespaceEffect {
 #[derive(Default, Debug)]
 pub struct NamespacePlan {
     pub effects: Vec<NamespaceEffect>,
+    /// Positive remote observations covered by this complete inventory pass.
+    /// Absence from a partial/unavailable request set grants no retirement authority.
+    pub observed_object_ids: BTreeSet<String>,
     pub deferred: BTreeMap<String, String>,
     pub conflicts: BTreeMap<String, String>,
 }
@@ -79,6 +82,49 @@ pub fn plan_namespace(
     let mut by_id: BTreeMap<&str, Vec<&NamespaceRequest>> = BTreeMap::new();
     for request in requests {
         by_id.entry(&request.object_id).or_default().push(request);
+    }
+    // Validate lookup authority even when no source remains in this inventory.
+    // Only a unique, positive identity lookup may retire an older refusal.
+    for (id, candidates) in &by_id {
+        let valid = match candidates.as_slice() {
+            [request] if !id.trim().is_empty() && !request.source_revision.trim().is_empty() => {
+                match &request.resolution {
+                    RemoteObjectResolution::Present(head) => {
+                        head.object_id == *id
+                            && head
+                                .revision
+                                .as_deref()
+                                .is_some_and(|revision| !revision.trim().is_empty())
+                            && checked_relative_path(head.path.trim_end_matches('/')).is_ok()
+                    }
+                    RemoteObjectResolution::Tombstone(head) => {
+                        head.predecessor_revision.as_deref()
+                            == Some(request.source_revision.as_str())
+                    }
+                    _ => {
+                        plan.deferred.insert(
+                            (*id).into(),
+                            "authoritative identity lookup required".into(),
+                        );
+                        false
+                    }
+                }
+            }
+            _ => false,
+        };
+        if valid {
+            if protection.object_ids.contains(*id) {
+                plan.deferred
+                    .insert((*id).into(), "local mutation protects object".into());
+            } else {
+                plan.observed_object_ids.insert((*id).into());
+            }
+        } else if !plan.deferred.contains_key(*id) {
+            plan.conflicts.insert(
+                (*id).into(),
+                "ambiguous, protected or invalid remote lookup authority".into(),
+            );
+        }
     }
     let index = PathIndex::new(inventory, requests, protection);
     let mut sources = inventory.sources().iter().collect::<Vec<_>>();
@@ -96,6 +142,9 @@ pub fn plan_namespace(
         let Some(candidates) = by_id.get(id) else {
             continue;
         };
+        if plan.conflicts.contains_key(id) {
+            continue;
+        }
         if protection.object_ids.contains(id) {
             plan.deferred
                 .insert(id.into(), "local mutation protects object".into());

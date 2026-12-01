@@ -69,10 +69,10 @@ fn durable_warm_anchor_keeps_actual_pin_and_always_full_across_parent_policies()
             work.enqueue_remote_file_moves(&plan, &snapshot).unwrap();
             work.drain_remote_namespace().unwrap();
             assert_eq!(
-                work.store.status(REMOTE_MOVE_SCOPE).unwrap().completed,
+                work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().completed,
                 1,
                 "{:?}",
-                work.store.conflict_details(REMOTE_MOVE_SCOPE).unwrap()
+                work.store.conflict_details(REMOTE_NAMESPACE_SCOPE).unwrap()
             );
             let target = root.root_path.join("destination/B");
             let proof = PhysicalSourceProof::capture(&root.root_path, "destination/B")
@@ -164,10 +164,10 @@ fn durable_warm_anchor_hashes_multichunk_bytes_and_adapts_to_clean_cache_evictio
             );
         work.drain_remote_namespace().unwrap();
         assert_eq!(
-            work.store.status(REMOTE_MOVE_SCOPE).unwrap().completed,
+            work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().completed,
             1,
             "transition={transition}: {:?}",
-            work.store.conflict_details(REMOTE_MOVE_SCOPE).unwrap()
+            work.store.conflict_details(REMOTE_NAMESPACE_SCOPE).unwrap()
         );
         let proof = PhysicalSourceProof::capture(&root.root_path, "destination/B")
             .unwrap()
@@ -215,7 +215,10 @@ fn durable_anchor_refuses_source_ancestor_target_before_creating_origin() {
     snapshot.remote[0].content_fingerprint = binding.remote_content_fingerprint;
     work.enqueue_remote_file_moves(&plan, &snapshot).unwrap();
     work.drain_remote_namespace().unwrap();
-    assert_eq!(work.store.status(REMOTE_MOVE_SCOPE).unwrap().conflicts, 1);
+    assert_eq!(
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().conflicts,
+        1
+    );
     assert!(root.root_path.join(source).exists());
     assert!(!root.root_path.join("destination/B").exists());
     assert_eq!(
@@ -270,10 +273,13 @@ fn durable_anchor_moved_origin_subtree_never_echoes_as_an_upload() {
     }
     assert_eq!(inner.0.load(Ordering::SeqCst), 0);
     work.drain_remote_namespace().unwrap();
-    assert_eq!(work.store.status(REMOTE_MOVE_SCOPE).unwrap().conflicts, 1);
-    let mut row = work.store.work(REMOTE_MOVE_SCOPE).unwrap().remove(0);
+    assert_eq!(
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().conflicts,
+        1
+    );
+    let mut row = work.store.work(REMOTE_NAMESPACE_SCOPE).unwrap().remove(0);
     row.payload = serde_json::json!({"unsupported":true});
-    work.store.enqueue(REMOTE_MOVE_SCOPE, &[row]).unwrap();
+    work.store.enqueue(REMOTE_NAMESPACE_SCOPE, &[row]).unwrap();
     assert!(
         uploader
             .upload_reader(

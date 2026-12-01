@@ -1,6 +1,47 @@
 use super::*;
 use serde_json::Value;
 
+#[test]
+fn observation_only_publication_is_atomic_guarded_and_does_not_ack_work() {
+    let (root, store) = store();
+    store.enqueue("work", &[op("active", 1)]).unwrap();
+    let lease = store.claim_next("work", 10, 100).unwrap().unwrap();
+    let changes = vec![
+        change("diagnostic", "object", None, Some(json!({"path":"a"}))),
+        change("index", "a", None, Some(json!(["object"]))),
+    ];
+    let sql = rusqlite::Connection::open(root.join("work.sqlite")).unwrap();
+    sql.execute_batch("CREATE TRIGGER reject_index BEFORE INSERT ON sync_path_observations WHEN NEW.scope='index' BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+    assert!(store.publish_observations(&changes).is_err());
+    assert!(
+        store
+            .path_observations::<Value>("diagnostic")
+            .unwrap()
+            .is_empty()
+    );
+    sql.execute_batch("DROP TRIGGER reject_index;").unwrap();
+    assert!(store.publish_observations(&changes).unwrap());
+    assert!(!store.publish_observations(&changes).unwrap());
+    let changed = vec![
+        change("diagnostic", "object", Some(json!({"path":"a"})), None),
+        change("index", "a", Some(json!(["other"])), None),
+    ];
+    assert!(!store.publish_observations(&changed).unwrap());
+    assert_eq!(
+        store
+            .path_observations::<Value>("diagnostic")
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        store
+            .publish_observations(&[changes[0].clone(), changes[0].clone()])
+            .is_err()
+    );
+    assert!(store.finish(&lease, WorkResult::Complete, 20).unwrap());
+}
+
 fn change(
     scope: &str,
     key: &str,

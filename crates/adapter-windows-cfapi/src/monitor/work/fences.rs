@@ -96,6 +96,15 @@ impl CfapiWork {
         snapshot: &sync_core::SyncSnapshot,
     ) -> Result<BTreeSet<String>> {
         let mut ids = self.protected_object_ids()?;
+        ids.extend(
+            self.issuance_reserved_ids(
+                &snapshot
+                    .remote
+                    .iter()
+                    .filter_map(|entry| entry.object_id.clone())
+                    .collect::<Vec<_>>(),
+            )?,
+        );
         if self.remote_namespace_protection()?.unknown {
             ids.extend(
                 snapshot

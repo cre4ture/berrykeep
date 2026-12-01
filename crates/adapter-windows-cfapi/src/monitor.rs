@@ -799,6 +799,24 @@ impl SyncRootMonitor {
         current: &mut HashMap<String, ObservedEntry>,
     ) -> anyhow::Result<HashSet<String>> {
         let origin = self.work.remote_namespace_protection()?;
+        let deferred_paths = self.work.issuance_reserved_paths(
+            &current
+                .keys()
+                .chain(self.prior_paths.keys())
+                .cloned()
+                .collect::<Vec<_>>(),
+        )?;
+        let deferred_ids = self.work.issuance_reserved_ids(
+            &current
+                .values()
+                .filter_map(|entry| entry.placeholder_object_id.clone())
+                .chain(
+                    self.prior_paths
+                        .values()
+                        .filter_map(|entry| entry.object_id.clone()),
+                )
+                .collect::<Vec<_>>(),
+        )?;
         let origin_ids = origin
             .sources
             .iter()
@@ -809,6 +827,11 @@ impl SyncRootMonitor {
                 .placeholder_object_id
                 .as_deref()
                 .is_some_and(|id| origin_ids.contains(id))
+                || deferred_paths.contains(&work::namespace_issuance::index_path(path))
+                || entry
+                    .placeholder_object_id
+                    .as_ref()
+                    .is_some_and(|id| deferred_ids.contains(id))
                 || origin
                     .sources
                     .iter()
@@ -856,7 +879,9 @@ impl SyncRootMonitor {
             if current[&rename.to_path]
                 .placeholder_object_id
                 .as_deref()
-                .is_some_and(|id| origin_ids.contains(id))
+                .is_some_and(|id| origin_ids.contains(id) || deferred_ids.contains(id))
+                || deferred_paths.contains(&work::namespace_issuance::index_path(&rename.from_path))
+                || deferred_paths.contains(&work::namespace_issuance::index_path(&rename.to_path))
             {
                 continue;
             }
@@ -890,6 +915,13 @@ impl SyncRootMonitor {
             .iter()
             .flat_map(|intent| intent.paths().into_iter().map(ToOwned::to_owned))
             .collect();
+        handled.extend(
+            current
+                .keys()
+                .chain(self.prior_paths.keys())
+                .filter(|path| deferred_paths.contains(&work::namespace_issuance::index_path(path)))
+                .cloned(),
+        );
         let unknown = self.work.journal_protection()?.unknown;
         handled.extend(
             current
@@ -1577,6 +1609,16 @@ impl SyncRootMonitor {
         handled_renames: &HashSet<String>,
     ) -> anyhow::Result<()> {
         let protected = self.work.protected_paths()?;
+        let deferred = self
+            .work
+            .issuance_reserved_paths(&self.prior_paths.keys().cloned().collect::<Vec<_>>())?;
+        let deferred_ids = self.work.issuance_reserved_ids(
+            &self
+                .prior_paths
+                .values()
+                .filter_map(|prior| prior.object_id.clone())
+                .collect::<Vec<_>>(),
+        )?;
         let superseded =
             self.work
                 .superseded_namespace_observations(self.prior_paths.iter().filter(
@@ -1588,6 +1630,11 @@ impl SyncRootMonitor {
                 || handled_renames.contains(path)
                 || superseded.contains(path)
                 || work::is_protected(path, &protected)
+                || deferred.contains(&work::namespace_issuance::index_path(path))
+                || entry
+                    .object_id
+                    .as_ref()
+                    .is_some_and(|id| deferred_ids.contains(id))
                 || is_internal_client_identity_relative_path(path)
                 || is_internal_connection_bootstrap_relative_path(path)
                 || is_internal_remote_snapshot_relative_path(path)

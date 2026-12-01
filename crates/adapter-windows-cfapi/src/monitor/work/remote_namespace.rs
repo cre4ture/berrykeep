@@ -1,6 +1,8 @@
 use super::*;
+#[cfg(test)]
+use crate::placeholder_metadata::namespace_plan::NamespacePlan;
 use crate::placeholder_metadata::namespace_plan::{
-    ContentRequirement, NamespaceEffect, NamespaceEffectKind, NamespacePlan,
+    ContentRequirement, NamespaceEffect, NamespaceEffectKind,
 };
 use crate::placeholder_metadata::source_proof::{PhysicalSourceProof, SourceInventory};
 use crate::placeholder_metadata::{NamespacePathError, NamespacePathGuard};
@@ -9,21 +11,37 @@ use sync_agent_core::sync_work::{ObservationChange, PublicationOutcome, WorkLeas
 pub(super) const REMOTE_NAMESPACE_SCOPE: &str = "cfapi-remote-namespace";
 
 #[derive(Serialize, Deserialize)]
-struct NamespaceDelete {
-    effect: NamespaceEffect,
-    before: PriorPath,
+pub(super) struct NamespaceDelete {
+    pub(super) effect: NamespaceEffect,
+    pub(super) before: PriorPath,
     source_fingerprint: Option<String>,
+    pub(super) previous_placement: Option<remote_moves::Placement>,
+    pub(super) result: remote_moves::Placement,
 }
 
 pub(super) fn validate_payload(job: &PlannedWork) -> Result<()> {
-    journal::decode::<NamespaceDelete>(job).map(|_| ())
+    namespace_issuance::validate_payload(job)
 }
 
 impl journal::JournalPayload for NamespaceDelete {
     fn validate(&self, job: &PlannedWork) -> Result<()> {
+        self.result
+            .validate_key(self.effect.source.object_id.as_deref().unwrap_or_default())?;
         anyhow::ensure!(
             binding_matches(&self.effect.source, &self.before)
                 && supported_delete(&self.effect)
+                && job.key
+                    == remote_moves::operation_key(&self.effect, self.previous_placement.as_ref())?
+                && job.resource
+                    == format!(
+                        "remote-namespace:{}",
+                        self.effect.source.object_id.as_deref().unwrap_or_default()
+                    )
+                && !self.result.present
+                && self.result.path == self.effect.source.relative_path
+                && Some(&self.result.object_id) == self.effect.source.object_id.as_ref()
+                && Some(&self.result.revision) == self.effect.source.revision.as_ref()
+                && self.result.accepted_work_key == job.key
                 && (!self.effect.source.is_dir || job.depends_on.is_empty())
                 && journal::path(&self.effect.source.relative_path).as_deref()
                     == Some(self.effect.source.relative_path.as_str()),
@@ -50,77 +68,63 @@ pub(in crate::monitor) struct RemoteNamespaceProtection {
 }
 
 impl CfapiWork {
-    /// Persist the first immutable origin before any namespace side effect.
-    /// The pure planner must have positive, revision-matching tombstone proof.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "snapshot planner cutover follows staged namespace recovery slices"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn enqueue_remote_deletes(&self, plan: &NamespacePlan) -> Result<Vec<String>> {
-        let mut jobs = Vec::new();
-        for effect in &plan.effects {
-            if !matches!(
-                effect.kind,
-                NamespaceEffectKind::RemoveFile | NamespaceEffectKind::RemoveEmptyDirectory
-            ) {
-                continue;
-            }
-            anyhow::ensure!(
-                supported_delete(effect),
-                "directory deletion requires an empty dependency contract; semantic planner dependencies are not executable work keys"
-            );
-            let before = self
-                .baseline
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&effect.source.relative_path)
-                .cloned()
-                .ok_or_else(|| {
-                    anyhow::anyhow!("remote deletion requires an observed source namespace")
-                })?;
-            anyhow::ensure!(
-                binding_matches(&effect.source, &before),
-                "remote deletion source observation changed"
-            );
-            // Freeze only metadata from this exact source revision. The path
-            // gate precedes any source acquisition and never overlaps baseline.
-            let source_fingerprint = if effect.source.is_dir {
-                None
-            } else {
-                let gate =
-                    crate::path_operations::gate(&self.root.join(&effect.source.relative_path));
-                let _path = gate.lock().unwrap_or_else(|e| e.into_inner());
-                NamespacePathGuard::open(&self.root, &effect.source, None)?
-                    .source_in_sync_fingerprint()?
-            };
-            let mut job = PlannedWork::new(
-                &effect.key,
-                format!(
-                    "remote-namespace:{}",
-                    effect.source.object_id.as_deref().unwrap_or_default()
-                ),
-                serde_json::to_value(NamespaceDelete {
-                    effect: effect.clone(),
-                    before: before.clone(),
-                    source_fingerprint,
-                })?,
-            );
-            job.depends_on = effect.depends_on.clone();
-            jobs.push(job);
-        }
-        let inserted = self.store.enqueue_once(REMOTE_NAMESPACE_SCOPE, &jobs)?;
-        self.notify();
-        Ok(inserted)
+        Ok(self
+            .issue_namespace(
+                plan,
+                &sync_core::SyncSnapshot {
+                    local: vec![],
+                    remote: vec![],
+                },
+            )?
+            .inserted)
+    }
+    pub(super) fn prepare_namespace_delete(
+        &self,
+        input: namespace_issuance::Preparation<'_>,
+    ) -> Result<NamespaceDelete> {
+        let namespace_issuance::Preparation {
+            effect,
+            before,
+            previous,
+            key,
+            ..
+        } = input;
+        anyhow::ensure!(
+            supported_delete(effect),
+            "directory deletion requires an empty dependency contract; child-origin directory cleanup is not supported yet"
+        );
+        anyhow::ensure!(
+            binding_matches(&effect.source, &before),
+            "remote deletion source observation changed"
+        );
+        let source_fingerprint = if effect.source.is_dir {
+            None
+        } else {
+            self.capture_namespace_fingerprint(effect)?
+        };
+        Ok(NamespaceDelete {
+            effect: effect.clone(),
+            before,
+            source_fingerprint,
+            previous_placement: previous,
+            result: remote_moves::Placement {
+                occurrence: uuid::Uuid::new_v4(),
+                object_id: effect.source.object_id.clone().unwrap_or_default(),
+                path: effect.source.relative_path.clone(),
+                revision: effect.source.revision.clone().unwrap_or_default(),
+                present: false,
+                accepted_work_key: key,
+            },
+        })
     }
 
     /// Called under the profile refresh gate, BEFORE local absence/rename inference.
     /// A recovery inventory is shared by the bounded pass and only needed for a
     /// missing, previously checkpointed source; idle polls do not scan the tree.
     pub(crate) fn drain_remote_namespace(&self) -> Result<()> {
-        self.drain_remote_file_moves()?;
+        let move_recovery = remote_moves::RecoveryInventory::default();
         let recovery = std::cell::OnceCell::<std::result::Result<SourceInventory, String>>::new();
         for _ in 0..64 {
             let Some(lease) = self
@@ -129,6 +133,10 @@ impl CfapiWork {
             else {
                 break;
             };
+            if lease.work.payload["operation"].as_str() == Some("Move") {
+                self.execute_remote_file_move_lease(lease, move_recovery.clone())?;
+                continue;
+            }
             // A routing hint only. All payload/progress decoding and validation
             // occurs inside execute, so a poison row becomes a visible conflict.
             let path = lease.work.payload["effect"]["source"]["relative_path"]
@@ -141,7 +149,15 @@ impl CfapiWork {
             let file_id = lease.work.payload["effect"]["source"]["physical_identity"][1].as_u64();
             let fetch_exclusion = file_id.and_then(|id| fetches.exclude(id));
             let mut held_parents = None;
-            let mut baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
+            let baseline = self
+                .baseline
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(path)
+                .cloned()
+                .map(|prior| (path.to_owned(), prior))
+                .into_iter()
+                .collect::<HashMap<_, _>>();
             let (result, publication) =
                 self.store.execute_with_observations(&lease, || {
                     match self.apply_remote_delete(
@@ -165,8 +181,12 @@ impl CfapiWork {
                 PublicationOutcome::Applied if matches!(result, WorkResult::Complete) => {
                     // No fallible work follows commit. Refresh the in-memory
                     // namespace before another callback/monitor pass sees it.
-                    baseline.remove(path);
-                    drop(baseline);
+                    {
+                        let mut current = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
+                        if current.get(path) == baseline.get(path) {
+                            current.remove(path);
+                        }
+                    }
                     if let Some(id) = lease.work.payload["effect"]["source"]["object_id"].as_str()
                         && let Some(paths) = self
                             .inventory
@@ -186,10 +206,13 @@ impl CfapiWork {
                             &[path.to_owned()],
                         )?
                         .remove(path);
-                    if let Some(current) = current {
-                        baseline.insert(path.to_owned(), current);
-                    } else {
-                        baseline.remove(path);
+                    let mut latest = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
+                    if latest.get(path) == baseline.get(path) {
+                        if let Some(current) = current {
+                            latest.insert(path.to_owned(), current);
+                        } else {
+                            latest.remove(path);
+                        }
                     }
                 }
                 PublicationOutcome::Applied if matches!(result, WorkResult::Conflict(_)) => {
@@ -203,10 +226,13 @@ impl CfapiWork {
                                 &[path.to_owned()],
                             )?
                             .remove(path);
-                        if let Some(current) = current {
-                            baseline.insert(path.to_owned(), current);
-                        } else {
-                            baseline.remove(path);
+                        let mut latest = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
+                        if latest.get(path) == baseline.get(path) {
+                            if let Some(current) = current {
+                                latest.insert(path.to_owned(), current);
+                            } else {
+                                latest.remove(path);
+                            }
                         }
                     }
                 }
@@ -230,13 +256,17 @@ impl CfapiWork {
                 "invalid durable namespace-delete schema: {error}"
             ))
         };
-        let job: NamespaceDelete =
-            serde_json::from_value(lease.work.payload.clone()).map_err(conflict)?;
-        journal::JournalPayload::validate(&job, &lease.work).map_err(|error| {
-            NamespacePathError::Conflict(format!(
-                "invalid durable namespace-delete payload: {error:#}"
-            ))
-        })?;
+        let envelope =
+            journal::decode::<namespace_issuance::NamespaceJob>(&lease.work).map_err(|error| {
+                NamespacePathError::Conflict(format!(
+                    "invalid durable namespace payload: {error:#}"
+                ))
+            })?;
+        let namespace_issuance::Operation::Delete(job) = envelope.operation else {
+            return Err(NamespacePathError::Conflict(
+                "namespace operation is not deletion".into(),
+            ));
+        };
         let prepared: Option<PreparedDelete> = lease
             .progress
             .clone()
@@ -244,14 +274,25 @@ impl CfapiWork {
             .transpose()
             .map_err(conflict)?;
         let source = &job.effect.source;
+        let cursor = self
+            .store
+            .path_observations_for_keys::<remote_moves::Placement>(
+                remote_moves::PLACEMENT_SCOPE,
+                &[source.object_id.clone().unwrap_or_default()],
+            )
+            .map_err(NamespacePathError::Retry)?
+            .remove(source.object_id.as_deref().unwrap_or_default());
+        if cursor != job.previous_placement {
+            return Err(NamespacePathError::Conflict(
+                "provider completion cursor changed before delete".into(),
+            ));
+        }
         if protection.blocks(&source.relative_path, source.object_id.as_deref()) {
             return Err(NamespacePathError::Retry(anyhow::anyhow!(
                 "unknown durable provider-origin reservation; effect not proven disjoint"
             )));
         }
         if !supported_delete(&job.effect)
-            || job.effect.key != lease.work.key
-            || job.effect.depends_on != lease.work.depends_on
             || lease.work.resource
                 != format!(
                     "remote-namespace:{}",
@@ -433,21 +474,40 @@ impl CfapiWork {
                     .map_err(conflict)?,
                 ),
             },
+            ObservationChange {
+                scope: remote_moves::PLACEMENT_SCOPE.into(),
+                key: job.result.object_id.clone(),
+                expected: job
+                    .previous_placement
+                    .as_ref()
+                    .map(serde_json::to_value)
+                    .transpose()
+                    .map_err(conflict)?,
+                value: Some(serde_json::to_value(&job.result).map_err(conflict)?),
+            },
         ])
     }
 
     pub(in crate::monitor) fn remote_namespace_protection(
         &self,
     ) -> Result<RemoteNamespaceProtection> {
-        let mut sources: Vec<_> = self
-            .retained::<NamespaceDelete>(REMOTE_NAMESPACE_SCOPE)?
+        let mut sources = Vec::new();
+        let mut paths = BTreeSet::new();
+        for (_, intent) in self
+            .retained::<namespace_issuance::NamespaceJob>(REMOTE_NAMESPACE_SCOPE)?
             .known
-            .into_iter()
-            .map(|(_, intent)| intent.effect.source)
-            .collect();
-        let (moves, mut paths) = self.remote_move_reservations()?;
-        paths.extend(sources.iter().map(|source| source.relative_path.clone()));
-        sources.extend(moves);
+        {
+            sources.push(intent.effect().source.clone());
+            paths.insert(intent.effect().source.relative_path.clone());
+            if let namespace_issuance::Operation::Move(intent) = intent.operation {
+                paths.insert(intent.target.path);
+                if let remote_moves::MoveRoute::Projection { path, .. }
+                | remote_moves::MoveRoute::Anchored { path, .. } = intent.route
+                {
+                    paths.insert(path);
+                }
+            }
+        }
         Ok(RemoteNamespaceProtection {
             sources,
             paths,
@@ -456,7 +516,7 @@ impl CfapiWork {
     }
 
     pub(super) fn remote_namespace_unknown_rows(&self) -> Result<Vec<journal::UnknownRow>> {
-        self.unknown_rows::<NamespaceDelete>(REMOTE_NAMESPACE_SCOPE)
+        self.unknown_rows::<namespace_issuance::NamespaceJob>(REMOTE_NAMESPACE_SCOPE)
     }
 }
 

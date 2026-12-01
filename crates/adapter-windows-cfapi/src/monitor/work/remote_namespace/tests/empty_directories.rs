@@ -394,7 +394,17 @@ fn durable_empty_directory_delete_does_not_treat_semantic_dependencies_as_execut
     plan.effects[0]
         .depends_on
         .push("untranslated-semantic-child".into());
-    assert!(work.enqueue_remote_deletes(&plan).is_err());
+    let report = work
+        .issue_namespace(
+            &plan,
+            &sync_core::SyncSnapshot {
+                local: vec![],
+                remote: vec![],
+            },
+        )
+        .unwrap();
+    assert_eq!(report.deferred.len(), 1);
+    assert!(report.inserted.is_empty());
     assert!(
         work.store
             .all_work(REMOTE_NAMESPACE_SCOPE)

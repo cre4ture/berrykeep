@@ -10,12 +10,29 @@ impl CfapiWork {
         let reservations = self.journal_protection()?;
         *self.inventory.lock().unwrap_or_else(|err| err.into_inner()) = inventory.clone();
         let protected_ids = self.protected_object_ids()?;
+        let deferred_paths = self.issuance_reserved_paths(
+            &plan
+                .actions
+                .iter()
+                .map(|action| action_path(action).to_owned())
+                .collect::<Vec<_>>(),
+        )?;
+        let deferred_ids = self.issuance_reserved_ids(
+            &plan
+                .actions
+                .iter()
+                .filter_map(|action| action_object_id(action).map(ToOwned::to_owned))
+                .collect::<Vec<_>>(),
+        )?;
         let plan = CfapiActionPlan {
             actions: self
                 .unfenced_actions(&plan.actions)?
                 .into_iter()
                 .filter(|action| {
                     !action_object_id(action).is_some_and(|id| protected_ids.contains(id))
+                        && !deferred_paths
+                            .contains(&namespace_issuance::index_path(action_path(action)))
+                        && !action_object_id(action).is_some_and(|id| deferred_ids.contains(id))
                         && !reservations
                             .unknown
                             .blocks(action_path(action), action_object_id(action))
@@ -98,6 +115,20 @@ impl CfapiWork {
             .map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner()))
             .collect::<Vec<_>>();
         let protected = self.protected_paths()?;
+        let deferred_paths = self.issuance_reserved_paths(
+            &work
+                .actions
+                .iter()
+                .map(|action| action_path(action).to_owned())
+                .collect::<Vec<_>>(),
+        )?;
+        let deferred_ids = self.issuance_reserved_ids(
+            &work
+                .actions
+                .iter()
+                .filter_map(|action| action_object_id(action).map(ToOwned::to_owned))
+                .collect::<Vec<_>>(),
+        )?;
         let mut protected_ids = self
             .local_intents()?
             .into_iter()
@@ -118,6 +149,8 @@ impl CfapiWork {
             .filter_map(|action| {
                 let path = action_path(action);
                 if is_protected(path, &protected)
+                    || deferred_paths.contains(&namespace_issuance::index_path(path))
+                    || action_object_id(action).is_some_and(|id| deferred_ids.contains(id))
                     || action_object_id(action).is_some_and(|id| protected_ids.contains(id))
                     || journal.unknown.blocks(path, action_object_id(action))
                 {

@@ -39,7 +39,7 @@ fn durable_anchor_same_revision_repeated_legs_rotate_occurrence_without_rewritin
             let state: (String, String) = db
                 .query_row(
                     "SELECT payload,progress FROM sync_work WHERE scope=?1 AND key=?2",
-                    rusqlite::params![REMOTE_MOVE_SCOPE, key],
+                    rusqlite::params![REMOTE_NAMESPACE_SCOPE, key],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .unwrap();
@@ -61,7 +61,7 @@ fn durable_anchor_same_revision_repeated_legs_rotate_occurrence_without_rewritin
         let actual: (String, String) = db
             .query_row(
                 "SELECT payload,progress FROM sync_work WHERE scope=?1 AND key=?2",
-                rusqlite::params![REMOTE_MOVE_SCOPE, key],
+                rusqlite::params![REMOTE_NAMESPACE_SCOPE, key],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
@@ -70,14 +70,17 @@ fn durable_anchor_same_revision_repeated_legs_rotate_occurrence_without_rewritin
             "accepted immutable occurrence/checkpoint must remain unchanged"
         );
     }
-    assert_eq!(work.store.status(REMOTE_MOVE_SCOPE).unwrap().completed, 4);
+    assert_eq!(
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().completed,
+        4
+    );
 }
 
 #[test]
 fn malformed_anchor_cannot_occupy_the_final_file_slot() {
     let (root, work, plan, snapshot, _) = super::recovery::fixture();
     work.enqueue_remote_file_moves(&plan, &snapshot).unwrap();
-    let mut row = work.store.work(REMOTE_MOVE_SCOPE).unwrap().remove(0);
+    let mut row = work.store.work(REMOTE_NAMESPACE_SCOPE).unwrap().remove(0);
     let mut job: FileMove = serde_json::from_value(row.payload.clone()).unwrap();
     let MoveRoute::Anchored { path, .. } = &job.route else {
         panic!("expected anchor")
@@ -89,11 +92,17 @@ fn malformed_anchor_cannot_occupy_the_final_file_slot() {
         unreachable!()
     };
     *target_path = path.clone();
-    row.payload = serde_json::to_value(job).unwrap();
+    let mut payload = serde_json::to_value(job).unwrap();
+    payload["operation"] = "Move".into();
+    payload["prerequisites"] = row.payload["prerequisites"].clone();
+    row.payload = payload;
     assert!(super::super::super::validate_payload(&row).is_err());
-    work.store.enqueue(REMOTE_MOVE_SCOPE, &[row]).unwrap();
+    work.store.enqueue(REMOTE_NAMESPACE_SCOPE, &[row]).unwrap();
     work.drain_remote_namespace().unwrap();
-    assert_eq!(work.store.status(REMOTE_MOVE_SCOPE).unwrap().conflicts, 1);
+    assert_eq!(
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().conflicts,
+        1
+    );
     assert!(!root.root_path.join(path).exists());
     assert!(root.root_path.join("cold").exists());
 }
@@ -168,10 +177,10 @@ fn durable_anchor_preserves_changed_source_target_origin_and_new_children() {
             );
         work.drain_remote_namespace().unwrap();
         assert_eq!(
-            work.store.status(REMOTE_MOVE_SCOPE).unwrap().conflicts,
+            work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().conflicts,
             1,
             "change={change}: {:?}",
-            work.store.conflict_details(REMOTE_MOVE_SCOPE).unwrap()
+            work.store.conflict_details(REMOTE_NAMESPACE_SCOPE).unwrap()
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         if change == "source-replaced" {
@@ -213,7 +222,10 @@ fn durable_anchor_fetch_and_sharing_retries_do_not_need_another_snapshot() {
     let registry = crate::namespace_fetches::NamespaceFetches::for_root(&root.root_path);
     let queued = registry.admit(original.physical_identity.1).unwrap();
     work.drain_remote_namespace().unwrap();
-    assert_eq!(work.store.status(REMOTE_MOVE_SCOPE).unwrap().pending, 1);
+    assert_eq!(
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().pending,
+        1
+    );
     drop(queued);
     super::super::make_retry_due(&work);
     let reader = std::fs::OpenOptions::new()
@@ -222,7 +234,10 @@ fn durable_anchor_fetch_and_sharing_retries_do_not_need_another_snapshot() {
         .open(root.root_path.join("cold"))
         .unwrap();
     work.drain_remote_namespace().unwrap();
-    assert_eq!(work.store.status(REMOTE_MOVE_SCOPE).unwrap().pending, 1);
+    assert_eq!(
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().pending,
+        1
+    );
     drop(reader);
     super::super::make_retry_due(&work);
     let writer = std::fs::OpenOptions::new()
@@ -232,15 +247,18 @@ fn durable_anchor_fetch_and_sharing_retries_do_not_need_another_snapshot() {
         .open(root.root_path.join("destination"))
         .unwrap();
     work.drain_remote_namespace().unwrap();
-    assert_eq!(work.store.status(REMOTE_MOVE_SCOPE).unwrap().pending, 1);
+    assert_eq!(
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().pending,
+        1
+    );
     drop(writer);
     super::super::make_retry_due(&work);
     work.drain_remote_namespace().unwrap();
     assert_eq!(
-        work.store.status(REMOTE_MOVE_SCOPE).unwrap().completed,
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().completed,
         1,
         "{:?}",
-        work.store.conflict_details(REMOTE_MOVE_SCOPE).unwrap()
+        work.store.conflict_details(REMOTE_NAMESPACE_SCOPE).unwrap()
     );
     assert_eq!(
         PhysicalSourceProof::capture(&root.root_path, "destination/B")
@@ -270,7 +288,10 @@ fn durable_anchor_recovery_keeps_independent_observation_after_physical_effects(
         .unwrap();
     let work = super::super::recovery::reopen(work);
     work.drain_remote_namespace().unwrap();
-    assert_eq!(work.store.status(REMOTE_MOVE_SCOPE).unwrap().conflicts, 1);
+    assert_eq!(
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().conflicts,
+        1
+    );
     assert_eq!(
         work.store
             .path_observations::<PriorPath>(BASELINE_SCOPE)

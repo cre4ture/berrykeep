@@ -42,7 +42,7 @@ fn reopen(work: CfapiWork) -> CfapiWork {
 fn stop_at(work: &CfapiWork, step: usize) -> (String, Option<(u32, u64)>) {
     let lease = work
         .store
-        .claim_next(REMOTE_MOVE_SCOPE, now_ms(), 120_000)
+        .claim_next(REMOTE_NAMESPACE_SCOPE, now_ms(), 120_000)
         .unwrap()
         .unwrap();
     let job: FileMove = serde_json::from_value(lease.work.payload.clone()).unwrap();
@@ -231,10 +231,10 @@ fn durable_projection_moves_cold_file_to_existing_parent_without_echo() {
         .physical_identity;
     work.drain_remote_namespace().unwrap();
     assert_eq!(
-        work.store.status(REMOTE_MOVE_SCOPE).unwrap().completed,
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().completed,
         1,
         "{:?}",
-        work.store.conflict_details(REMOTE_MOVE_SCOPE).unwrap()
+        work.store.conflict_details(REMOTE_NAMESPACE_SCOPE).unwrap()
     );
     assert!(!root.root_path.join("source/A").exists());
     let target = PhysicalSourceProof::capture(&work.root, "target/B")
@@ -282,7 +282,7 @@ fn durable_projection_ready_and_published_receipts_never_clear_new_dirty_state()
         let work = reopen(work);
         work.drain_remote_namespace().unwrap();
         assert_eq!(
-            work.store.status(REMOTE_MOVE_SCOPE).unwrap().conflicts,
+            work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().conflicts,
             1,
             "step{step}"
         );
@@ -304,10 +304,10 @@ fn durable_projection_replays_creation_binding_publication_and_cleanup_receipts(
         let work = reopen(work);
         work.drain_remote_namespace().unwrap();
         assert_eq!(
-            work.store.status(REMOTE_MOVE_SCOPE).unwrap().completed,
+            work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().completed,
             1,
             "step{step}: {:?}",
-            work.store.conflict_details(REMOTE_MOVE_SCOPE).unwrap()
+            work.store.conflict_details(REMOTE_NAMESPACE_SCOPE).unwrap()
         );
         let proof = PhysicalSourceProof::capture(&work.root, "target/B")
             .unwrap()
@@ -339,7 +339,7 @@ fn durable_projection_missing_creation_or_cleanup_receipt_keeps_visible_ambiguit
         let work = reopen(work);
         work.drain_remote_namespace().unwrap();
         assert_eq!(
-            work.store.status(REMOTE_MOVE_SCOPE).unwrap().conflicts,
+            work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().conflicts,
             1,
             "step{step}"
         );
@@ -358,7 +358,7 @@ fn durable_projection_preserves_source_target_and_stage_replacements() {
     for variant in 0..5 {
         let (root, work) = fixture();
         let stage = if variant == 0 {
-            work.store.work(REMOTE_MOVE_SCOPE).unwrap()[0].payload["route"]["Projection"]["path"]
+            work.store.work(REMOTE_NAMESPACE_SCOPE).unwrap()[0].payload["route"]["Projection"]["path"]
                 .as_str()
                 .unwrap()
                 .to_owned()
@@ -396,7 +396,7 @@ fn durable_projection_preserves_source_target_and_stage_replacements() {
         let work = reopen(work);
         work.drain_remote_namespace().unwrap();
         assert_eq!(
-            work.store.status(REMOTE_MOVE_SCOPE).unwrap().conflicts,
+            work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().conflicts,
             1,
             "variant{variant}"
         );
@@ -414,7 +414,7 @@ fn durable_projection_preserves_source_target_and_stage_replacements() {
 fn durable_projection_stage_nonce_and_frozen_physical_identity_are_independent_proofs() {
     let (root, work) = fixture();
     let (path, physical) = stop_at(&work, 3);
-    let row = work.store.work(REMOTE_MOVE_SCOPE).unwrap().remove(0);
+    let row = work.store.work(REMOTE_NAMESPACE_SCOPE).unwrap().remove(0);
     let job: FileMove = serde_json::from_value(row.payload).unwrap();
     let MoveRoute::Projection { nonce, .. } = job.route else {
         panic!("projection")
@@ -437,7 +437,10 @@ fn durable_projection_stage_nonce_and_frozen_physical_identity_are_independent_p
     drop(replacement);
     let work = reopen(work);
     work.drain_remote_namespace().unwrap();
-    assert_eq!(work.store.status(REMOTE_MOVE_SCOPE).unwrap().conflicts, 1);
+    assert_eq!(
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().conflicts,
+        1
+    );
     assert!(root.root_path.join("source/A").exists());
     assert!(root.root_path.join("user-stage").exists());
     assert!(!root.root_path.join("target/B").exists());
@@ -482,9 +485,9 @@ fn durable_projection_moved_ordinary_stage_cannot_be_echoed_as_an_upload() {
     );
     assert_eq!(inner.0.load(Ordering::SeqCst), 0);
     // Even a damaged current envelope retains its moved EA reservation.
-    let mut row = work.store.work(REMOTE_MOVE_SCOPE).unwrap().remove(0);
+    let mut row = work.store.work(REMOTE_NAMESPACE_SCOPE).unwrap().remove(0);
     row.payload = serde_json::json!({"unsupported":true});
-    work.store.enqueue(REMOTE_MOVE_SCOPE, &[row]).unwrap();
+    work.store.enqueue(REMOTE_NAMESPACE_SCOPE, &[row]).unwrap();
     assert!(
         uploader
             .upload_reader("moved-stage", &mut std::io::Cursor::new(b""), 0)
@@ -533,7 +536,10 @@ fn durable_projection_both_fetch_admissions_gate_effects_and_retry_without_snaps
     let registry = crate::namespace_fetches::NamespaceFetches::for_root(&work.root);
     let queued_target = registry.admit(physical.unwrap().1).unwrap();
     work.drain_remote_namespace().unwrap();
-    assert_eq!(work.store.status(REMOTE_MOVE_SCOPE).unwrap().pending, 1);
+    assert_eq!(
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().pending,
+        1
+    );
     assert!(
         PhysicalSourceProof::capture(&work.root, &stage)
             .unwrap()
@@ -543,7 +549,10 @@ fn durable_projection_both_fetch_admissions_gate_effects_and_retry_without_snaps
     drop(queued_target);
     super::make_retry_due(&work);
     work.drain_remote_namespace().unwrap();
-    assert_eq!(work.store.status(REMOTE_MOVE_SCOPE).unwrap().completed, 1);
+    assert_eq!(
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().completed,
+        1
+    );
     assert!(
         !work.projection_reserves_upload("target/B").unwrap(),
         "completed owner does not reserve future local edits"
@@ -563,7 +572,7 @@ fn durable_projection_moved_stage_is_not_recreated_when_publication_is_unproven(
         let work = reopen(work);
         work.drain_remote_namespace().unwrap();
         assert_eq!(
-            work.store.status(REMOTE_MOVE_SCOPE).unwrap().conflicts,
+            work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().conflicts,
             1,
             "step{step}"
         );
@@ -582,7 +591,7 @@ fn durable_projection_cleanup_receipt_retains_reappeared_or_moved_source_provena
         if moved {
             let lease = work
                 .store
-                .claim_next(REMOTE_MOVE_SCOPE, now_ms() + 300_000, 120_000)
+                .claim_next(REMOTE_NAMESPACE_SCOPE, now_ms() + 300_000, 120_000)
                 .unwrap()
                 .unwrap();
             let job: FileMove = serde_json::from_value(lease.work.payload.clone()).unwrap();
@@ -603,7 +612,10 @@ fn durable_projection_cleanup_receipt_retains_reappeared_or_moved_source_provena
         }
         let work = reopen(work);
         work.drain_remote_namespace().unwrap();
-        assert_eq!(work.store.status(REMOTE_MOVE_SCOPE).unwrap().conflicts, 1);
+        assert_eq!(
+            work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().conflicts,
+            1
+        );
         assert!(work.prior().contains_key("source/A"));
         assert!(root.root_path.join("target/B").exists());
         if moved {

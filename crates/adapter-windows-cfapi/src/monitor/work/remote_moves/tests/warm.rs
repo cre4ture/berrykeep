@@ -43,10 +43,10 @@ fn durable_same_parent_warm_move_preserves_resident_inode_for_equal_r1_r2_conten
             work.enqueue_remote_file_moves(&plan, &snapshot).unwrap();
             work.drain_remote_namespace().unwrap();
             assert_eq!(
-                work.store.status(REMOTE_MOVE_SCOPE).unwrap().completed,
+                work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().completed,
                 1,
                 "{:?}",
-                work.store.conflict_details(REMOTE_MOVE_SCOPE).unwrap()
+                work.store.conflict_details(REMOTE_NAMESPACE_SCOPE).unwrap()
             );
             let after = PhysicalSourceProof::capture(&root.root_path, target)
                 .unwrap()
@@ -132,7 +132,10 @@ fn durable_warm_move_preserves_always_full_without_changing_unpinned_policy() {
     assert_dehydration_disallowed(&source, "cold");
     work.enqueue_remote_file_moves(&plan, &snapshot).unwrap();
     work.drain_remote_namespace().unwrap();
-    assert_eq!(work.store.status(REMOTE_MOVE_SCOPE).unwrap().completed, 1);
+    assert_eq!(
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().completed,
+        1
+    );
     assert_dehydration_disallowed(&root.root_path.join("B"), "B");
 }
 
@@ -151,8 +154,15 @@ fn durable_warm_move_rejects_changed_missing_or_wrong_size_target_before_effect(
             "size" => snapshot.remote[0].size_bytes = Some(16384),
             _ => unreachable!(),
         }
-        assert!(work.enqueue_remote_file_moves(&plan, &snapshot).is_err());
-        assert!(work.store.all_work(REMOTE_MOVE_SCOPE).unwrap().is_empty());
+        let report = work.issue_namespace(&plan, &snapshot).unwrap();
+        assert_eq!(report.deferred.len(), 1);
+        assert!(report.inserted.is_empty());
+        assert!(
+            work.store
+                .all_work(REMOTE_NAMESPACE_SCOPE)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             PhysicalSourceProof::capture(&root.root_path, "cold")
                 .unwrap()
@@ -172,10 +182,10 @@ fn durable_warm_move_replays_receipted_cache_preserving_boundaries() {
         let work = super::recovery::reopen(work);
         work.drain_remote_namespace().unwrap();
         assert_eq!(
-            work.store.status(REMOTE_MOVE_SCOPE).unwrap().completed,
+            work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().completed,
             1,
             "step={step}: {:?}",
-            work.store.conflict_details(REMOTE_MOVE_SCOPE).unwrap()
+            work.store.conflict_details(REMOTE_NAMESPACE_SCOPE).unwrap()
         );
         let target = PhysicalSourceProof::capture(&root.root_path, "B")
             .unwrap()
@@ -232,10 +242,10 @@ fn durable_warm_move_uses_fresh_empty_cache_without_stranding_own_rename() {
             );
         work.drain_remote_namespace().unwrap();
         assert_eq!(
-            work.store.status(REMOTE_MOVE_SCOPE).unwrap().completed,
+            work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().completed,
             1,
             "after_rename={after_rename}: {:?}",
-            work.store.conflict_details(REMOTE_MOVE_SCOPE).unwrap()
+            work.store.conflict_details(REMOTE_NAMESPACE_SCOPE).unwrap()
         );
         let target = PhysicalSourceProof::capture(&root.root_path, "B")
             .unwrap()
@@ -280,7 +290,10 @@ fn durable_warm_move_preserves_changed_source_certificate_before_rename_even_whe
             crate::cfapi::cf_set_in_sync_metadata_only(&path).unwrap();
         }
         work.drain_remote_namespace().unwrap();
-        assert_eq!(work.store.status(REMOTE_MOVE_SCOPE).unwrap().conflicts, 1);
+        assert_eq!(
+            work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().conflicts,
+            1
+        );
         assert!(path.exists());
         assert!(!root.root_path.join("B").exists());
         let db = rusqlite::Connection::open_with_flags(
@@ -291,7 +304,7 @@ fn durable_warm_move_preserves_changed_source_certificate_before_rename_even_whe
         let progress: Option<String> = db
             .query_row(
                 "SELECT progress FROM sync_work WHERE scope=?1",
-                [REMOTE_MOVE_SCOPE],
+                [REMOTE_NAMESPACE_SCOPE],
                 |row| row.get(0),
             )
             .unwrap();
@@ -334,7 +347,7 @@ fn durable_warm_move_preserves_ambiguous_or_independently_changed_receipt_target
         let work = super::recovery::reopen(work);
         work.drain_remote_namespace().unwrap();
         assert_eq!(
-            work.store.status(REMOTE_MOVE_SCOPE).unwrap().conflicts,
+            work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().conflicts,
             1,
             "{change}"
         );
@@ -387,7 +400,7 @@ fn durable_warm_move_same_revision_occurrences_remain_distinct_across_three_legs
         );
         work.drain_remote_namespace().unwrap();
         assert_eq!(
-            work.store.status(REMOTE_MOVE_SCOPE).unwrap().completed,
+            work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().completed,
             leg as u64 + 1
         );
         let current = PhysicalSourceProof::capture(&root.root_path, to)
@@ -414,7 +427,7 @@ fn durable_warm_move_same_revision_occurrences_remain_distinct_across_three_legs
             let retained: (String, String) = db
                 .query_row(
                     "SELECT payload,progress FROM sync_work WHERE scope=?1 AND key=?2",
-                    rusqlite::params![REMOTE_MOVE_SCOPE, key],
+                    rusqlite::params![REMOTE_NAMESPACE_SCOPE, key],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .unwrap();
@@ -423,7 +436,7 @@ fn durable_warm_move_same_revision_occurrences_remain_distinct_across_three_legs
             first = Some(
                 db.query_row(
                     "SELECT key,payload,progress FROM sync_work WHERE scope=?1",
-                    [REMOTE_MOVE_SCOPE],
+                    [REMOTE_NAMESPACE_SCOPE],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .unwrap(),

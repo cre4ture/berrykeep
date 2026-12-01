@@ -510,3 +510,95 @@ fn durable_warm_delete_preserves_partial_and_dirty_without_fetching_missing_rang
         );
     }
 }
+
+#[test]
+fn actual_warm_delete_does_not_block_an_unrelated_receipted_upload() {
+    struct Upload;
+    impl Uploader for Upload {
+        fn upload_reader(
+            &self,
+            _: &str,
+            _: &mut dyn std::io::Read,
+            _: u64,
+        ) -> Result<crate::runtime::UploadReceipt> {
+            Ok(crate::runtime::UploadReceipt {
+                object_id: Some("object-unrelated".into()),
+                remote_version: Some("r1".into()),
+                in_sync_content_fingerprint: None,
+            })
+        }
+    }
+    for independent_change in [false, true] {
+        let (root, work, plan, _) = warm_fixture_size("warm-drain-unrelated-writer", 8193);
+        work.enqueue_remote_deletes(&plan).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        crate::placeholder_metadata::NamespacePathGuard::before_warm_read_once(
+            &root.root_path,
+            "cold",
+            move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+            },
+        );
+        let worker = work.clone();
+        let drain = std::thread::spawn(move || worker.drain_remote_namespace());
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let uploader = JournaledUploader {
+            work: work.clone(),
+            inner: Arc::new(Upload),
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let upload = std::thread::spawn(move || {
+            let result =
+                uploader.upload_reader_for_object("unrelated", None, None, &mut &b"x"[..], 1);
+            done_tx.send(result.is_ok()).unwrap();
+            result
+        });
+        let completed = done_rx.recv_timeout(Duration::from_secs(2));
+        let newer = PriorPath {
+            is_dir: false,
+            object_id: Some("independent-source".into()),
+            revision: Some("r2".into()),
+        };
+        if independent_change {
+            WorkStore::open(work.store.path())
+                .unwrap()
+                .observe_paths(BASELINE_SCOPE, &[("cold".into(), newer.clone())], &[])
+                .unwrap();
+        }
+        release_tx.send(()).unwrap();
+        drain.join().unwrap().unwrap();
+        upload.join().unwrap().unwrap();
+        assert_eq!(
+            completed,
+            Ok(true),
+            "unrelated real uploader must publish before the paused source hash resumes"
+        );
+        assert_eq!(
+            work.prior()["unrelated"].object_id.as_deref(),
+            Some("object-unrelated")
+        );
+        assert_eq!(
+            work.store
+                .path_observations::<PriorPath>(BASELINE_SCOPE)
+                .unwrap()["unrelated"],
+            work.prior()["unrelated"]
+        );
+        assert!(!root.root_path.join("cold").exists());
+        if independent_change {
+            assert_eq!(work.prior()["cold"], newer);
+            assert_eq!(
+                work.store
+                    .path_observations::<PriorPath>(BASELINE_SCOPE)
+                    .unwrap()["cold"],
+                newer
+            );
+            assert_eq!(
+                work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().conflicts,
+                1
+            );
+            no_fence(&work);
+        }
+    }
+}

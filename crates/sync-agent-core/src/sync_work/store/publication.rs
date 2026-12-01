@@ -35,15 +35,7 @@ impl WorkStore {
         now: i64,
         changes: &[ObservationChange],
     ) -> Result<PublicationOutcome> {
-        let mut selected = BTreeSet::new();
-        for change in changes {
-            anyhow::ensure!(
-                selected.insert((&change.scope, &change.key)),
-                "duplicate observation publication key: {}/{}",
-                change.scope,
-                change.key
-            );
-        }
+        validate_changes(changes)?;
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let owned: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sync_work w JOIN sync_work_resources a ON a.resource=w.resource
@@ -52,37 +44,8 @@ impl WorkStore {
         if !owned {
             return Ok(PublicationOutcome::SupersededLease);
         }
-        for change in changes {
-            let current: Option<String> = tx
-                .query_row(
-                    "SELECT payload FROM sync_path_observations WHERE scope=?1 AND path=?2",
-                    params![change.scope, change.key],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let current = current
-                .map(|payload| serde_json::from_str::<Value>(&payload))
-                .transpose()?;
-            if current != change.expected {
-                return Ok(PublicationOutcome::ObservationChanged {
-                    scope: change.scope.clone(),
-                    key: change.key.clone(),
-                });
-            }
-        }
-        for change in changes {
-            match &change.value {
-                Some(value) => {
-                    tx.execute("INSERT INTO sync_path_observations(scope,path,payload) VALUES(?1,?2,?3)
-                    ON CONFLICT(scope,path) DO UPDATE SET payload=excluded.payload WHERE payload<>excluded.payload", params![change.scope,change.key,serde_json::to_string(value)?])?;
-                }
-                None => {
-                    tx.execute(
-                        "DELETE FROM sync_path_observations WHERE scope=?1 AND path=?2",
-                        params![change.scope, change.key],
-                    )?;
-                }
-            }
+        if let Some((scope, key)) = publish_in_transaction(&tx, changes)? {
+            return Ok(PublicationOutcome::ObservationChanged { scope, key });
         }
         anyhow::ensure!(
             finish_in_transaction(&tx, lease, WorkResult::Complete, now, false)?,
@@ -90,6 +53,21 @@ impl WorkStore {
         );
         tx.commit()?;
         Ok(PublicationOutcome::Applied)
+    }
+
+    /// Atomically CAS observation-only context across scopes without changing
+    /// any work state. A false result publishes nothing; callers must re-read
+    /// selected context before retrying. Duplicate keys and SQL/JSON errors roll
+    /// back the complete publication. This does not authorize a filesystem effect.
+    pub fn publish_observations(&self, changes: &[ObservationChange]) -> Result<bool> {
+        validate_changes(changes)?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if publish_in_transaction(&tx, changes)?.is_some() {
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Run with the ordinary executor heartbeat. Only Complete may carry deltas;
@@ -126,4 +104,53 @@ impl WorkStore {
             Ok((result, outcome))
         })
     }
+}
+
+fn validate_changes(changes: &[ObservationChange]) -> Result<()> {
+    let mut selected = BTreeSet::new();
+    for change in changes {
+        anyhow::ensure!(
+            selected.insert((&change.scope, &change.key)),
+            "duplicate observation publication key: {}/{}",
+            change.scope,
+            change.key
+        );
+    }
+    Ok(())
+}
+
+fn publish_in_transaction(
+    tx: &rusqlite::Transaction<'_>,
+    changes: &[ObservationChange],
+) -> Result<Option<(String, String)>> {
+    for change in changes {
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT payload FROM sync_path_observations WHERE scope=?1 AND path=?2",
+                params![change.scope, change.key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let current = current
+            .map(|payload| serde_json::from_str::<Value>(&payload))
+            .transpose()?;
+        if current != change.expected {
+            return Ok(Some((change.scope.clone(), change.key.clone())));
+        }
+    }
+    for change in changes {
+        match &change.value {
+            Some(value) => {
+                tx.execute("INSERT INTO sync_path_observations(scope,path,payload) VALUES(?1,?2,?3)
+                    ON CONFLICT(scope,path) DO UPDATE SET payload=excluded.payload WHERE payload<>excluded.payload", params![change.scope,change.key,serde_json::to_string(value)?])?;
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM sync_path_observations WHERE scope=?1 AND path=?2",
+                    params![change.scope, change.key],
+                )?;
+            }
+        }
+    }
+    Ok(None)
 }

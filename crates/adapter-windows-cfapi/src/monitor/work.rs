@@ -6,9 +6,9 @@ mod journal;
 use baseline::NamespaceBaseline;
 mod materialization;
 mod namespace;
+pub(super) mod namespace_issuance;
 mod remote_moves;
 mod remote_namespace;
-use remote_moves::REMOTE_MOVE_SCOPE;
 use remote_namespace::REMOTE_NAMESPACE_SCOPE;
 #[cfg(test)]
 mod tests;
@@ -128,7 +128,6 @@ impl CfapiWork {
             RECEIPT_SCOPE,
             RESOLUTION_SCOPE,
             REMOTE_NAMESPACE_SCOPE,
-            REMOTE_MOVE_SCOPE,
             MATERIALIZATION_SCOPE,
         ]
         .into_iter()
@@ -148,7 +147,6 @@ impl CfapiWork {
             RECEIPT_SCOPE,
             RESOLUTION_SCOPE,
             REMOTE_NAMESPACE_SCOPE,
-            REMOTE_MOVE_SCOPE,
         ] {
             let status = self.store.status(scope)?;
             result.pending += status.pending;
@@ -156,6 +154,7 @@ impl CfapiWork {
             result.conflicts += status.conflicts;
             result.completed += status.completed;
         }
+        result.conflicts += self.namespace_issuance_count()?;
         Ok(result)
     }
 
@@ -167,7 +166,7 @@ impl CfapiWork {
     ) -> Result<Self> {
         let baseline: HashMap<String, PriorPath> = store.path_observations(BASELINE_SCOPE)?;
         let inventory = crate::placeholder_metadata::local_placeholder_paths_by_object_id(&root);
-        Ok(Self {
+        let work = Self {
             store,
             root,
             provider,
@@ -177,7 +176,9 @@ impl CfapiWork {
             wake: Arc::default(),
             reported_materialization_conflicts: Arc::default(),
             schema_cache: Arc::default(),
-        })
+        };
+        work.rebuild_issuance_index()?;
+        Ok(work)
     }
 
     pub(super) fn prior(&self) -> HashMap<String, PriorPath> {
@@ -194,8 +195,36 @@ impl CfapiWork {
     ) -> Result<()> {
         let unknown = self.journal_protection()?.unknown;
         let origin = self.remote_namespace_protection()?;
+        let deferred = self.issuance_reserved_paths(
+            &previous
+                .keys()
+                .chain(current.keys())
+                .cloned()
+                .collect::<Vec<_>>(),
+        )?;
+        let deferred_ids = self.issuance_reserved_ids(
+            &previous
+                .values()
+                .chain(current.values())
+                .filter_map(|prior| prior.object_id.clone())
+                .collect::<Vec<_>>(),
+        )?;
         let reserved = |path: &str| {
-            origin.unknown
+            if previous
+                .get(path)
+                .into_iter()
+                .chain(current.get(path))
+                .any(|prior| {
+                    prior
+                        .object_id
+                        .as_ref()
+                        .is_some_and(|id| deferred_ids.contains(id))
+                })
+            {
+                return true;
+            }
+            deferred.contains(&namespace_issuance::index_path(path))
+                || origin.unknown
                 || origin
                     .paths
                     .iter()

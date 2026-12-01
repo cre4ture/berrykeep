@@ -59,6 +59,13 @@ impl CfapiWork {
                 "unsupported journal reservation protects this reviewed namespace choice".into(),
             ));
         }
+        for path in intent.paths() {
+            if self.issuance_blocks(path, Some(intent.object_id()))? {
+                return Ok(WorkResult::Retry(
+                    "deferred remote namespace reservation protects this choice".into(),
+                ));
+            }
+        }
         if !self.is_current_review(LOCAL_SCOPE, &request.reviewed)? {
             return Ok(WorkResult::Complete);
         }

@@ -20,7 +20,7 @@ pub(super) fn fixture() -> (
 pub(super) fn stop_at(work: &CfapiWork, step: usize) -> String {
     let lease = work
         .store
-        .claim_next(REMOTE_MOVE_SCOPE, now_ms(), 120_000)
+        .claim_next(REMOTE_NAMESPACE_SCOPE, now_ms(), 120_000)
         .unwrap()
         .unwrap();
     let job: FileMove = serde_json::from_value(lease.work.payload.clone()).unwrap();
@@ -138,10 +138,10 @@ fn durable_warm_anchored_move_replays_positive_receipts_before_local_inference()
             );
         work.drain_remote_namespace().unwrap();
         assert_eq!(
-            work.store.status(REMOTE_MOVE_SCOPE).unwrap().completed,
+            work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().completed,
             1,
             "step={step}: {:?}",
-            work.store.conflict_details(REMOTE_MOVE_SCOPE).unwrap()
+            work.store.conflict_details(REMOTE_NAMESPACE_SCOPE).unwrap()
         );
         assert!(!root.root_path.join(anchor).exists());
         assert!(!root.root_path.join("cold").exists());
@@ -177,7 +177,7 @@ fn durable_warm_anchored_move_retains_missing_positive_receipt_ambiguity() {
         let work = super::super::super::tests::recovery::reopen(work);
         work.drain_remote_namespace().unwrap();
         assert_eq!(
-            work.store.status(REMOTE_MOVE_SCOPE).unwrap().conflicts,
+            work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().conflicts,
             1,
             "step={step}"
         );

@@ -1,7 +1,7 @@
 use super::*;
 use crate::placeholder_metadata::source_proof::SourceInventory;
 
-type RecoveryInventory =
+pub(in crate::monitor::work) type RecoveryInventory =
     std::rc::Rc<std::cell::OnceCell<std::result::Result<SourceInventory, String>>>;
 #[derive(Default)]
 pub(super) struct MoveHolds {
@@ -29,110 +29,96 @@ fn value<T: Serialize>(v: T) -> EffectResult<serde_json::Value> {
 }
 
 impl CfapiWork {
-    pub(in crate::monitor::work) fn drain_remote_file_moves(&self) -> Result<()> {
-        let recovery = RecoveryInventory::default();
-        for _ in 0..64 {
-            let Some(lease) = self
-                .store
-                .claim_next(REMOTE_MOVE_SCOPE, now_ms(), 120_000)?
-            else {
-                break;
-            };
-            // Hints route locks only; all authority is decoded under execute.
-            let source_path = lease.work.payload["effect"]["source"]["relative_path"]
-                .as_str()
-                .unwrap_or("");
-            let target_path = lease.work.payload["target"]["path"].as_str().unwrap_or("");
-            let mut paths = vec![self.root.join(source_path), self.root.join(target_path)];
-            if let Some(stage) = lease.work.payload["route"]["Projection"]["path"].as_str() {
-                paths.push(self.root.join(stage));
-            }
-            if let Some(anchor) = lease.work.payload["route"]["Anchored"]["path"].as_str() {
-                paths.push(self.root.join(anchor));
-            }
-            let gates = crate::path_operations::gates(paths);
-            let _paths = gates
-                .iter()
-                .map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner()))
-                .collect::<Vec<_>>();
-            let protection = self.journal_protection()?;
-            let fetches = crate::namespace_fetches::NamespaceFetches::for_root(&self.root);
-            let exclusion = lease.work.payload["effect"]["source"]["physical_identity"][1]
-                .as_u64()
-                .and_then(|id| fetches.exclude(id));
-            // Retain source capability AND FETCH exclusion until observations
-            // and both RAM views have been published. Never overlap RAM locks.
-            let held = std::cell::RefCell::new(MoveHolds {
-                same_parent: None,
-                projection: None,
-                anchor: None,
-                recovery: recovery.clone(),
-            });
-            let accepted = std::cell::RefCell::new(None);
-            let (result, publication) =
-                self.store.execute_with_observations(&lease, || {
-                    match self.apply_remote_file_move(
-                        &lease,
-                        &protection,
-                        exclusion.is_some(),
-                        &held,
-                    ) {
-                        Ok((changes, placement)) => {
-                            *accepted.borrow_mut() = Some(placement);
-                            (WorkResult::Complete, changes)
-                        }
-                        Err(NamespacePathError::Conflict(reason)) => {
-                            (WorkResult::Conflict(reason), vec![])
-                        }
-                        Err(NamespacePathError::Retry(error)) => {
-                            (WorkResult::Retry(format!("{error:#}")), vec![])
-                        }
-                    }
-                })?;
-            if matches!(publication, PublicationOutcome::ObservationChanged { .. }) {
-                self.store.finish(
-                    &lease,
-                    WorkResult::Conflict(
-                        "independent placement observation changed; moved file retained for review"
-                            .into(),
-                    ),
-                    now_ms(),
-                )?;
-            }
-            if publication == PublicationOutcome::Applied && matches!(result, WorkResult::Complete)
-            {
-                let accepted = accepted
-                    .into_inner()
-                    .expect("successful effect supplies RAM publication");
-                {
-                    let mut baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
-                    baseline.remove(&accepted.source);
-                    baseline.insert(accepted.target.clone(), accepted.prior);
-                }
-                let mut inventory = self.inventory.lock().unwrap_or_else(|e| e.into_inner());
-                let paths = inventory.entry(accepted.object_id).or_default();
-                paths.remove(&accepted.source);
-                paths.insert(accepted.target);
-            } else if (publication == PublicationOutcome::Applied
-                && matches!(result, WorkResult::Conflict(_)))
-                || matches!(publication, PublicationOutcome::ObservationChanged { .. })
-            {
-                // The DB remains authority even when another observation won CAS.
-                let keys = [source_path.to_owned(), target_path.to_owned()];
-                let current = self
-                    .store
-                    .path_observations_for_keys::<PriorPath>(BASELINE_SCOPE, &keys)?;
-                {
-                    let mut baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
-                    for key in &keys {
-                        baseline.remove(key);
-                    }
-                    baseline.extend(current);
-                }
-            }
-            drop(held);
-            drop(exclusion);
+    pub(in crate::monitor::work) fn execute_remote_file_move_lease(
+        &self,
+        lease: WorkLease,
+        recovery: RecoveryInventory,
+    ) -> Result<()> {
+        // Hints route locks only; all authority is decoded under execute.
+        let source_path = lease.work.payload["effect"]["source"]["relative_path"]
+            .as_str()
+            .unwrap_or("");
+        let target_path = lease.work.payload["target"]["path"].as_str().unwrap_or("");
+        let mut paths = vec![self.root.join(source_path), self.root.join(target_path)];
+        if let Some(stage) = lease.work.payload["route"]["Projection"]["path"].as_str() {
+            paths.push(self.root.join(stage));
         }
+        if let Some(anchor) = lease.work.payload["route"]["Anchored"]["path"].as_str() {
+            paths.push(self.root.join(anchor));
+        }
+        let gates = crate::path_operations::gates(paths);
+        let _paths = gates
+            .iter()
+            .map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect::<Vec<_>>();
+        let protection = self.journal_protection()?;
+        let fetches = crate::namespace_fetches::NamespaceFetches::for_root(&self.root);
+        let exclusion = lease.work.payload["effect"]["source"]["physical_identity"][1]
+            .as_u64()
+            .and_then(|id| fetches.exclude(id));
+        // Retain source capability AND FETCH exclusion until observations
+        // and both RAM views have been published. Never overlap RAM locks.
+        let held = std::cell::RefCell::new(MoveHolds {
+            same_parent: None,
+            projection: None,
+            anchor: None,
+            recovery: recovery.clone(),
+        });
+        let accepted = std::cell::RefCell::new(None);
+        let (result, publication) = self.store.execute_with_observations(&lease, || match self
+            .apply_remote_file_move(&lease, &protection, exclusion.is_some(), &held)
+        {
+            Ok((changes, placement)) => {
+                *accepted.borrow_mut() = Some(placement);
+                (WorkResult::Complete, changes)
+            }
+            Err(NamespacePathError::Conflict(reason)) => (WorkResult::Conflict(reason), vec![]),
+            Err(NamespacePathError::Retry(error)) => {
+                (WorkResult::Retry(format!("{error:#}")), vec![])
+            }
+        })?;
+        if matches!(publication, PublicationOutcome::ObservationChanged { .. }) {
+            self.store.finish(
+                &lease,
+                WorkResult::Conflict(
+                    "independent placement observation changed; moved file retained for review"
+                        .into(),
+                ),
+                now_ms(),
+            )?;
+        }
+        if publication == PublicationOutcome::Applied && matches!(result, WorkResult::Complete) {
+            let accepted = accepted
+                .into_inner()
+                .expect("successful effect supplies RAM publication");
+            {
+                let mut baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
+                baseline.remove(&accepted.source);
+                baseline.insert(accepted.target.clone(), accepted.prior);
+            }
+            let mut inventory = self.inventory.lock().unwrap_or_else(|e| e.into_inner());
+            let paths = inventory.entry(accepted.object_id).or_default();
+            paths.remove(&accepted.source);
+            paths.insert(accepted.target);
+        } else if (publication == PublicationOutcome::Applied
+            && matches!(result, WorkResult::Conflict(_)))
+            || matches!(publication, PublicationOutcome::ObservationChanged { .. })
+        {
+            // The DB remains authority even when another observation won CAS.
+            let keys = [source_path.to_owned(), target_path.to_owned()];
+            let current = self
+                .store
+                .path_observations_for_keys::<PriorPath>(BASELINE_SCOPE, &keys)?;
+            {
+                let mut baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
+                for key in &keys {
+                    baseline.remove(key);
+                }
+                baseline.extend(current);
+            }
+        }
+        drop(held);
+        drop(exclusion);
         Ok(())
     }
 
@@ -143,8 +129,11 @@ impl CfapiWork {
         fetch_excluded: bool,
         held: &std::cell::RefCell<MoveHolds>,
     ) -> EffectResult<(Vec<ObservationChange>, AcceptedMove)> {
-        let job: FileMove = journal::decode(&lease.work)
-            .map_err(|e| conflict(format!("invalid durable move payload: {e:#}")))?;
+        let envelope = journal::decode::<namespace_issuance::NamespaceJob>(&lease.work)
+            .map_err(|e| conflict(format!("invalid durable namespace payload: {e:#}")))?;
+        let namespace_issuance::Operation::Move(job) = envelope.operation else {
+            return Err(conflict("namespace operation is not a move"));
+        };
         let source = &job.effect.source;
         let id = source.object_id.as_deref().expect("validated ID");
         let target = &job.target;

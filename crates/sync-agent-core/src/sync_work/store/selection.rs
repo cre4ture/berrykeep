@@ -11,6 +11,8 @@ const OBSERVATIONS_SQL: &str = "SELECT p.path,p.payload
     FROM json_each(?2) requested CROSS JOIN sync_path_observations p
     WHERE p.scope=?1 AND p.path=requested.value";
 
+const RELATED_OBSERVATIONS_SQL: &str = "WITH requested AS (SELECT json_extract(value,'$.path') path,json_extract(value,'$.ancestors') ancestors FROM json_each(?2)) SELECT r.path FROM requested r WHERE r.path='' OR EXISTS(SELECT 1 FROM json_each(r.ancestors) a CROSS JOIN sync_path_observations p ON p.scope=?1 AND p.path=a.value) OR EXISTS(SELECT 1 FROM sync_path_observations p WHERE p.scope=?1 AND p.path>=r.path||'/' AND p.path<r.path||'0')";
+
 fn selected_json(keys: &[String]) -> Result<String> {
     Ok(serde_json::to_string(
         &keys.iter().collect::<BTreeSet<_>>(),
@@ -18,6 +20,66 @@ fn selected_json(keys: &[String]) -> Result<String> {
 }
 
 impl WorkStore {
+    /// Count observation records without decoding their opaque payloads.
+    pub fn path_observation_count(&self, scope: &str) -> Result<u64> {
+        Ok(self.lock()?.query_row(
+            "SELECT COUNT(*) FROM sync_path_observations WHERE scope=?1",
+            [scope],
+            |row| row.get(0),
+        )?)
+    }
+    /// Find requested literal slash paths related to an indexed observation key.
+    /// Callers normalize case themselves. Empty observed key reserves the root.
+    /// No observation payload or unrelated subtree is deserialized.
+    pub fn related_observation_paths(
+        &self,
+        scope: &str,
+        paths: &[String],
+    ) -> Result<BTreeSet<String>> {
+        if paths.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let paths = paths
+            .iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let connection = self.lock()?;
+        if !connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sync_path_observations WHERE scope=?1 LIMIT 1)",
+            [scope],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(BTreeSet::new());
+        }
+        let mut result = BTreeSet::new();
+        let mut query = connection.prepare(RELATED_OBSERVATIONS_SQL)?;
+        for chunk in paths.chunks(256) {
+            let values = chunk
+                .iter()
+                .map(|path| {
+                    let mut ancestors = vec![String::new()];
+                    let mut prefix = String::new();
+                    for part in path.split('/') {
+                        if !prefix.is_empty() {
+                            prefix.push('/');
+                        }
+                        prefix.push_str(part);
+                        ancestors.push(prefix.clone());
+                    }
+                    serde_json::json!({"path":path,"ancestors":ancestors})
+                })
+                .collect::<Vec<_>>();
+            result.extend(
+                query
+                    .query_map(params![scope, serde_json::to_string(&values)?], |row| {
+                        row.get::<_, String>(0)
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+            );
+        }
+        Ok(result)
+    }
     /// Retain selected opaque contracts without rearming them or changing progress.
     /// A concurrent contract replacement fails the entire retention request.
     pub fn retain_contracts(&self, scope: &str, jobs: &[PlannedWork]) -> Result<bool> {
@@ -46,8 +108,24 @@ impl WorkStore {
 
     /// Exact keys avoid reading large healthy siblings sharing a grouped resource.
     pub fn active_work_for_keys(&self, scope: &str, keys: &[String]) -> Result<Vec<PlannedWork>> {
+        self.selected_work_for_keys(scope, keys, true)
+    }
+    /// Read first retained contracts, including completed work, by exact key.
+    /// Cancelled/missing rows are absent; selection never rearms or retains work.
+    pub fn work_for_keys(&self, scope: &str, keys: &[String]) -> Result<Vec<PlannedWork>> {
+        self.selected_work_for_keys(scope, keys, false)
+    }
+    fn selected_work_for_keys(
+        &self,
+        scope: &str,
+        keys: &[String],
+        active: bool,
+    ) -> Result<Vec<PlannedWork>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
         let connection = self.lock()?;
-        read_work_rows(&mut connection.prepare("SELECT w.key,w.resource,w.payload,w.dependencies FROM json_each(?2) requested CROSS JOIN sync_work w WHERE w.scope=?1 AND w.key=requested.value AND w.state IN ('pending','running','conflict') ORDER BY w.key")?, params![scope,selected_json(keys)?])
+        read_work_rows(&mut connection.prepare("SELECT w.key,w.resource,w.payload,w.dependencies FROM json_each(?2) requested CROSS JOIN sync_work w WHERE w.scope=?1 AND w.key=requested.value AND w.state<>'cancelled' AND (?3=0 OR w.state IN ('pending','running','conflict')) ORDER BY w.key")?, params![scope,selected_json(keys)?,active])
     }
     /// Non-cancelled work, including completed desired work, for exact resources.
     pub fn work_for_resources(
@@ -153,6 +231,20 @@ impl WorkStore {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(in crate::sync_work) fn observation_relation_query_plan(&self) -> Result<Vec<String>> {
+        Ok(self
+            .lock()?
+            .prepare(&format!("EXPLAIN QUERY PLAN {RELATED_OBSERVATIONS_SQL}"))?
+            .query_map(
+                params![
+                    "scope",
+                    r#"[{"path":"a/child","ancestors":["","a","a/child"]}]"#
+                ],
+                |row| row.get(3),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
     #[cfg(test)]
     pub(in crate::sync_work) fn selection_query_plans(&self) -> Result<(Vec<String>, Vec<String>)> {
         let connection = self.lock()?;

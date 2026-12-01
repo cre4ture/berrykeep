@@ -1,5 +1,5 @@
 use super::super::*;
-use super::{FileMove, MovePhase, MoveProgress, REMOTE_MOVE_SCOPE};
+use super::{FileMove, MovePhase, MoveProgress, REMOTE_NAMESPACE_SCOPE};
 mod projection;
 mod recovery;
 mod warm;
@@ -92,13 +92,13 @@ fn durable_same_parent_move_occurrences_survive_three_same_revision_legs() {
         work.drain_remote_namespace().unwrap();
         assert_eq!(
             work.store
-                .status(super::REMOTE_MOVE_SCOPE)
+                .status(super::REMOTE_NAMESPACE_SCOPE)
                 .unwrap()
                 .completed,
             leg as u64 + 1,
             "{:?}",
             work.store
-                .conflict_details(super::REMOTE_MOVE_SCOPE)
+                .conflict_details(super::REMOTE_NAMESPACE_SCOPE)
                 .unwrap()
         );
         let proof = PhysicalSourceProof::capture(&root.root_path, target)
@@ -126,7 +126,7 @@ fn durable_same_parent_move_occurrences_survive_three_same_revision_legs() {
         );
         assert_eq!(
             work.store
-                .status(super::REMOTE_MOVE_SCOPE)
+                .status(super::REMOTE_NAMESPACE_SCOPE)
                 .unwrap()
                 .completed,
             leg as u64 + 1
@@ -140,7 +140,7 @@ fn durable_same_parent_move_occurrences_survive_three_same_revision_legs() {
             let retained: (String, String) = read_only
                 .query_row(
                     "SELECT payload,progress FROM sync_work WHERE scope=?1 AND key=?2",
-                    rusqlite::params![REMOTE_MOVE_SCOPE, key],
+                    rusqlite::params![REMOTE_NAMESPACE_SCOPE, key],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .unwrap();
@@ -153,7 +153,7 @@ fn durable_same_parent_move_occurrences_survive_three_same_revision_legs() {
             let row: (String, String, String) = read_only
                 .query_row(
                     "SELECT key,payload,progress FROM sync_work WHERE scope=?1",
-                    [REMOTE_MOVE_SCOPE],
+                    [REMOTE_NAMESPACE_SCOPE],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .unwrap();
@@ -252,10 +252,9 @@ fn durable_move_invalid_required_target_identity_never_changes_source() {
     .unwrap();
     for revision in ["R".repeat(5000), "R\np=other".into()] {
         let (candidate, snapshot) = plan(&work, "A", "B", &revision);
-        assert!(
-            work.enqueue_remote_file_moves(&candidate, &snapshot)
-                .is_err()
-        );
+        let report = work.issue_namespace(&candidate, &snapshot).unwrap();
+        assert_eq!(report.deferred.len(), 1);
+        assert!(report.inserted.is_empty());
         assert!(root.root_path.join("A").exists());
         assert!(!root.root_path.join("B").exists());
     }
@@ -267,13 +266,13 @@ fn durable_move_case_only_repairs_binding_and_restores_in_sync() {
     work.drain_remote_namespace().unwrap();
     assert_eq!(
         work.store
-            .status(super::REMOTE_MOVE_SCOPE)
+            .status(super::REMOTE_NAMESPACE_SCOPE)
             .unwrap()
             .completed,
         1,
         "{:?}",
         work.store
-            .conflict_details(super::REMOTE_MOVE_SCOPE)
+            .conflict_details(super::REMOTE_NAMESPACE_SCOPE)
             .unwrap()
     );
     let proof = PhysicalSourceProof::capture(&root.root_path, "a")
@@ -294,9 +293,9 @@ fn durable_move_case_only_repairs_binding_and_restores_in_sync() {
 #[test]
 fn durable_move_unicode_case_alias_uses_nonreplacing_held_source() {
     let (root, work) = fixture("move-unicode-alias", "unused", "R2");
-    for old in work.store.work(super::REMOTE_MOVE_SCOPE).unwrap() {
+    for old in work.store.work(super::REMOTE_NAMESPACE_SCOPE).unwrap() {
         work.store
-            .cancel(super::REMOTE_MOVE_SCOPE, &old.key)
+            .cancel(super::REMOTE_NAMESPACE_SCOPE, &old.key)
             .unwrap();
     }
     std::fs::remove_file(root.root_path.join("A")).unwrap();
@@ -319,7 +318,7 @@ fn durable_move_unicode_case_alias_uses_nonreplacing_held_source() {
     work.drain_remote_namespace().unwrap();
     assert_eq!(
         work.store
-            .status(super::REMOTE_MOVE_SCOPE)
+            .status(super::REMOTE_NAMESPACE_SCOPE)
             .unwrap()
             .completed,
         1
@@ -350,7 +349,7 @@ fn durable_move_occupied_target_and_local_source_replacement_are_preserved() {
         work.drain_remote_namespace().unwrap();
         assert_eq!(
             work.store
-                .status(super::REMOTE_MOVE_SCOPE)
+                .status(super::REMOTE_NAMESPACE_SCOPE)
                 .unwrap()
                 .conflicts,
             1
@@ -374,7 +373,7 @@ fn durable_move_source_moved_before_first_effect_remains_visible_conflict() {
     work.drain_remote_namespace().unwrap();
     assert_eq!(
         work.store
-            .status(super::REMOTE_MOVE_SCOPE)
+            .status(super::REMOTE_NAMESPACE_SCOPE)
             .unwrap()
             .conflicts,
         1
@@ -387,11 +386,13 @@ fn durable_move_source_moved_before_first_effect_remains_visible_conflict() {
 #[test]
 fn durable_move_empty_revision_is_quarantined_without_blocking_healthy_sibling() {
     let (root, work) = fixture("move-empty-poison", "B", "R2");
-    let mut invalid = work.store.work(REMOTE_MOVE_SCOPE).unwrap().remove(0);
+    let mut invalid = work.store.work(REMOTE_NAMESPACE_SCOPE).unwrap().remove(0);
     invalid.payload["effect"]["kind"]["MoveFile"]["target_revision"] = serde_json::json!("");
     invalid.payload["target"]["version"] = serde_json::json!("");
     invalid.payload["target_placement"]["revision"] = serde_json::json!("");
-    work.store.enqueue(REMOTE_MOVE_SCOPE, &[invalid]).unwrap();
+    work.store
+        .enqueue(REMOTE_NAMESPACE_SCOPE, &[invalid])
+        .unwrap();
     create_clean_provider_placeholder(&root.root_path, work.provider, "C", "R", "healthy", 1);
     let mut current = work.prior();
     current.insert(
@@ -407,7 +408,7 @@ fn durable_move_empty_revision_is_quarantined_without_blocking_healthy_sibling()
     work.enqueue_remote_file_moves(&candidate, &snapshot)
         .unwrap();
     work.drain_remote_namespace().unwrap();
-    let status = work.store.status(REMOTE_MOVE_SCOPE).unwrap();
+    let status = work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap();
     assert_eq!(status.conflicts, 1);
     assert_eq!(status.completed, 1);
     assert!(root.root_path.join("A").exists());
@@ -418,7 +419,7 @@ fn durable_move_empty_revision_is_quarantined_without_blocking_healthy_sibling()
 fn make_retry_due(work: &CfapiWork) {
     let lease = work
         .store
-        .claim_next(REMOTE_MOVE_SCOPE, now_ms() + 300_000, 120_000)
+        .claim_next(REMOTE_NAMESPACE_SCOPE, now_ms() + 300_000, 120_000)
         .unwrap()
         .unwrap();
     work.store
@@ -441,7 +442,10 @@ fn durable_move_queued_fetch_and_native_reader_retry_then_exact_metadata_no_echo
     let registry = crate::namespace_fetches::NamespaceFetches::for_root(&work.root);
     let queued = registry.admit(original.physical_identity.1).unwrap();
     work.drain_remote_namespace().unwrap();
-    assert_eq!(work.store.status(REMOTE_MOVE_SCOPE).unwrap().pending, 1);
+    assert_eq!(
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().pending,
+        1
+    );
     assert!(root.root_path.join("A").exists());
     drop(queued);
     make_retry_due(&work);
@@ -452,11 +456,17 @@ fn durable_move_queued_fetch_and_native_reader_retry_then_exact_metadata_no_echo
         .open(root.root_path.join("A"))
         .unwrap();
     work.drain_remote_namespace().unwrap();
-    assert_eq!(work.store.status(REMOTE_MOVE_SCOPE).unwrap().pending, 1);
+    assert_eq!(
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().pending,
+        1
+    );
     drop(reader);
     make_retry_due(&work);
     work.drain_remote_namespace().unwrap();
-    assert_eq!(work.store.status(REMOTE_MOVE_SCOPE).unwrap().completed, 1);
+    assert_eq!(
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().completed,
+        1
+    );
     let accepted = PhysicalSourceProof::capture(&work.root, "B")
         .unwrap()
         .unwrap();
@@ -497,7 +507,10 @@ fn durable_move_rechecks_dirty_source_and_preserves_local_mutation_fences() {
             crate::cfapi::cf_set_not_in_sync_metadata_only(&root.root_path.join("A")).unwrap();
         }
         work.drain_remote_namespace().unwrap();
-        assert_eq!(work.store.status(REMOTE_MOVE_SCOPE).unwrap().conflicts, 1);
+        assert_eq!(
+            work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().conflicts,
+            1
+        );
         assert!(root.root_path.join("A").exists());
         assert!(!root.root_path.join("B").exists());
         assert_eq!(
@@ -523,7 +536,10 @@ fn durable_move_independent_target_observation_prevents_effect_and_survives_scan
         .observe_paths(BASELINE_SCOPE, &[("B".into(), independent.clone())], &[])
         .unwrap();
     work.drain_remote_namespace().unwrap();
-    assert_eq!(work.store.status(REMOTE_MOVE_SCOPE).unwrap().conflicts, 1);
+    assert_eq!(
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().conflicts,
+        1
+    );
     assert!(root.root_path.join("A").exists());
     work.persist_prior(&work.prior(), &HashMap::new()).unwrap();
     assert_eq!(
@@ -602,10 +618,10 @@ fn durable_move_empty_source_supports_exact_remote_size_without_hydration() {
         .unwrap();
     work.drain_remote_namespace().unwrap();
     assert_eq!(
-        work.store.status(REMOTE_MOVE_SCOPE).unwrap().completed,
+        work.store.status(REMOTE_NAMESPACE_SCOPE).unwrap().completed,
         1,
         "{:?}",
-        work.store.conflict_details(REMOTE_MOVE_SCOPE).unwrap()
+        work.store.conflict_details(REMOTE_NAMESPACE_SCOPE).unwrap()
     );
     let target = PhysicalSourceProof::capture(&root.root_path, "B")
         .unwrap()

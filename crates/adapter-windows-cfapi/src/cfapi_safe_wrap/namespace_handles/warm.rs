@@ -231,6 +231,16 @@ impl NamespacePathGuard {
         // All readiness checks precede the first ReadFile. The borrowed source
         // remains exclusive and cannot be replaced by a pathname reopen.
         before_read();
+        #[cfg(test)]
+        {
+            let hook = WARM_READ_HOOKS
+                .lock()
+                .unwrap()
+                .remove(&root.join(&self.source.relative_path));
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let mut borrowed = &self._source_handle;
         borrowed
             .rewind()
@@ -392,4 +402,26 @@ fn validate_warm_handle(
         ));
     }
     Ok(fresh)
+}
+
+#[cfg(test)]
+type WarmReadHooks = std::collections::HashMap<std::path::PathBuf, Box<dyn FnOnce() + Send>>;
+#[cfg(test)]
+static WARM_READ_HOOKS: std::sync::LazyLock<std::sync::Mutex<WarmReadHooks>> =
+    std::sync::LazyLock::new(Default::default);
+#[cfg(test)]
+impl NamespacePathGuard {
+    pub(crate) fn before_warm_read_once(
+        root: &Path,
+        path: &str,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        assert!(
+            WARM_READ_HOOKS
+                .lock()
+                .unwrap()
+                .insert(root.join(path), Box::new(hook))
+                .is_none()
+        );
+    }
 }

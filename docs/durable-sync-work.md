@@ -456,11 +456,11 @@ reparses remain preserved. The same Prepared/Deleted receipt and atomic
 observation protocol applies to these directory jobs.
 
 Only directory-delete candidates without dependencies are executable in this
-stage. Planner dependencies describe semantic effects; they are not the issued
-occurrence keys, and move/delete scopes currently differ. The enqueuer rejects
-such directory dependency contracts until child receipts are linked explicitly.
-Nonempty directory integration, parent creation and directory moves remain later
-steps.
+stage. One tagged namespace queue now compiles semantic dependencies into exact
+issued occurrence keys in one immutable enqueue batch. Unsupported directory
+contracts are deferred individually while independent child work remains
+executable. Nonempty directory integration, parent creation and directory moves
+remain later steps.
 
 Before the native delete disposition, the executor checkpoints the source proof.
 It closes the source while ancestry remains held, then checkpoints a positive
@@ -650,7 +650,7 @@ binding. Reappeared source names (including dangling reparses), moved/replaced
 targets and conflicting local content remain preserved. A crash after rename but
 before its positive receipt is explicitly ambiguous and retains a visible
 conflict. Atomic completion compares source/target baseline observations and the
-previous accepted-placement occurrence, then publishes the new target occurrence,
+previous provider-namespace completion cursor, then publishes the new target occurrence,
 source removal and causal source-revision fence together. Occurrences distinguish
 same-inode, same-revision A-to-B-to-A-to-B loops without rewriting old checkpoints.
 Move-origin fences permit only the exact currently accepted target placement;
@@ -687,3 +687,38 @@ are preserved. Pre-effect sharing failures retry independently of new snapshots.
 Native tests cover conversion-before-sizing recovery, every creation/publication/
 cleanup boundary, independent nonce/inode proofs, source and target FETCH gates,
 collisions, reparse redirection, moved-stage upload suppression and zero-size files.
+
+The staged namespace compiler returns accepted current contracts and explicit
+per-effect refusals containing the original effect, reason, paths and object IDs.
+Preparation failures (including missing exact metadata, unsupported topology and
+sharing failures) do not discard healthy siblings. Missing/cyclic/unissuable
+prerequisites defer dependents without dropping edges or manufacturing completed
+work. Existing current contracts retain their full original payload, dependencies,
+nonces, checkpoints and lifecycle before metadata is recaptured.
+
+A completion cursor records the last provider-namespace result, including explicit
+Present/Absent and the publishing work key; it is not a universal current-location
+observation. A retained completed result is usable only while its complete result
+proof still matches the current accepted target baseline and the original source
+baseline is absent. A later accepted local return vetoes that shortcut; pruned
+work never becomes historical completion authority. Absent cursors never exempt
+absolute local-mutation/deletion fences.
+
+Refusals are durable diagnostic context, not executable intent or permission to
+modify files. Diagnostic records and their derived path-owner index publish in
+one observation CAS transaction. Selected indexed path/ID checks reserve them
+against upload, materialization, local inference, receipt repair and explicit
+choice execution; active accepted child effects still execute their own frozen
+contracts below a deferred parent. Startup rebuilds the derived index, and unknown
+context reserves the root. Partial/unavailable/ambiguous lookups retain earlier
+reservations. Only a unique validated positive lookup can retire corresponding
+obsolete context; unresolved context keeps the staged caller's replan flag set.
+The existing CLI still uses the pre-cutover planner caller; final production
+cutover and directory graph execution remain subsequent steps.
+
+Delete execution snapshots only selected baseline observations before native
+capability acquisition and hashing. It retains path/FETCH/ancestry capabilities
+through atomic acknowledgement and selected RAM publication without holding the
+global baseline mutex during a long byte read. Unrelated accepted uploads can
+publish concurrently; an independent same-path observation wins the final CAS and
+remains durable and in RAM.

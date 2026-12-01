@@ -25,7 +25,6 @@ fn payload_error(scope: &str, job: &PlannedWork) -> Option<String> {
         RECEIPT_SCOPE => journal::decode::<ReceiptWork>(job).map(|_| ()),
         MATERIALIZATION_SCOPE => journal::decode::<Materialization>(job).map(|_| ()),
         REMOTE_NAMESPACE_SCOPE => remote_namespace::validate_payload(job),
-        REMOTE_MOVE_SCOPE => remote_moves::validate_payload(job),
         RESOLUTION_SCOPE => serde_json::from_value::<ResolutionRequest>(job.payload.clone())
             .map(|_| ())
             .map_err(Into::into),
@@ -246,7 +245,9 @@ impl CfapiWork {
         let full = self.root.join(path.replace('/', "\\"));
         let gate = crate::path_operations::gate(&full);
         let _operation = gate.lock().unwrap_or_else(|e| e.into_inner());
-        if self.journal_protection()?.unknown.blocks(&path, Some(id)) {
+        if self.journal_protection()?.unknown.blocks(&path, Some(id))
+            || self.issuance_blocks(&path, Some(id))?
+        {
             return Ok(WorkResult::Retry(
                 "unsupported journal reservation protects this reviewed upload choice".into(),
             ));
@@ -421,7 +422,6 @@ impl CfapiWork {
             RECEIPT_SCOPE,
             RESOLUTION_SCOPE,
             REMOTE_NAMESPACE_SCOPE,
-            REMOTE_MOVE_SCOPE,
         ] {
             // A malformed dependency-blocked Pending or live Running row can
             // reserve a branch before it is eligible for quarantine. List it
@@ -443,13 +443,13 @@ impl CfapiWork {
                     ));
                     continue;
                 }
-                if scope == REMOTE_NAMESPACE_SCOPE || scope == REMOTE_MOVE_SCOPE {
+                if scope == REMOTE_NAMESPACE_SCOPE {
                     entries.push(ConflictDescription {
                         path: conflict.work.payload["effect"]["source"]["relative_path"]
                             .as_str()
                             .unwrap_or(&conflict.work.key)
                             .to_owned(),
-                        operation: if scope == REMOTE_MOVE_SCOPE {
+                        operation: if conflict.work.payload["operation"].as_str() == Some("Move") {
                             "apply remote move"
                         } else {
                             "apply remote delete"
@@ -511,6 +511,7 @@ impl CfapiWork {
                     .map(|(job, reason)| unsupported_description(scope, &job, reason)),
             );
         }
+        entries.extend(Self::namespace_issuance_diagnostics(store)?);
         entries.sort_by(|a, b| (&a.path, &a.operation).cmp(&(&b.path, &b.operation)));
         Ok(entries)
     }

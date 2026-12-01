@@ -138,7 +138,9 @@ impl CfapiWork {
     pub(in crate::monitor) fn recover_upload_observations(&self) -> Result<()> {
         let unknown = self.journal_protection()?.unknown;
         for (job, work) in self.retained::<ReceiptWork>(RECEIPT_SCOPE)?.known {
-            if unknown.blocks(&job.key, work.receipt.object_id.as_deref())
+            if self.issuance_blocks(&job.key, work.receipt.object_id.as_deref())?
+                || self.issuance_blocks(&job.key, work.source_object_id.as_deref())?
+                || unknown.blocks(&job.key, work.receipt.object_id.as_deref())
                 || unknown.blocks(&job.key, work.source_object_id.as_deref())
             {
                 continue;
@@ -195,7 +197,9 @@ impl CfapiWork {
             let Some(work) = self.decode_lease::<ReceiptWork>(&lease)? else {
                 continue;
             };
-            if unknown.blocks(&lease.work.key, work.receipt.object_id.as_deref())
+            if self.issuance_blocks(&lease.work.key, work.receipt.object_id.as_deref())?
+                || self.issuance_blocks(&lease.work.key, work.source_object_id.as_deref())?
+                || unknown.blocks(&lease.work.key, work.receipt.object_id.as_deref())
                 || unknown.blocks(&lease.work.key, work.source_object_id.as_deref())
             {
                 self.store.finish(
@@ -349,7 +353,9 @@ impl Uploader for JournaledUploader {
                 .stage_kind_replacement(path, path.ends_with('/'))?;
             anyhow::bail!("kind replacement is waiting for guarded namespace removal: {path}");
         }
-        if is_protected(path.trim_end_matches('/'), &self.work.protected_paths()?) {
+        if self.work.issuance_blocks(path, object_id)?
+            || is_protected(path.trim_end_matches('/'), &self.work.protected_paths()?)
+        {
             self.work
                 .enqueue_upload(path, object_id, revision, length)?;
             anyhow::bail!("upload is waiting for its pending namespace operation: {path}");

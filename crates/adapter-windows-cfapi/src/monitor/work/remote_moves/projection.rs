@@ -269,17 +269,21 @@ impl CfapiWork {
             };
             let Some(row) = self
                 .store
-                .active_work_for_keys(REMOTE_MOVE_SCOPE, std::slice::from_ref(&owner.key))?
+                .active_work_for_keys(REMOTE_NAMESPACE_SCOPE, std::slice::from_ref(&owner.key))?
                 .into_iter()
                 .next()
             else {
                 candidate = path.rsplit_once('/').map(|(parent, _)| parent);
                 continue;
             };
-            if match journal::decode::<FileMove>(&row) {
-                Ok(job) => {
+            if match journal::decode::<namespace_issuance::NamespaceJob>(&row) {
+                Ok(namespace_issuance::NamespaceJob {
+                    operation: namespace_issuance::Operation::Move(job),
+                    ..
+                }) => {
                     matches!(job.route,MoveRoute::Projection {nonce,..} | MoveRoute::Anchored {nonce,..} if nonce==owner.nonce)
                 }
+                Ok(_) => false,
                 Err(_) => true, // Unknown active authority is reserved, never erased.
             } {
                 return Ok(true);

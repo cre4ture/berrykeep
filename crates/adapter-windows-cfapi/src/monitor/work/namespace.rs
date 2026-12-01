@@ -12,7 +12,9 @@ impl CfapiWork {
     ) -> Result<bool> {
         let normalized = normalize_path(path);
         let path = normalized.trim_end_matches('/');
-        if self.journal_protection()?.unknown.blocks(path, None) {
+        if self.journal_protection()?.unknown.blocks(path, None)
+            || self.issuance_blocks(path, None)?
+        {
             return Ok(false);
         }
         let deletes = {
@@ -153,13 +155,30 @@ impl CfapiWork {
 
     pub(in crate::monitor) fn enqueue_intents(&self, intents: &[LocalMutation]) -> Result<()> {
         let unknown = self.journal_protection()?.unknown;
+        let deferred_paths = self.issuance_reserved_paths(
+            &intents
+                .iter()
+                .flat_map(|intent| intent.paths().into_iter().map(ToOwned::to_owned))
+                .collect::<Vec<_>>(),
+        )?;
+        let deferred_ids = self.issuance_reserved_ids(
+            &intents
+                .iter()
+                .map(|intent| intent.object_id().to_owned())
+                .collect::<Vec<_>>(),
+        )?;
         let jobs = intents
             .iter()
             .filter(|intent| {
-                !intent
-                    .paths()
-                    .iter()
-                    .any(|path| unknown.blocks(path, Some(intent.object_id())))
+                !deferred_ids.contains(intent.object_id())
+                    && !intent
+                        .paths()
+                        .iter()
+                        .any(|path| deferred_paths.contains(&namespace_issuance::index_path(path)))
+                    && !intent
+                        .paths()
+                        .iter()
+                        .any(|path| unknown.blocks(path, Some(intent.object_id())))
             })
             .map(|intent| {
                 Ok(PlannedWork::new(
@@ -189,11 +208,28 @@ impl CfapiWork {
                 all.insert(intent.object_id().to_owned(), intent);
             }
         }
-        for intent in intents {
-            if intent
-                .paths()
+        let deferred_paths = self.issuance_reserved_paths(
+            &intents
                 .iter()
-                .any(|path| unknown.blocks(path, Some(intent.object_id())))
+                .flat_map(|intent| intent.paths().into_iter().map(ToOwned::to_owned))
+                .collect::<Vec<_>>(),
+        )?;
+        let deferred_ids = self.issuance_reserved_ids(
+            &intents
+                .iter()
+                .map(|intent| intent.object_id().to_owned())
+                .collect::<Vec<_>>(),
+        )?;
+        for intent in intents {
+            if deferred_ids.contains(intent.object_id())
+                || intent
+                    .paths()
+                    .iter()
+                    .any(|path| deferred_paths.contains(&namespace_issuance::index_path(path)))
+                || intent
+                    .paths()
+                    .iter()
+                    .any(|path| unknown.blocks(path, Some(intent.object_id())))
             {
                 continue;
             }
@@ -368,6 +404,22 @@ impl CfapiWork {
             .iter()
             .map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner()))
             .collect::<Vec<_>>();
+        for path in intent.paths() {
+            match self.issuance_blocks(path, Some(intent.object_id())) {
+                Ok(false) => {}
+                Ok(true) => {
+                    return WorkResult::Retry(
+                        "deferred remote namespace intent protects this mutation".into(),
+                    );
+                }
+                Err(error) => {
+                    return WorkResult::Retry(format!(
+                        "reading remote namespace reservation: {error:#}"
+                    ));
+                }
+            }
+        }
+
         match intent {
             LocalMutation::Delete {
                 path,
