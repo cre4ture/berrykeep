@@ -107,29 +107,4 @@ impl WorkStore {
         }
         Ok(Some(keys.into_iter().collect()))
     }
-    pub(super) fn prune_envelopes(&self, now: i64, retention_ms: i64) -> Result<usize> {
-        const ELIGIBLE:&str="state IN ('complete','cancelled') AND finished_at<?1
-            AND NOT EXISTS(SELECT 1 FROM sync_work_desired d WHERE d.scope=sync_work.scope AND d.key=sync_work.key)
-            AND NOT EXISTS(SELECT 1 FROM sync_work_resources r WHERE r.scope=sync_work.scope AND r.key=sync_work.key AND r.lease_until>?2)
-            AND NOT EXISTS(SELECT 1 FROM sync_work_dependencies d JOIN sync_work child ON child.scope=d.scope AND child.key=d.key WHERE d.scope=sync_work.scope AND d.dependency=sync_work.key AND child.state IN ('pending','running','conflict'))";
-        let mut connection = self.lock()?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let scopes = tx
-            .prepare(&format!(
-                "SELECT DISTINCT scope FROM sync_work WHERE {ELIGIBLE}"
-            ))?
-            .query_map(params![now.saturating_sub(retention_ms), now], |row| {
-                row.get::<_, String>(0)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let deleted = tx.execute(
-            &format!("DELETE FROM sync_work WHERE {ELIGIBLE}"),
-            params![now.saturating_sub(retention_ms), now],
-        )?;
-        tx.commit()?;
-        for scope in scopes {
-            self.bump_envelope(&scope, None);
-        }
-        Ok(deleted)
-    }
 }

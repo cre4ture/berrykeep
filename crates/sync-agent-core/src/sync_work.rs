@@ -7,6 +7,7 @@ mod tests {
     mod envelope;
     mod insertion;
     mod publication;
+    mod retention;
     mod selection;
     use super::*;
     use serde_json::json;

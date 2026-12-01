@@ -15,6 +15,7 @@ mod conflicts;
 mod insertion;
 mod schema;
 pub use conflicts::WorkConflict;
+mod pruning;
 mod publication;
 mod selection;
 pub use publication::{ObservationChange, PublicationOutcome};
@@ -518,8 +519,8 @@ impl WorkStore {
             |row| row.get(0),
         )?)
     }
-    /// Keep desired-state completions and dependency prerequisites. Historical
-    /// terminal rows outside the current plan are retained only for the horizon.
+    /// Preserve desired work and transitive prerequisites of every retained
+    /// contract. Expire other terminal history after the retention horizon.
     pub fn prune(&self, now: i64, retention_ms: i64) -> Result<usize> {
         if retention_ms < 0 {
             bail!("work retention must not be negative");
