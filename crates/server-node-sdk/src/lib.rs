@@ -26979,7 +26979,9 @@ async fn import_managed_signer_backup_handler(
         &request.backup,
         &request.passphrase,
         Some(state.cluster_id),
-    ) {
+    )
+    .await
+    {
         append_admin_audit(
             &state,
             action,
@@ -27782,7 +27784,9 @@ async fn import_managed_control_plane_promotion_handler(
         &request.package.signer_backup,
         &request.passphrase,
         Some(state.cluster_id),
-    ) {
+    )
+    .await
+    {
         append_admin_audit(
             &state,
             action,

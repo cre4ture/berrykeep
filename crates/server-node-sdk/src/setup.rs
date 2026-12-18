@@ -981,7 +981,9 @@ async fn start_new_cluster(
         state.paths.data_dir(),
         &artifacts.ca_cert_pem,
         &artifacts.ca_key_pem,
-    ) {
+    )
+    .await
+    {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("{err:#}") })),
@@ -1834,7 +1836,22 @@ fn legacy_setup_metadata_backend(raw: Option<&str>) -> Result<SetupMetadataBacke
     }
 }
 
-pub(crate) fn write_managed_signer_material(
+pub(crate) async fn write_managed_signer_material(
+    data_dir: &std::path::Path,
+    ca_cert_pem: &str,
+    ca_key_pem: &str,
+) -> Result<()> {
+    let data_dir = data_dir.to_path_buf();
+    let ca_cert_pem = ca_cert_pem.to_owned();
+    let ca_key_pem = ca_key_pem.to_owned();
+    tokio::task::spawn_blocking(move || {
+        write_managed_signer_material_blocking(&data_dir, &ca_cert_pem, &ca_key_pem)
+    })
+    .await
+    .context("managed signer write worker failed")?
+}
+
+fn write_managed_signer_material_blocking(
     data_dir: &std::path::Path,
     ca_cert_pem: &str,
     ca_key_pem: &str,
@@ -2000,7 +2017,23 @@ pub(crate) fn export_managed_signer_backup(
     })
 }
 
-pub(crate) fn import_managed_signer_backup(
+pub(crate) async fn import_managed_signer_backup(
+    data_dir: &std::path::Path,
+    backup: &ManagedSignerBackup,
+    passphrase: &str,
+    expected_cluster_id: Option<ClusterId>,
+) -> Result<()> {
+    let data_dir = data_dir.to_path_buf();
+    let backup = backup.clone();
+    let passphrase = passphrase.to_owned();
+    tokio::task::spawn_blocking(move || {
+        import_managed_signer_backup_blocking(&data_dir, &backup, &passphrase, expected_cluster_id)
+    })
+    .await
+    .context("managed signer import worker failed")?
+}
+
+fn import_managed_signer_backup_blocking(
     data_dir: &std::path::Path,
     backup: &ManagedSignerBackup,
     passphrase: &str,
@@ -2053,7 +2086,7 @@ pub(crate) fn import_managed_signer_backup(
         );
     }
 
-    write_managed_signer_material(data_dir, &plaintext.ca_cert_pem, &plaintext.ca_key_pem)
+    write_managed_signer_material_blocking(data_dir, &plaintext.ca_cert_pem, &plaintext.ca_key_pem)
 }
 
 pub(crate) fn export_managed_rendezvous_failover_package(
@@ -3613,10 +3646,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn apply_managed_signer_paths_sets_runtime_ca_key_paths() {
+    #[tokio::test]
+    async fn apply_managed_signer_paths_sets_runtime_ca_key_paths() {
         let dir = temp_dir("managed-signer");
-        write_managed_signer_material(&dir, "ca-cert", "ca-key").unwrap();
+        write_managed_signer_material(&dir, "ca-cert", "ca-key")
+            .await
+            .unwrap();
         let mut config = test_cluster_config_without_internal_tls(
             dir.join("data"),
             "127.0.0.1:28080".parse::<SocketAddr>().unwrap(),
@@ -3642,8 +3677,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn managed_signer_backup_roundtrip_restores_signer_material() {
+    #[tokio::test]
+    async fn managed_signer_backup_roundtrip_restores_signer_material() {
         let dir = temp_dir("managed-signer-backup");
         let cluster_id = ClusterId::new_v4();
         let source_node_id = NodeId::new_v4();
@@ -3656,13 +3691,24 @@ mod tests {
         )
         .unwrap();
 
+        let progressed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let progress = progressed.clone();
+        let heartbeat = tokio::spawn(async move {
+            progress.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
         import_managed_signer_backup(
             &dir,
             &backup,
             "correct horse battery staple",
             Some(cluster_id),
         )
+        .await
         .unwrap();
+        assert!(
+            progressed.load(std::sync::atomic::Ordering::SeqCst),
+            "decrypting and persisting the signer must allow the current-thread executor to progress"
+        );
+        heartbeat.await.unwrap();
 
         assert_eq!(
             std::fs::read_to_string(managed_signer_ca_cert_path(&dir)).unwrap(),
@@ -3674,8 +3720,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn managed_signer_backup_rejects_wrong_passphrase() {
+    #[tokio::test]
+    async fn managed_signer_backup_rejects_wrong_passphrase() {
         let dir = temp_dir("managed-signer-backup-passphrase");
         let backup = export_managed_signer_backup(
             ClusterId::new_v4(),
@@ -3692,6 +3738,7 @@ mod tests {
             "wrong passphrase",
             Some(backup.cluster_id),
         )
+        .await
         .unwrap_err();
 
         assert!(
