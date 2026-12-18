@@ -45,7 +45,7 @@ jobs:
 
       - name: Verify private signer Windows ACLs
         if: ${{ matrix.label == 'win' }}
-        shell: powershell
+        shell: pwsh
         run: ./scripts/test-private-signer-acl.ps1
 
       - name: Install Linux FUSE runtime
