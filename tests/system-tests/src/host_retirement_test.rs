@@ -129,7 +129,7 @@ async fn permanent_host_retirement_survives_origin_loss_restarts_and_old_identit
     let result = async {
         for origin in 0..4 {
             for peer in 0..4 {
-                if origin != peer { register_advertised_node(&http, &bases[origin], &ids[peer], &bases[peer], "dc-test", &format!("rack-{peer}")).await?; }
+                if origin != peer { register_advertised_node(&http, &bases[origin], &ids[peer], &bases[peer]).await?; }
             }
         }
         let internal_a = internal_base_url_from_public_bind(&binds[0])?;
@@ -141,7 +141,10 @@ async fn permanent_host_retirement_survives_origin_loss_restarts_and_old_identit
         for index in 0..32 {
             let candidate = format!("host-retirement-{index}");
             let placement: Value = http.get(format!("{}/cluster/placement/{candidate}", bases[0])).header("x-berrykeep-admin-token", TEST_ADMIN_TOKEN).send().await?.error_for_status()?.json().await?;
-            if placement["selected_nodes"].as_array().is_some_and(|nodes| nodes.iter().any(|id| id == &ids[3])) { key = Some(candidate); break; }
+            // Repair counts the write origin's existing copy toward the replica
+            // factor. Select a placement containing both it and the failed host
+            // so that host is guaranteed to receive one of the remaining copies.
+            if placement["selected_nodes"].as_array().is_some_and(|nodes| [0, 3].iter().all(|index| nodes.iter().any(|id| id == &ids[*index]))) { key = Some(candidate); break; }
         }
         let key = key.context("no placement key selected the future retired host")?;
         let payload = "replicated data survives permanent host retirement";

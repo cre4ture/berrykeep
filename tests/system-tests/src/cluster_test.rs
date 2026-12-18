@@ -2657,8 +2657,8 @@ mod tests {
         stop_server(&mut node_c).await;
 
         let result = async {
-            register_advertised_node(&http, &base_a, node_id_b, &base_b, "dc-b", "rack-b").await?;
-            register_advertised_node(&http, &base_b, node_id_a, &base_a, "dc-a", "rack-a").await?;
+            register_advertised_node(&http, &base_a, node_id_b, &base_b).await?;
+            register_advertised_node(&http, &base_b, node_id_a, &base_a).await?;
             wait_for_online_nodes(&http, &base_a, 2, 120).await?;
             wait_for_online_nodes(&http, &base_b, 2, 120).await?;
 
@@ -2693,12 +2693,12 @@ mod tests {
             )
             .await?;
             let nodes = [
-                (&base_a, node_id_a, "dc-a", "rack-a"),
-                (&base_b, node_id_b, "dc-b", "rack-b"),
-                (&base_c, node_id_c, "dc-c", "rack-c"),
+                (&base_a, node_id_a),
+                (&base_b, node_id_b),
+                (&base_c, node_id_c),
             ];
-            for (controller_base, controller_node_id, _, _) in nodes {
-                for (peer_base, peer_node_id, peer_dc, peer_rack) in nodes {
+            for (controller_base, controller_node_id) in nodes {
+                for (peer_base, peer_node_id) in nodes {
                     if controller_node_id == peer_node_id {
                         continue;
                     }
@@ -2707,8 +2707,6 @@ mod tests {
                         controller_base,
                         peer_node_id,
                         peer_base,
-                        peer_dc,
-                        peer_rack,
                     )
                     .await?;
                 }
@@ -2755,10 +2753,10 @@ mod tests {
                 &node_env,
             )
             .await?;
-            register_advertised_node(&http, &base_a, node_id_c, &base_c, "dc-c", "rack-c").await?;
-            register_advertised_node(&http, &base_b, node_id_c, &base_c, "dc-c", "rack-c").await?;
-            register_advertised_node(&http, &base_c, node_id_a, &base_a, "dc-a", "rack-a").await?;
-            register_advertised_node(&http, &base_c, node_id_b, &base_b, "dc-b", "rack-b").await?;
+            register_advertised_node(&http, &base_a, node_id_c, &base_c).await?;
+            register_advertised_node(&http, &base_b, node_id_c, &base_c).await?;
+            register_advertised_node(&http, &base_c, node_id_a, &base_a).await?;
+            register_advertised_node(&http, &base_c, node_id_b, &base_b).await?;
             wait_for_online_nodes(&http, &base_c, 3, 120).await?;
             wait_for_authenticated_cluster_status(
                 &client_on_c,
