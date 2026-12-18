@@ -2252,6 +2252,11 @@ mod tests {
         let data_a = fresh_data_dir("media-artifact-restart-a");
         let data_b = fresh_data_dir("media-artifact-restart-b");
 
+        const INCOMPLETE_RETRY_SECS: u64 = 20;
+        let incomplete_retry_secs = INCOMPLETE_RETRY_SECS.to_string();
+        // An initial lookup can cache incomplete while media generation is still
+        // pending. Readiness polling must cover that retry window plus processing.
+        let thumbnail_attempts = ((INCOMPLETE_RETRY_SECS + 10) * 10) as usize;
         let node_env = [
             ("BERRYKEEP_AUTONOMOUS_HEARTBEAT_ENABLED", "true"),
             ("BERRYKEEP_AUTONOMOUS_HEARTBEAT_INTERVAL_SECS", "1"),
@@ -2259,7 +2264,10 @@ mod tests {
             ("BERRYKEEP_REPLICA_VIEW_SYNC_INTERVAL_SECS", "1"),
             ("BERRYKEEP_STARTUP_REPAIR_ENABLED", "false"),
             ("BERRYKEEP_REPLICATION_REPAIR_ENABLED", "false"),
-            ("BERRYKEEP_MEDIA_CACHE_INCOMPLETE_RETRY_SECS", "20"),
+            (
+                "BERRYKEEP_MEDIA_CACHE_INCOMPLETE_RETRY_SECS",
+                incomplete_retry_secs.as_str(),
+            ),
         ];
 
         let mut node_a = start_open_server_with_env_options(
@@ -2367,10 +2375,12 @@ mod tests {
             )
             .await?;
 
-            let image_a_thumbnail_on_a =
-                wait_for_media_thumbnail_bytes(&client, &base_a, image_a_key, 160).await?;
-            let image_b_thumbnail_on_a =
-                wait_for_media_thumbnail_bytes(&client, &base_a, image_b_key, 160).await?;
+            let image_a_thumbnail_on_a = wait_for_media_thumbnail_bytes(
+                &client, &base_a, image_a_key, thumbnail_attempts,
+            ).await?;
+            let image_b_thumbnail_on_a = wait_for_media_thumbnail_bytes(
+                &client, &base_a, image_b_key, thumbnail_attempts,
+            ).await?;
             assert!(
                 !image_a_thumbnail_on_a.is_empty() && !image_b_thumbnail_on_a.is_empty(),
                 "node A should fetch thumbnails for both local and remote media"
@@ -2468,10 +2478,11 @@ mod tests {
                 "node B should keep the incomplete backoff until the retry window elapses"
             );
 
-            sleep(Duration::from_secs(22)).await;
+            sleep(Duration::from_secs(INCOMPLETE_RETRY_SECS + 2)).await;
 
-            let recovered_thumbnail_on_b =
-                wait_for_media_thumbnail_bytes(&client, &base_b, image_a_key, 160).await?;
+            let recovered_thumbnail_on_b = wait_for_media_thumbnail_bytes(
+                &client, &base_b, image_a_key, thumbnail_attempts,
+            ).await?;
             assert_eq!(recovered_thumbnail_on_b, image_a_thumbnail_on_a);
 
             let recovered_entry =
@@ -2657,8 +2668,8 @@ mod tests {
         stop_server(&mut node_c).await;
 
         let result = async {
-            register_node(&http, &base_a, node_id_b, &base_b, "dc-b", "rack-b").await?;
-            register_node(&http, &base_b, node_id_a, &base_a, "dc-a", "rack-a").await?;
+            register_advertised_node(&http, &base_a, node_id_b, &base_b).await?;
+            register_advertised_node(&http, &base_b, node_id_a, &base_a).await?;
             wait_for_online_nodes(&http, &base_a, 2, 120).await?;
             wait_for_online_nodes(&http, &base_b, 2, 120).await?;
 
@@ -2693,22 +2704,20 @@ mod tests {
             )
             .await?;
             let nodes = [
-                (&base_a, node_id_a, "dc-a", "rack-a"),
-                (&base_b, node_id_b, "dc-b", "rack-b"),
-                (&base_c, node_id_c, "dc-c", "rack-c"),
+                (&base_a, node_id_a),
+                (&base_b, node_id_b),
+                (&base_c, node_id_c),
             ];
-            for (controller_base, controller_node_id, _, _) in nodes {
-                for (peer_base, peer_node_id, peer_dc, peer_rack) in nodes {
+            for (controller_base, controller_node_id) in nodes {
+                for (peer_base, peer_node_id) in nodes {
                     if controller_node_id == peer_node_id {
                         continue;
                     }
-                    register_node(
+                    register_advertised_node(
                         &http,
                         controller_base,
                         peer_node_id,
                         peer_base,
-                        peer_dc,
-                        peer_rack,
                     )
                     .await?;
                 }
@@ -2755,10 +2764,10 @@ mod tests {
                 &node_env,
             )
             .await?;
-            register_node(&http, &base_a, node_id_c, &base_c, "dc-c", "rack-c").await?;
-            register_node(&http, &base_b, node_id_c, &base_c, "dc-c", "rack-c").await?;
-            register_node(&http, &base_c, node_id_a, &base_a, "dc-a", "rack-a").await?;
-            register_node(&http, &base_c, node_id_b, &base_b, "dc-b", "rack-b").await?;
+            register_advertised_node(&http, &base_a, node_id_c, &base_c).await?;
+            register_advertised_node(&http, &base_b, node_id_c, &base_c).await?;
+            register_advertised_node(&http, &base_c, node_id_a, &base_a).await?;
+            register_advertised_node(&http, &base_c, node_id_b, &base_b).await?;
             wait_for_online_nodes(&http, &base_c, 3, 120).await?;
             wait_for_authenticated_cluster_status(
                 &client_on_c,

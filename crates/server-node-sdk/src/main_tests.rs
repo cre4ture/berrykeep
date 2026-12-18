@@ -32,6 +32,9 @@ use tokio_rustls::TlsConnector;
 #[path = "membership_sync_tests.rs"]
 mod membership_sync_tests;
 
+#[path = "shared_ca_tests.rs"]
+mod shared_ca_tests;
+
 #[test]
 fn direct_quic_relay_urls_are_trimmed_and_deduplicated() {
     assert_eq!(
@@ -8221,8 +8224,9 @@ async fn issue_bootstrap_bundle_includes_rendezvous_security_metadata() {
     let mut state = build_test_state(1, false, MainTestBackend::Sqlite).await;
     state.access.admin_control.admin_token = Some("admin-secret".to_string());
     state.network.public_ca_pem = Some("public-ca".to_string());
-    state.network.cluster_ca_pem = Some("cluster-ca".to_string());
-    state.network.internal_ca_key_pem = Some("cluster-key".to_string());
+    let (cluster_ca_pem, cluster_key_pem) = generate_test_internal_ca();
+    state.network.cluster_ca_pem = Some(cluster_ca_pem.clone());
+    state.network.internal_ca_key_pem = Some(cluster_key_pem);
     state.network.rendezvous_ca_pem = Some("rendezvous-ca".to_string());
     *state.network.rendezvous_urls.lock().unwrap() = vec!["https://rendezvous.example".to_string()];
     state.network.rendezvous_registration_enabled = true;
@@ -8281,7 +8285,7 @@ async fn issue_bootstrap_bundle_includes_rendezvous_security_metadata() {
     );
     assert_eq!(
         bootstrap.trust_roots.cluster_ca_pem.as_deref(),
-        Some("cluster-ca")
+        Some(cluster_ca_pem.as_str())
     );
     assert!(!bootstrap.direct_endpoints.is_empty());
     assert!(
@@ -8314,8 +8318,9 @@ async fn issue_bootstrap_bundle_keeps_cluster_endpoints_when_client_auth_is_requ
     state.access.admin_control.admin_token = Some("admin-secret".to_string());
     state.access.client_auth_control.require_client_auth = true;
     state.network.public_ca_pem = Some("public-ca".to_string());
-    state.network.cluster_ca_pem = Some("cluster-ca".to_string());
-    state.network.internal_ca_key_pem = Some("cluster-key".to_string());
+    let (cluster_ca_pem, cluster_key_pem) = generate_test_internal_ca();
+    state.network.cluster_ca_pem = Some(cluster_ca_pem);
+    state.network.internal_ca_key_pem = Some(cluster_key_pem);
     state.network.rendezvous_ca_pem = Some("rendezvous-ca".to_string());
     *state.network.rendezvous_urls.lock().unwrap() = vec!["https://rendezvous.example".to_string()];
     state.network.rendezvous_registration_enabled = true;

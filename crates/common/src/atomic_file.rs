@@ -1,12 +1,34 @@
 //! Complete-file replacement for persistent configuration and credentials.
 
-use std::{fs, io::Write, path::Path};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 
 /// Stage and sync a complete file before replacing its previous contents.
 /// Errors preserve the previous destination and clean up the staged file.
 pub fn write(path: &Path, payload: &[u8]) -> Result<()> {
+    prepare(path, payload)?.commit()
+}
+
+/// A synced replacement that remains invisible at its destination until committed.
+/// Dropping it aborts the write and removes the private staged file.
+#[must_use]
+pub struct PreparedWrite {
+    staged: tempfile::NamedTempFile,
+    path: PathBuf,
+}
+
+impl PreparedWrite {
+    pub fn commit(self) -> Result<()> {
+        replace_staged(self.staged, &self.path)
+    }
+}
+
+pub fn prepare(path: &Path, payload: &[u8]) -> Result<PreparedWrite> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -22,7 +44,10 @@ pub fn write(path: &Path, payload: &[u8]) -> Result<()> {
         .as_file()
         .sync_all()
         .with_context(|| format!("failed syncing staged contents for {}", path.display()))?;
-    replace_staged(staged, path)
+    Ok(PreparedWrite {
+        staged,
+        path: path.to_owned(),
+    })
 }
 
 fn replace_staged(mut staged: tempfile::NamedTempFile, path: &Path) -> Result<()> {
@@ -61,6 +86,21 @@ mod tests {
         write(&path, b"replacement").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"replacement");
         assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn prepared_write_is_invisible_until_commit_and_drop_aborts_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("credentials.json");
+        write(&path, b"original").unwrap();
+        let prepared = prepare(&path, b"unpublished").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        drop(prepared);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        prepare(&path, b"published").unwrap().commit().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"published");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
     }
 
     #[test]

@@ -8,14 +8,18 @@ pub(crate) async fn setup_start_cluster(
     bind: &str,
     admin_password: &str,
 ) -> Result<serde_json::Value> {
-    http.post(format!("https://{bind}/setup/start-cluster"))
+    let response = http.post(format!("https://{bind}/setup/start-cluster"))
         .json(&serde_json::json!({
             "admin_password": admin_password,
             "public_origin": format!("https://{bind}"),
         }))
         .send()
-        .await?
-        .error_for_status()?
+        .await?;
+    let status = response.status();
+    if !status.is_success() {
+        anyhow::bail!("setup start-cluster returned {status}: {}", response.text().await?);
+    }
+    response
         .json()
         .await
         .context("failed decoding setup start-cluster response")
