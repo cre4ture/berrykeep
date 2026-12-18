@@ -43,8 +43,11 @@ berrykeep-os-integration cleanup-orphaned-roots --apply
 
 The default is a dry run. The cleanup only considers recognized BerryKeep and
 legacy Ironmesh test IDs whose sole registered path belongs to the current user,
-matches the known test directory layout under the user's local or configured Temp directory,
-and no longer exists. It uses the Windows shell API, never deletes files or
+matches a known test directory layout (including the managed CFAPI cluster
+workload) under the user's local or configured Temp directory, and no longer
+exists. The Temp directory itself must remain accessible at discovery and when
+checking a candidate; an unavailable or detached Temp volume is not evidence of
+an orphan. It uses the Windows shell API, never deletes files or
 registry keys directly, and checks that each removed registration disappears.
 Unknown IDs, live directories and production roots are intentionally excluded.
 Review failures manually; do not remove arbitrary registrations by provider name.

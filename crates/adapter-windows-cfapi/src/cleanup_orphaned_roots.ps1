@@ -15,11 +15,15 @@ function Normalize-RootPath($path) {
     [IO.Path]::GetFullPath($path).TrimEnd('\')
 }
 
-$tempRoots = @(
-    (Join-Path ([Environment]::GetFolderPath('UserProfile')) 'AppData\Local\Temp'),
-    $env:TEMP,
-    $env:BERRYKEEP_ORPHAN_TEMP
-) | Where-Object { $_ } | ForEach-Object { Normalize-RootPath $_ } | Select-Object -Unique
+function Test-TempRootAvailable([string]$Path) {
+    return Test-Path -LiteralPath (Normalize-RootPath $Path) -PathType Container -ErrorAction Stop
+}
+
+function Get-ExistingTempRoots([string[]]$Paths) {
+    $Paths | Where-Object { $_ } | ForEach-Object { Normalize-RootPath $_ } |
+        Where-Object { Test-TempRootAvailable $_ } |
+        Select-Object -Unique
+}
 
 function Test-RootPathMissing([string]$path) {
     # PowerShell 5.1 does not reliably resolve verbatim filesystem paths.
@@ -50,10 +54,25 @@ function Test-OrphanCandidate($id, $path, $tempRoot) {
     if ($account -match "^$brand-ea-staging-[0-9a-f]{32}$") {
         return $relative -match "^$([regex]::Escape($account))$child"
     }
+    # The managed cluster workload uses fresh_data_dir("windows-cfapi-cluster-sync-root")
+    # rather than the usual cfapi-* fixture prefix. Match its specific account.
+    if ($account -match "^$brand\.systemtest\.cluster\.load(?:\.[0-9a-f]{16})?$" -and
+        $relative -match "^$brand-windows-cfapi-cluster-sync-root-$uuid$") {
+        return $true
+    }
     if ($account -match "^$brand\.systemtest\.[a-z0-9_.-]+$") {
         return $relative -match "^$brand-cfapi-[a-z0-9-]+-$uuid$child"
     }
     return $false
+}
+
+function Test-MissingOrphanCandidate($id, $path, $tempRoot) {
+    # Check availability again on each candidate (including the pre-mutation
+    # re-read), not just at discovery. A detached temp volume is not a missing root.
+    return (Test-OrphanCandidate $id $path $tempRoot) -and
+        (Test-TempRootAvailable $tempRoot) -and
+        (Test-RootPathMissing $path) -and
+        (Test-TempRootAvailable $tempRoot)
 }
 
 if ($SelfTest) {
@@ -71,11 +90,17 @@ if ($SelfTest) {
         @('OtherProvider!sid!berrykeep.systemtest.abc', "$t\berrykeep-cfapi-case-$u", $false),
         @('BerryKeep!sid!berrykeep.systemtest.abc', "$t\berrykeep-cfapi-case-$u", $true),
         @('BerryKeep!sid!ironmesh.systemtest.abc', "$t\berrykeep-cfapi-case-$u", $true),
+        @('BerryKeep!sid!berrykeep.systemtest.cluster.load.0123456789abcdef', "$t\berrykeep-windows-cfapi-cluster-sync-root-$u", $true),
+        @('Ironmesh!sid!ironmesh.systemtest.cluster.load', "$t\ironmesh-windows-cfapi-cluster-sync-root-$u", $true),
+        @('BerryKeep!sid!berrykeep.systemtest.other', "$t\berrykeep-windows-cfapi-cluster-sync-root-$u", $false),
+        @('BerryKeep!sid!berrykeep.systemtest.cluster.load', "$t\berrykeep-windows-cfapi-other-$u", $false),
+        @('BerryKeep!sid!production', "$t\berrykeep-windows-cfapi-cluster-sync-root-$u", $false),
         @($testId, "$testPath\", $true)
     )
+    $regressions = @()
     foreach ($case in $cases) {
         if ((Test-OrphanCandidate $case[0] $case[1] $t) -ne $case[2]) {
-            throw "Unexpected eligibility: $($case[0]) [$($case[1])]"
+            $regressions += "Unexpected eligibility: $($case[0]) [$($case[1])]"
         }
     }
     if (-not (Test-OrphanCandidate $testId "D:\RedirectedTemp\berrykeep-placeholder-metadata-warm-ancestor-topology-$u\sync" '\\?\D:\RedirectedTemp')) {
@@ -86,6 +111,19 @@ if ($SelfTest) {
     try {
         $full = Normalize-RootPath $fixture
         $verbatim = if ($full.StartsWith('\\')) { '\\?\UNC\' + $full.Substring(2) } else { '\\?\' + $full }
+        $missingTemp = Join-Path $full 'unavailable-temp'
+        $roots = @(Get-ExistingTempRoots @($verbatim, $missingTemp))
+        if ($roots.Count -ne 1 -or $roots[0] -ne $full) {
+            $regressions += 'Temp-root discovery included an unavailable root or skipped an existing verbatim root'
+        }
+        $missingFixture = Join-Path $missingTemp "berrykeep-placeholder-metadata-warm-ancestor-topology-$u"
+        if (Test-MissingOrphanCandidate $testId $missingFixture $missingTemp) {
+            $regressions += 'An unavailable temp root was considered evidence of an orphan'
+        }
+        $missingFixture = Join-Path $full "berrykeep-placeholder-metadata-warm-ancestor-topology-$u"
+        if (-not (Test-MissingOrphanCandidate $testId $missingFixture $full)) {
+            $regressions += 'A genuine orphan under an available temp root was not recognized'
+        }
         if ((Test-RootPathMissing $full) -or (Test-RootPathMissing $verbatim)) {
             throw 'An existing root was incorrectly considered missing'
         }
@@ -96,6 +134,7 @@ if ($SelfTest) {
     } finally {
         [IO.Directory]::Delete($fixture, $false)
     }
+    if ($regressions.Count -gt 0) { throw ($regressions -join '; ') }
     Write-Output 'Orphan candidate tests passed.'
     return
 }
@@ -104,18 +143,18 @@ function Get-OrphanCandidate($key) {
     $users = Get-Item -LiteralPath ($key.PSPath + '\UserSyncRoots') -ErrorAction SilentlyContinue
     if (-not $users -or $users.GetValueNames().Count -ne 1) { return }
     $path = $users.GetValue($sid)
-    $eligible = $false
     foreach ($tempRoot in $tempRoots) {
-        if (Test-OrphanCandidate $key.PSChildName $path $tempRoot) {
-            $eligible = $true
-            break
+        if (Test-MissingOrphanCandidate $key.PSChildName $path $tempRoot) {
+            return [pscustomobject]@{ Id = $key.PSChildName; Path = $path }
         }
-    }
-    if ($eligible -and (Test-RootPathMissing $path)) {
-        [pscustomobject]@{ Id = $key.PSChildName; Path = $path }
     }
 }
 
+$tempRoots = @(Get-ExistingTempRoots @(
+    (Join-Path ([Environment]::GetFolderPath('UserProfile')) 'AppData\Local\Temp'),
+    $env:TEMP,
+    $env:BERRYKEEP_ORPHAN_TEMP
+))
 $failed = 0
 $found = 0
 $names = (Get-Item -LiteralPath $base).GetSubKeyNames()
