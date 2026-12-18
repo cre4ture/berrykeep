@@ -1616,7 +1616,10 @@ pub async fn wait_for_rendezvous_registered_endpoints(
     let http = reqwest::Client::new();
 
     for _ in 0..retries {
-        if let Ok(resp) = http.get(format!("{base_url}/control/presence")).send().await
+        if let Ok(resp) = http
+            .get(format!("{base_url}/control/presence"))
+            .send()
+            .await
             && let Ok(ok_resp) = resp.error_for_status()
             && let Ok(payload) = ok_resp.json::<serde_json::Value>().await
         {
