@@ -121,25 +121,8 @@ pub(crate) fn protect_signer_dir(data_dir: &Path) -> Result<()> {
             .context("failed restricting cluster signer directory permissions")?;
     }
     #[cfg(windows)]
-    protect_windows_signer_dir(&directory)?;
-    Ok(())
-}
-
-#[cfg(windows)]
-fn protect_windows_signer_dir(directory: &Path) -> Result<()> {
-    // Use the OS ACL implementation without unsafe bindings. The path is passed as
-    // an environment value, never interpolated into PowerShell source.
-    const SCRIPT: &str = include_str!("private_signer_acl.ps1");
-    let output = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-        .env("BERRYKEEP_PRIVATE_SIGNER_DIRECTORY", directory)
-        .output()
+    crate::windows_signer_acl::protect(&directory)
         .context("failed restricting Windows cluster signer directory ACL")?;
-    ensure!(
-        output.status.success(),
-        "failed restricting Windows cluster signer directory ACL: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     Ok(())
 }
 

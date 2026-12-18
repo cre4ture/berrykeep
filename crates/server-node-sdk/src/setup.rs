@@ -984,7 +984,7 @@ async fn start_new_cluster(
     ) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
+            Json(json!({ "error": format!("{err:#}") })),
         )
             .into_response();
     }

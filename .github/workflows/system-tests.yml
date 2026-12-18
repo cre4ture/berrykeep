@@ -40,6 +40,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+
       - name: Verify private signer Windows ACLs
         if: ${{ matrix.label == 'win' }}
         shell: powershell
@@ -76,9 +79,6 @@ jobs:
       - name: Install web workspace dependencies
         working-directory: web
         run: pnpm install --frozen-lockfile
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@nightly
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.10

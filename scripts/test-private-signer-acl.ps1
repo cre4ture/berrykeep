@@ -33,8 +33,23 @@ try {
     $keyPath = Join-Path $testDirectory 'test-key.txt'
     Set-Content -LiteralPath $keyPath -Value 'non-secret test material'
     Assert-PrivateAcl $keyPath
-    & powershell.exe -NoProfile -NonInteractive -Command $script
-    if ($LASTEXITCODE -ne 0) { throw "Repeated signer ACL command failed with exit $LASTEXITCODE" }
+    # Compile the exact std-only production helper as a small native probe, so
+    # Rust-to-PowerShell argument handling is covered without building the server.
+    $modulePath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../crates/server-node-sdk/src/windows_signer_acl.rs'))
+    $probeSource = Join-Path $testDirectory 'probe.rs'
+    $probeExecutable = Join-Path $testDirectory 'probe.exe'
+    @"
+#[path = r###"$modulePath"###]
+mod windows_signer_acl;
+fn main() {
+    let path = std::env::var_os("BERRYKEEP_PRIVATE_SIGNER_DIRECTORY").unwrap();
+    windows_signer_acl::protect(std::path::Path::new(&path)).unwrap();
+}
+"@ | Set-Content -LiteralPath $probeSource
+    & rustc --edition=2021 --crate-name signer_acl_probe $probeSource -o $probeExecutable
+    if ($LASTEXITCODE -ne 0) { throw "Signer ACL probe build failed with exit $LASTEXITCODE" }
+    & $probeExecutable
+    if ($LASTEXITCODE -ne 0) { throw "Native signer ACL command failed with exit $LASTEXITCODE" }
     Assert-PrivateAcl $testDirectory
     Assert-PrivateAcl $keyPath
     Write-Host 'Private signer ACL creation, inheritance, and repeated application passed.'

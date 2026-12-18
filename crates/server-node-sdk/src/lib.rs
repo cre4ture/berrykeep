@@ -185,6 +185,8 @@ mod transport_service;
 mod ui;
 mod web_maps;
 mod web_service_proxy;
+#[cfg(windows)]
+mod windows_signer_acl;
 
 #[cfg(test)]
 use gallery_sync::GallerySyncScope;
