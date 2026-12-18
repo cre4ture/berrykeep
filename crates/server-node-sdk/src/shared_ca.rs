@@ -169,6 +169,30 @@ pub(crate) fn usable_signing_key(
     }
 }
 
+pub(crate) fn usable_public_signing_key(
+    public_ca_pem: Option<&str>,
+    cluster_ca_pem: Option<&str>,
+    public_key_pem: Option<&str>,
+    cluster_key_pem: Option<&str>,
+) -> Option<String> {
+    let public_root = public_ca_pem.or(cluster_ca_pem);
+    usable_signing_key(public_root, public_key_pem).or_else(|| {
+        let same_ca = public_root
+            .zip(cluster_ca_pem)
+            .is_some_and(|(public, cluster)| {
+                CertificateDer::from_pem_slice(public.as_bytes())
+                    .ok()
+                    .zip(CertificateDer::from_pem_slice(cluster.as_bytes()).ok())
+                    .is_some_and(|(public, cluster)| public == cluster)
+            });
+        // A separate public CA normally has no local private key. Its absence
+        // must not be reported as a mismatched cluster signing key.
+        same_ca
+            .then(|| usable_signing_key(public_root, cluster_key_pem))
+            .flatten()
+    })
+}
+
 pub(crate) fn can_issue_node_enrollment(
     state: &crate::ServerState,
     public_tls: bool,

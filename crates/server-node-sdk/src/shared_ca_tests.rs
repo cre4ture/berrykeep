@@ -134,6 +134,40 @@ async fn shared_ca_stale_configured_keys_cannot_sign_or_suppress_the_issuer_fall
 }
 
 #[tokio::test]
+async fn shared_ca_separate_public_ca_without_its_key_is_not_a_configuration_warning() {
+    struct WarningCounter(Arc<AtomicUsize>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarningCounter {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+    let (mut state, _) = state_with_cluster_ca().await;
+    state.network.public_ca_pem = Some(generate_test_internal_ca().0);
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let subscriber = tracing_subscriber::layer::SubscriberExt::with(
+        tracing_subscriber::registry(),
+        WarningCounter(warnings.clone()),
+    );
+    tracing::subscriber::with_default(subscriber, || {
+        let trust = crate::load_live_trust_material(&state).unwrap();
+        assert!(trust.internal_ca_key_pem.is_some());
+        assert!(trust.public_ca_key_pem.is_none());
+    });
+    assert_eq!(
+        warnings.load(Ordering::SeqCst),
+        0,
+        "a supported external public CA without its private key must not emit warnings"
+    );
+    cleanup_test_state(&state).await;
+}
+
+#[tokio::test]
 async fn shared_ca_issuerless_node_starts_auto_renew_before_receiving_a_key() {
     let (mut state, _) = state_with_cluster_ca().await;
     let path = install_enrollment(&mut state).await;
@@ -264,6 +298,10 @@ async fn shared_ca_renews_locally_after_origin_loss_including_last_survivor_rest
         let renewed = transport_sdk::NodeEnrollmentPackage::from_path(&path).unwrap();
         assert_eq!(renewed.bootstrap.node_id, state.node_id);
         assert_eq!(renewed.bootstrap.cluster_id, state.cluster_id);
+        assert_eq!(
+            renewed.bootstrap.enrollment_issuer_url, previous.bootstrap.enrollment_issuer_url,
+            "self-renewal must preserve the original remote issuer fallback"
+        );
         assert_ne!(
             previous.internal_tls_material.unwrap().key_pem,
             renewed.internal_tls_material.unwrap().key_pem
@@ -278,6 +316,13 @@ async fn shared_ca_renews_locally_after_origin_loss_including_last_survivor_rest
             crate::renew_node_enrollment_package(&state, &path, None, true)
                 .await
                 .unwrap()
+        );
+        assert!(
+            transport_sdk::NodeEnrollmentPackage::from_path(&path)
+                .unwrap()
+                .bootstrap
+                .enrollment_issuer_url
+                .is_none()
         );
 
         state.cluster.lock().await.retire_node(state.node_id);
@@ -417,6 +462,13 @@ async fn shared_ca_crosses_real_mtls_then_survivor_renews_with_origin_offline() 
     listener.set_nonblocking(true).unwrap();
     let source_url = format!("https://{}", listener.local_addr().unwrap());
     register_cluster_node(
+        &source,
+        source.node_id,
+        Some(&source_url),
+        Some(&source_url),
+    )
+    .await;
+    register_cluster_node(
         &target,
         source.node_id,
         Some(&source_url),
@@ -500,6 +552,30 @@ async fn shared_ca_crosses_real_mtls_then_survivor_renews_with_origin_offline() 
         !crate::shared_ca::synchronize_once(&target).await.unwrap(),
         "already installed material needs no further transfer"
     );
+    assert!(
+        crate::renew_node_enrollment_package(&target, &target_enrollment, None, true)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        transport_sdk::NodeEnrollmentPackage::from_path(&target_enrollment)
+            .unwrap()
+            .bootstrap
+            .enrollment_issuer_url
+            .as_deref(),
+        Some(source_url.as_str())
+    );
+    std::fs::remove_file(crate::shared_ca::material_path(
+        target.managed_paths.data_dir(),
+    ))
+    .unwrap();
+    assert!(
+        crate::renew_node_enrollment_package(&target, &target_enrollment, None, true)
+            .await
+            .unwrap(),
+        "losing local signing authority after self-renewal must preserve remote renewal"
+    );
+    assert!(crate::shared_ca::synchronize_once(&target).await.unwrap());
     shutdown.shutdown();
     server.await.unwrap();
     assert!(

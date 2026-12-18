@@ -4798,11 +4798,11 @@ async fn renew_node_enrollment_package(
         && package.bootstrap.node_id == state.node_id;
     let use_local_signer = local_package
         && shared_ca::can_issue_node_enrollment(state, package.public_tls_material.is_some())?;
-    let renewed = if use_local_signer
+    let renew_locally = use_local_signer
         || issuer_url
             .as_deref()
-            .is_some_and(|url| is_local_node_enrollment_issuer_url(state, url))
-    {
+            .is_some_and(|url| is_local_node_enrollment_issuer_url(state, url));
+    let mut renewed = if renew_locally {
         if package.bootstrap.cluster_id != state.cluster_id
             || package.bootstrap.node_id != state.node_id
         {
@@ -4819,10 +4819,10 @@ async fn renew_node_enrollment_package(
         .await
         .map_err(|(_, error)| anyhow!("local node enrollment renewal failed: {error}"))?
     } else {
-        let issuer_url = issuer_url.context(
+        let issuer_url = issuer_url.as_deref().context(
             "node enrollment renewal requires a local signer or bootstrap.enrollment_issuer_url",
         )?;
-        let issuer_node = resolve_node_enrollment_issuer_descriptor(state, &issuer_url).await?;
+        let issuer_node = resolve_node_enrollment_issuer_descriptor(state, issuer_url).await?;
         let response = execute_peer_request(
             state,
             &issuer_node,
@@ -4855,6 +4855,11 @@ async fn renew_node_enrollment_package(
             .json::<NodeEnrollmentRenewResponse>()
             .context("failed decoding node enrollment renewal response")?
     };
+    // Self-renewal grants no new remote issuer. Keep the compatibility fallback
+    // for a later loss of local signing material, including issuerless packages.
+    if renew_locally || renewed.enrollment_issuer_url.is_none() {
+        renewed.enrollment_issuer_url = issuer_url;
+    }
     let renewed = merge_node_enrollment_renew_response(package, renewed)?;
     renewed.validate()?;
     renewed.write_to_path(enrollment_path)?;
@@ -5800,10 +5805,12 @@ fn load_live_trust_material(state: &ServerState) -> Result<LiveTrustMaterial> {
             state.network.internal_ca_key_pem.as_deref(),
         )
     });
-    let public_root = public_ca_pem.as_deref().or(cluster_ca_pem.as_deref());
-    let public_ca_key_pem =
-        shared_ca::usable_signing_key(public_root, state.network.public_ca_key_pem.as_deref())
-            .or_else(|| shared_ca::usable_signing_key(public_root, internal_ca_key_pem.as_deref()));
+    let public_ca_key_pem = shared_ca::usable_public_signing_key(
+        public_ca_pem.as_deref(),
+        cluster_ca_pem.as_deref(),
+        state.network.public_ca_key_pem.as_deref(),
+        internal_ca_key_pem.as_deref(),
+    );
     let rendezvous_ca_pem = bootstrap_trust_roots
         .rendezvous_ca_pem
         .clone()
@@ -7915,10 +7922,12 @@ async fn run_inner(
     let internal_ca_key_pem = shared.map(|material| material.ca_key_pem).or_else(|| {
         shared_ca::usable_signing_key(cluster_ca_pem.as_deref(), internal_ca_key_pem.as_deref())
     });
-    let public_root = public_ca_pem.as_deref().or(cluster_ca_pem.as_deref());
-    let public_ca_key_pem =
-        shared_ca::usable_signing_key(public_root, configured_public_ca_key_pem.as_deref())
-            .or_else(|| shared_ca::usable_signing_key(public_root, internal_ca_key_pem.as_deref()));
+    let public_ca_key_pem = shared_ca::usable_public_signing_key(
+        public_ca_pem.as_deref(),
+        cluster_ca_pem.as_deref(),
+        configured_public_ca_key_pem.as_deref(),
+        internal_ca_key_pem.as_deref(),
+    );
     let configured_rendezvous_service_ca_pem = config
         .rendezvous_ca_cert_path
         .clone()

@@ -66,7 +66,9 @@ older nodes do not participate in automatic key distribution.
 
 Node enrollment renewal prefers a local signer whenever the node can issue all
 TLS roles in its enrollment. The original `enrollment_issuer_url` remains the
-compatibility fallback for nodes without local signing material. The default
+compatibility fallback for nodes without local signing material. Self-renewal
+preserves that URL, including when the node later loses its local signing
+authority. The default
 30-day certificate lifetime and six-day renewal window are unchanged.
 
 Acquired material becomes available immediately to node and device certificate
