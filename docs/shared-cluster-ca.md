@@ -35,7 +35,11 @@ Responses are bound to the protocol version, cluster, source node, and intended
 recipient and have `Cache-Control: no-store, private`. The receiver verifies that
 the CA certificate exactly matches its installed trust anchor and that the
 private key matches the certificate. The transfer cannot replace a trust root.
-Authorization is checked again before the received key is persisted.
+Received material is validated and synced to a private staged file on a blocking
+worker before the final membership check. Only its atomic publication as the
+active signer is protected by the membership and renewal locks. The publication
+worker retains those locks even if its caller is cancelled, so retirement cannot
+race an unfinished import.
 
 A stale, expired, mismatched, or corrupt cached copy is never used to sign.
 It is logged and ignored so it cannot block ordinary startup or the configured

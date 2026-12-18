@@ -100,10 +100,14 @@ impl SharedCaMaterial {
     }
 
     pub(crate) fn persist(&self, data_dir: &Path) -> Result<()> {
+        self.prepare(data_dir)?.commit()
+    }
+
+    fn prepare(&self, data_dir: &Path) -> Result<common::atomic_file::PreparedWrite> {
         self.validate(&self.ca_cert_pem)?;
         protect_signer_dir(data_dir)?;
-        common::atomic_file::write(&material_path(data_dir), &serde_json::to_vec(self)?)
-            .context("failed persisting shared cluster signing material")
+        common::atomic_file::prepare(&material_path(data_dir), &serde_json::to_vec(self)?)
+            .context("failed preparing shared cluster signing material")
     }
 }
 
@@ -306,17 +310,23 @@ async fn fetch(
         "shared CA response exceeds size limit"
     );
     let transfer: SharedCaTransfer = response.json()?;
-    let trust = crate::load_live_trust_material(state)?;
-    transfer.validate(
-        state.cluster_id,
-        peer.node_id,
-        state.node_id,
-        trust
-            .cluster_ca_pem
-            .as_deref()
-            .context("missing installed cluster trust anchor")?,
-    )?;
-    Ok(Some(transfer))
+    let validate_state = state.clone();
+    let source_node_id = peer.node_id;
+    tokio::task::spawn_blocking(move || -> Result<Option<SharedCaTransfer>> {
+        let trust = crate::load_live_trust_material(&validate_state)?;
+        transfer.validate(
+            validate_state.cluster_id,
+            source_node_id,
+            validate_state.node_id,
+            trust
+                .cluster_ca_pem
+                .as_deref()
+                .context("missing installed cluster trust anchor")?,
+        )?;
+        Ok(Some(transfer))
+    })
+    .await
+    .context("shared CA validation task failed")?
 }
 
 /// Validate the actual plan immediately before execution so a reachability
@@ -358,23 +368,17 @@ pub(crate) async fn synchronize_once(state: &ServerState) -> Result<bool> {
             })
             .collect::<Vec<_>>()
     };
-    let local = match local_material(state) {
-        Ok(material) => material,
+    let local_state = state.clone();
+    match tokio::task::spawn_blocking(move || synchronize_local_copy(&local_state))
+        .await
+        .context("local shared CA synchronization task failed")?
+    {
+        Ok(Some(changed)) => return Ok(changed),
+        Ok(None) => {}
         Err(error) => {
             tracing::warn!(%error, "local cluster signing material is unavailable; trying admitted peers");
-            None
         }
     };
-    if let Some(material) = local {
-        if !matches!(
-            load(state.managed_paths.data_dir(), &material.ca_cert_pem),
-            Ok(Some(_))
-        ) {
-            material.persist(state.managed_paths.data_dir())?;
-            return Ok(true);
-        }
-        return Ok(false);
-    }
     let requests = peers
         .into_iter()
         .map(|peer| async move { (peer.node_id, fetch(state, &peer).await) });
@@ -388,29 +392,71 @@ pub(crate) async fn synchronize_once(state: &ServerState) -> Result<bool> {
                 continue;
             }
         };
-        let _renewal = state.network.node_enrollment_renewal_lock.lock().await;
-        let membership = state.membership.state.lock().await;
-        let cluster = state.cluster.lock().await;
+        install_from_peer(state, source_node_id, transfer.material).await?;
+        tracing::info!(%source_node_id, "persisted shared cluster signing material from an admitted peer");
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn synchronize_local_copy(state: &ServerState) -> Result<Option<bool>> {
+    let Some(material) = local_material(state)? else {
+        return Ok(None);
+    };
+    let changed = !matches!(
+        load(state.managed_paths.data_dir(), &material.ca_cert_pem),
+        Ok(Some(_))
+    );
+    if changed {
+        material.persist(state.managed_paths.data_dir())?;
+    }
+    Ok(Some(changed))
+}
+
+pub(crate) async fn install_from_peer(
+    state: &ServerState,
+    source_node_id: NodeId,
+    material: SharedCaMaterial,
+) -> Result<()> {
+    let renewal = state
+        .network
+        .node_enrollment_renewal_lock
+        .clone()
+        .lock_owned()
+        .await;
+    let prepare_state = state.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let trust = crate::load_live_trust_material(&prepare_state)?;
+        material.validate(
+            trust
+                .cluster_ca_pem
+                .as_deref()
+                .context("missing installed cluster trust anchor")?,
+        )?;
+        material.prepare(prepare_state.managed_paths.data_dir())
+    })
+    .await
+    .context("shared CA preparation task failed")??;
+    // Only the final atomic replacement is protected by membership locks.
+    // Acquire them in the worker, so waiting for a worker never stalls peer
+    // requests. Cancellation cannot release authorization before publication.
+    let publication_state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let _renewal = renewal;
+        let membership = publication_state.membership.state.blocking_lock();
+        let cluster = publication_state.cluster.blocking_lock();
         ensure!(
-            !cluster.is_retired(state.node_id)
+            !cluster.is_retired(publication_state.node_id)
                 && !cluster.is_retired(source_node_id)
                 && cluster.membership_ready()
                 && cluster.node(source_node_id).is_some()
                 && membership.peer_is_current(source_node_id),
             "cluster membership changed during signing material transfer"
         );
-        let trust = crate::load_live_trust_material(state)?;
-        transfer.material.validate(
-            trust
-                .cluster_ca_pem
-                .as_deref()
-                .context("missing installed cluster trust anchor")?,
-        )?;
-        transfer.material.persist(state.managed_paths.data_dir())?;
-        tracing::info!(%source_node_id, "persisted shared cluster signing material from an admitted peer");
-        return Ok(true);
-    }
-    Ok(false)
+        prepared.commit()
+    })
+    .await
+    .context("shared CA publication task failed")?
 }
 
 pub(crate) fn spawn_synchronizer(state: ServerState, interval_secs: u64) {

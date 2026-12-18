@@ -168,6 +168,32 @@ async fn shared_ca_separate_public_ca_without_its_key_is_not_a_configuration_war
 }
 
 #[tokio::test]
+async fn shared_ca_staged_import_is_not_published_after_source_retirement() {
+    let (mut state, material) = state_with_cluster_ca().await;
+    install_enrollment(&mut state).await;
+    state.network.internal_ca_key_pem = None;
+    let source = NodeId::new_v4();
+    register_cluster_node(&state, source, None, Some("https://approved.example")).await;
+    state.cluster.lock().await.retire_node(source);
+    assert!(
+        crate::shared_ca::install_from_peer(&state, source, material)
+            .await
+            .is_err()
+    );
+    assert!(!crate::shared_ca::material_path(state.managed_paths.data_dir()).exists());
+    assert_eq!(
+        std::fs::read_dir(crate::setup::managed_signer_dir(
+            state.managed_paths.data_dir()
+        ))
+        .unwrap()
+        .count(),
+        0,
+        "denied publication must discard its private staged copy"
+    );
+    cleanup_test_state(&state).await;
+}
+
+#[tokio::test]
 async fn shared_ca_issuerless_node_starts_auto_renew_before_receiving_a_key() {
     let (mut state, _) = state_with_cluster_ca().await;
     let path = install_enrollment(&mut state).await;
