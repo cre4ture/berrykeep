@@ -12,6 +12,12 @@ It is responsible for:
 
 ## Behavioral Notes
 
+When registering the same account at a new path, the adapter reuses the sole
+owned Explorer registration ID if its previous directory is missing. It does
+not automatically relocate an existing directory or choose between multiple
+different registrations; explicitly unregister the old paths first. An exact
+account/path match remains preferred over stale registrations at other paths.
+
 ### Remove abandoned test registrations
 
 Ordinary provider shutdown preserves the sync root for reconnect. Explicit

@@ -969,10 +969,13 @@ fn register_sync_root_with_shell_writer(
     })?;
 
     // Retain the actual ID of a registration made by an earlier client,
-    // rather than creating a second Explorer entry when the encoded SID changed.
+    // including when its previous directory is gone, rather than creating a
+    // second Explorer entry when the encoded SID changed.
     let resolve_id = || -> Result<SyncRootId> {
-        match crate::shell_registration::find(&registration.sync_root_id, &registration.root_path)?
-        {
+        match crate::shell_registration::find_for_registration(
+            &registration.sync_root_id,
+            &registration.root_path,
+        )? {
             Some(id) => Ok(id),
             None => build_shell_sync_root_id(registration),
         }
@@ -3019,6 +3022,44 @@ mod tests {
         let trailing = PathBuf::from(format!("{}\\", root.display()));
         unregister_sync_root_with_account(&trailing, Some(&registration.sync_root_id)).unwrap();
         assert!(!crate::shell_registration::is_registered(&id).unwrap());
+    }
+
+    #[test]
+    fn registration_reuses_shell_id_after_old_root_directory_is_removed() {
+        let unique = uuid::Uuid::new_v4();
+        let old_root = std::env::temp_dir().join(format!("berrykeep-registration-refresh-{unique}"));
+        let new_root = std::env::temp_dir().join(format!("berrykeep-registration-failure-{unique}"));
+        let account = format!("registration-refresh-{unique}");
+        let cluster_id = uuid::Uuid::new_v4();
+        let old = SyncRootRegistration::new(
+            account.clone(),
+            "BerryKeep Test",
+            &old_root,
+            cluster_id,
+            None,
+        );
+        let mut guard = TestSyncRootGuard::new(&old);
+        let id = build_shell_sync_root_id(&old).unwrap();
+        register_sync_root(&old).unwrap();
+        std::fs::remove_dir(&old_root).unwrap();
+
+        let new = SyncRootRegistration::new(
+            account.clone(),
+            "BerryKeep Test",
+            &new_root,
+            cluster_id,
+            None,
+        );
+        guard.root_path = new_root.clone();
+        register_sync_root(&new).unwrap();
+        let actual = crate::shell_registration::find(&account, &new_root)
+            .unwrap()
+            .expect("new path should be registered");
+        assert_eq!(
+            actual.as_hstring().to_string_lossy(),
+            id.as_hstring().to_string_lossy()
+        );
+        assert!(crate::shell_registration::find(&account, &old_root).is_err());
     }
 
     #[test]

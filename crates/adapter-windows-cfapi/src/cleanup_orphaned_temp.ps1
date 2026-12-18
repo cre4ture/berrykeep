@@ -40,6 +40,14 @@ function Get-ComparablePath([string]$Path) {
     return (Get-ComparablePath $parent) + '\' + [IO.Path]::GetFileName($full)
 }
 
+function Get-ExistingTempRoots([string[]]$Paths) {
+    # Canonicalized Rust paths have a verbatim prefix that PowerShell's
+    # FileSystem provider may not recognize. Normalize before testing existence.
+    $Paths | Where-Object { $_ } | ForEach-Object { Get-ComparablePath $_ } |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Container -ErrorAction Stop } |
+        Select-Object -Unique
+}
+
 function Test-Within([string]$Path, [string]$Parent) {
     return $Path.Equals($Parent, [StringComparison]::OrdinalIgnoreCase) -or
         $Path.StartsWith($Parent.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
@@ -158,6 +166,12 @@ if ($SelfTest) {
     $null = [IO.Directory]::CreateDirectory($state)
     $null = [IO.Directory]::CreateDirectory($outside)
     try {
+        $full = Get-ComparablePath $fixture
+        $verbatim = if ($full.StartsWith('\\')) { '\\?\UNC\' + $full.Substring(2) } else { '\\?\' + $full }
+        $roots = @(Get-ExistingTempRoots @($verbatim, ($verbatim + '\missing')))
+        if ($roots.Count -ne 1 -or $roots[0] -ne $full) {
+            throw 'Configured verbatim temp root was not recognized or a missing root was included'
+        }
         $future = [DateTime]::UtcNow.AddMinutes(5)
         $past = [DateTime]::UtcNow.Subtract($minimumAge)
         if (@(Get-EmptyTreePlan $dir $past).Count -ne 0) { throw 'Recent tree eligible' }
@@ -201,12 +215,11 @@ if ($SelfTest) {
 if ($Apply) { Assert-Quiescent }
 $registered = @(Get-RegisteredPaths)
 $cutoff = [DateTime]::UtcNow.Subtract($minimumAge)
-$tempRoots = @(
+$tempRoots = @(Get-ExistingTempRoots @(
     (Join-Path ([Environment]::GetFolderPath('UserProfile')) 'AppData\Local\Temp'),
     $env:TEMP,
     $env:BERRYKEEP_ORPHAN_TEMP
-) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) } |
-    ForEach-Object { Get-ComparablePath $_ } | Select-Object -Unique
+))
 $found = 0
 $removed = 0
 $failed = 0

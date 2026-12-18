@@ -240,20 +240,84 @@ fn same_path(left: &Path, right: &Path) -> Result<bool> {
     Ok(result == CSTR_EQUAL)
 }
 
+#[derive(Default)]
+struct RegistrationMatches {
+    exact: Option<SyncRootId>,
+    different: Vec<(SyncRootId, PathBuf)>,
+}
+
+impl RegistrationMatches {
+    fn record(
+        &mut self,
+        id: SyncRootId,
+        registered_path: PathBuf,
+        requested_path: &Path,
+    ) -> Result<()> {
+        if same_path(requested_path, &registered_path)? {
+            ensure!(
+                self.exact.is_none(),
+                "multiple Explorer registrations match the same account and path"
+            );
+            self.exact = Some(id);
+        } else {
+            self.different.push((id, registered_path));
+        }
+        Ok(())
+    }
+
+    fn for_unregister(self, account: &str) -> Result<Option<SyncRootId>> {
+        if self.exact.is_none() && !self.different.is_empty() {
+            bail!("sync-root account {account} is registered for a different path");
+        }
+        Ok(self.exact)
+    }
+
+    fn for_registration(self, account: &str) -> Result<Option<SyncRootId>> {
+        if let Some(id) = self.exact {
+            return Ok(Some(id));
+        }
+        let mut different = self.different;
+        ensure!(
+            different.len() <= 1,
+            "multiple Explorer registrations for account {account}; explicitly unregister the old roots first"
+        );
+        let Some((id, old_path)) = different.pop() else {
+            return Ok(None);
+        };
+        // Reuse the sole owned ID after its directory was removed.
+        // Do not silently move a registration away from an existing root.
+        ensure!(
+            !old_path.try_exists()?,
+            "sync-root account {account} is registered for an existing different path {}; explicitly unregister it first",
+            old_path.display()
+        );
+        Ok(Some(id))
+    }
+}
+
 /// Find the actual Explorer ID by account AND the owning user's registered path.
 /// Legacy clients sometimes encoded an incorrect SID in the ID, so use the
 /// UserSyncRoots ownership value, not the embedded ID's SID, as authority.
 pub(crate) fn find(account: &str, path: &Path) -> Result<Option<SyncRootId>> {
+    find_owned(account, path)?.for_unregister(account)
+}
+
+/// Registration may deliberately reuse a unique ID whose previous path is gone;
+/// explicit unregister must still require an exact path match.
+pub(crate) fn find_for_registration(account: &str, path: &Path) -> Result<Option<SyncRootId>> {
+    find_owned(account, path)?.for_registration(account)
+}
+
+fn find_owned(account: &str, path: &Path) -> Result<RegistrationMatches> {
     ensure!(
         !account.trim().is_empty() && !account.contains(['!', '\\', '\0']),
         "invalid sync root account ID"
     );
     let sid = current_user_sid()?;
     let Some(manager) = open(HKEY_LOCAL_MACHINE, SYNC_ROOT_MANAGER)? else {
-        return Ok(None);
+        return Ok(RegistrationMatches::default());
     };
-    let mut found = None;
-    let mut different_path = false;
+    let mut matches = RegistrationMatches::default();
     for index in 0.. {
         let mut name = [0u16; 512];
         let mut len = name.len() as u32;
@@ -297,28 +361,133 @@ pub(crate) fn find(account: &str, path: &Path) -> Result<Option<SyncRootId>> {
             );
             continue;
         };
-        if !same_path(path, &registered_path)? {
-            different_path = true;
-            continue;
-        }
-        ensure!(
-            found.is_none(),
-            "multiple Explorer registrations match the same account and path"
-        );
-        found = Some(build_id(
-            U16String::from_str(registered_sid),
-            registered_account,
-        )?);
+        matches.record(
+            build_id(U16String::from_str(registered_sid), registered_account)?,
+            registered_path,
+            path,
+        )?;
     }
-    if different_path {
-        bail!("sync-root account {account} is registered for a different path");
-    }
-    Ok(found)
+    Ok(matches)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_id(sid: &str) -> SyncRootId {
+        build_id(U16String::from_str(sid), "test-selection").unwrap()
+    }
+
+    #[test]
+    fn exact_registration_wins_over_different_path_regardless_of_order() {
+        let parent = std::env::temp_dir();
+        let wanted = parent.join("berrykeep-selection-wanted");
+        let other = parent.join("berrykeep-selection-other");
+        for reverse in [false, true] {
+            for registering in [false, true] {
+                let exact = test_id("S-1-5-21-100-200-300-1001");
+                let expected = exact.as_hstring().to_string_lossy();
+                let stale = test_id("S-1-5-21-100-200-300-1002");
+                let mut entries = [(exact, wanted.clone()), (stale, other.clone())];
+                if reverse {
+                    entries.reverse();
+                }
+                let mut matches = RegistrationMatches::default();
+                for (id, path) in entries {
+                    matches.record(id, path, &wanted).unwrap();
+                }
+                let selected = if registering {
+                    matches.for_registration("test-selection")
+                } else {
+                    matches.for_unregister("test-selection")
+                };
+                assert_eq!(
+                    selected.unwrap().unwrap().as_hstring().to_string_lossy(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unregister_rejects_different_path_but_registration_reuses_unique_missing_root() {
+        let parent = std::env::temp_dir();
+        let missing = parent.join(format!(
+            "berrykeep-selection-missing-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let wanted = parent.join("berrykeep-selection-wanted");
+        let mut matches = RegistrationMatches::default();
+        matches
+            .record(
+                test_id("S-1-5-21-100-200-300-1001"),
+                missing.clone(),
+                &wanted,
+            )
+            .unwrap();
+        assert!(matches.for_unregister("test-selection").is_err());
+
+        let mut matches = RegistrationMatches::default();
+        let id = test_id("S-1-5-21-100-200-300-1001");
+        let expected = id.as_hstring().to_string_lossy();
+        matches.record(id, missing, &wanted).unwrap();
+        assert_eq!(
+            matches
+                .for_registration("test-selection")
+                .unwrap()
+                .unwrap()
+                .as_hstring()
+                .to_string_lossy(),
+            expected
+        );
+    }
+
+    #[test]
+    fn registration_refuses_existing_or_ambiguous_different_roots() {
+        let parent = std::env::temp_dir();
+        let wanted = parent.join("berrykeep-selection-wanted");
+        let mut matches = RegistrationMatches::default();
+        matches
+            .record(
+                test_id("S-1-5-21-100-200-300-1001"),
+                parent.clone(),
+                &wanted,
+            )
+            .unwrap();
+        assert!(matches.for_registration("test-selection").is_err());
+
+        let mut matches = RegistrationMatches::default();
+        for sid in ["S-1-5-21-100-200-300-1001", "S-1-5-21-100-200-300-1002"] {
+            let missing = parent.join(format!(
+                "berrykeep-selection-missing-{}",
+                uuid::Uuid::new_v4()
+            ));
+            matches.record(test_id(sid), missing, &wanted).unwrap();
+        }
+        assert!(matches.for_registration("test-selection").is_err());
+    }
+
+    #[test]
+    fn duplicate_exact_matches_are_rejected() {
+        let wanted = std::env::temp_dir().join("berrykeep-selection-wanted");
+        let mut matches = RegistrationMatches::default();
+        matches
+            .record(
+                test_id("S-1-5-21-100-200-300-1001"),
+                wanted.clone(),
+                &wanted,
+            )
+            .unwrap();
+        assert!(
+            matches
+                .record(
+                    test_id("S-1-5-21-100-200-300-1002"),
+                    wanted.clone(),
+                    &wanted,
+                )
+                .is_err()
+        );
+    }
 
     #[test]
     fn missing_path_normalizes_existing_parent_and_trailing_separator() {

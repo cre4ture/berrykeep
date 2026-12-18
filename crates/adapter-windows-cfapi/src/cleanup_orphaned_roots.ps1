@@ -21,6 +21,12 @@ $tempRoots = @(
     $env:BERRYKEEP_ORPHAN_TEMP
 ) | Where-Object { $_ } | ForEach-Object { Normalize-RootPath $_ } | Select-Object -Unique
 
+function Test-RootPathMissing([string]$path) {
+    # PowerShell 5.1 does not reliably resolve verbatim filesystem paths.
+    # Eligibility and existence checks must use the same normalized path.
+    return -not (Test-Path -LiteralPath (Normalize-RootPath $path) -ErrorAction Stop)
+}
+
 # Restrict both the account ID and the registered path to known test fixtures.
 # An absent production path (e.g. a disconnected disk) is never sufficient.
 function Test-OrphanCandidate($id, $path, $tempRoot) {
@@ -75,6 +81,21 @@ if ($SelfTest) {
     if (-not (Test-OrphanCandidate $testId "D:\RedirectedTemp\berrykeep-placeholder-metadata-warm-ancestor-topology-$u\sync" '\\?\D:\RedirectedTemp')) {
         throw 'Redirected or verbatim temp root was not recognized'
     }
+    $fixture = Join-Path ([IO.Path]::GetTempPath()) ("berrykeep-orphan-selftest-" + [guid]::NewGuid())
+    $null = [IO.Directory]::CreateDirectory($fixture)
+    try {
+        $full = Normalize-RootPath $fixture
+        $verbatim = if ($full.StartsWith('\\')) { '\\?\UNC\' + $full.Substring(2) } else { '\\?\' + $full }
+        if ((Test-RootPathMissing $full) -or (Test-RootPathMissing $verbatim)) {
+            throw 'An existing root was incorrectly considered missing'
+        }
+        if (-not (Test-RootPathMissing ($full + '\missing')) -or
+            -not (Test-RootPathMissing ($verbatim + '\missing'))) {
+            throw 'A genuinely missing root was not recognized'
+        }
+    } finally {
+        [IO.Directory]::Delete($fixture, $false)
+    }
     Write-Output 'Orphan candidate tests passed.'
     return
 }
@@ -90,8 +111,7 @@ function Get-OrphanCandidate($key) {
             break
         }
     }
-    if ($eligible -and
-        -not (Test-Path -LiteralPath $path -ErrorAction Stop)) {
+    if ($eligible -and (Test-RootPathMissing $path)) {
         [pscustomobject]@{ Id = $key.PSChildName; Path = $path }
     }
 }
