@@ -294,7 +294,7 @@ struct RegisterArgs {
 struct UnregisterArgs {
     #[arg(long)]
     root_path: String,
-    /// Account ID of a system-test root, even if its directory is already gone.
+    /// Original account ID (required for explicit removal when the directory is missing).
     #[arg(long)]
     sync_root_id: Option<String>,
 }
@@ -348,20 +348,9 @@ pub fn cli_main() -> anyhow::Result<()> {
         }
         Commands::Unregister(args) => {
             let path = PathBuf::from(args.root_path);
-            if let Some(account) = args.sync_root_id.as_deref() {
-                if !path.try_exists()? && account.starts_with("berrykeep.systemtest.") {
-                    let id = crate::runtime::build_shell_sync_root_id_for_account(account)?;
-                    return cleanup_orphaned_roots(
-                        true,
-                        Some((id.as_hstring().to_string_lossy(), path)),
-                    );
-                }
-            }
             unregister_sync_root_with_account(&path, args.sync_root_id.as_deref())
         }
-        Commands::CleanupOrphanedRoots(args) => {
-            cleanup_orphaned_roots(args.apply && !args.dry_run, None)
-        }
+        Commands::CleanupOrphanedRoots(args) => cleanup_orphaned_roots(args.apply && !args.dry_run),
         Commands::Pin(args) => pin_placeholder_locally(args),
         Commands::CancelHydration(args) => cancel_placeholder_hydration(args),
 
@@ -369,7 +358,7 @@ pub fn cli_main() -> anyhow::Result<()> {
     }
 }
 
-fn cleanup_orphaned_roots(apply: bool, single: Option<(String, PathBuf)>) -> anyhow::Result<()> {
+fn cleanup_orphaned_roots(apply: bool) -> anyhow::Result<()> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let system_root =
@@ -380,13 +369,10 @@ fn cleanup_orphaned_roots(apply: bool, single: Option<(String, PathBuf)>) -> any
     command
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"])
         .stdin(Stdio::piped())
-        .env_remove("BERRYKEEP_ORPHAN_ID")
-        .env_remove("BERRYKEEP_ORPHAN_PATH");
-    if let Some((id, path)) = single {
-        command
-            .env("BERRYKEEP_ORPHAN_ID", id)
-            .env("BERRYKEEP_ORPHAN_PATH", path);
-    }
+        .env(
+            "BERRYKEEP_ORPHAN_TEMP",
+            crate::shell_registration::normalize_path(&std::env::temp_dir())?,
+        );
     let mut child = command.spawn()?;
     let script = include_str!("cleanup_orphaned_roots.ps1");
     let argument = if apply { "-Apply" } else { "" };

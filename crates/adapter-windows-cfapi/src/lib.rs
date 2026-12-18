@@ -16,6 +16,7 @@ pub mod monitor;
 pub mod placeholder_metadata;
 pub mod register;
 pub mod runtime;
+pub(crate) mod shell_registration;
 pub mod snapshot_cache;
 pub mod sync_root_identity;
 pub(crate) mod windows_status;
@@ -65,13 +66,13 @@ impl Drop for TestSyncRootGuard {
             }
             return;
         }
-        if let Err(error) = std::fs::remove_dir_all(&self.root_path) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                eprintln!(
-                    "failed to remove test sync root {}: {error}",
-                    self.root_path.display()
-                );
-            }
+        if let Err(error) = std::fs::remove_dir_all(&self.root_path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "failed to remove test sync root {}: {error}",
+                self.root_path.display()
+            );
         }
     }
 }

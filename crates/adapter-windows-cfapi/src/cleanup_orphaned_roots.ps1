@@ -2,17 +2,31 @@ param([switch]$Apply, [switch]$SelfTest)
 $ErrorActionPreference = 'Stop'
 $base = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager'
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$temp = Join-Path ([Environment]::GetFolderPath('UserProfile')) 'AppData\Local\Temp'
 $uuid = '[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
-$singleId = $env:BERRYKEEP_ORPHAN_ID
-$singlePath = $env:BERRYKEEP_ORPHAN_PATH
+
+function Normalize-RootPath($path) {
+    if (-not $path) { return }
+    # Rust canonicalization returns verbatim paths; registry paths usually do not.
+    if ($path.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
+        $path = '\\' + $path.Substring(8)
+    } elseif ($path.StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase)) {
+        $path = $path.Substring(4)
+    }
+    [IO.Path]::GetFullPath($path).TrimEnd('\')
+}
+
+$tempRoots = @(
+    (Join-Path ([Environment]::GetFolderPath('UserProfile')) 'AppData\Local\Temp'),
+    $env:TEMP,
+    $env:BERRYKEEP_ORPHAN_TEMP
+) | Where-Object { $_ } | ForEach-Object { Normalize-RootPath $_ } | Select-Object -Unique
 
 # Restrict both the account ID and the registered path to known test fixtures.
 # An absent production path (e.g. a disconnected disk) is never sufficient.
 function Test-OrphanCandidate($id, $path, $tempRoot) {
     if (-not $path -or -not [IO.Path]::IsPathRooted($path)) { return $false }
-    $full = [IO.Path]::GetFullPath($path)
-    $prefix = $tempRoot.TrimEnd('\') + '\'
+    $full = Normalize-RootPath $path
+    $prefix = (Normalize-RootPath $tempRoot) + '\'
     if (-not $full.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { return $false }
     $relative = $full.Substring($prefix.Length)
     $parts = $id -split '!', 3
@@ -49,12 +63,17 @@ if ($SelfTest) {
         @("Ironmesh!sid!test-monitor-abc-$u", "$t\ironmesh-monitor-abc-$u", $true),
         @('BerryKeep!sid!berrykeep-ea-staging-7286cc17388a406691aafe71b2117c89', "$t\berrykeep-ea-staging-7286cc17388a406691aafe71b2117c89\sync3", $true),
         @('OtherProvider!sid!berrykeep.systemtest.abc', "$t\berrykeep-cfapi-case-$u", $false),
-        @('BerryKeep!sid!berrykeep.systemtest.abc', "$t\berrykeep-cfapi-case-$u", $true)
+        @('BerryKeep!sid!berrykeep.systemtest.abc', "$t\berrykeep-cfapi-case-$u", $true),
+        @('BerryKeep!sid!ironmesh.systemtest.abc', "$t\berrykeep-cfapi-case-$u", $true),
+        @($testId, "$testPath\", $true)
     )
     foreach ($case in $cases) {
         if ((Test-OrphanCandidate $case[0] $case[1] $t) -ne $case[2]) {
             throw "Unexpected eligibility: $($case[0]) [$($case[1])]"
         }
+    }
+    if (-not (Test-OrphanCandidate $testId "D:\RedirectedTemp\berrykeep-placeholder-metadata-warm-ancestor-topology-$u\sync" '\\?\D:\RedirectedTemp')) {
+        throw 'Redirected or verbatim temp root was not recognized'
     }
     Write-Output 'Orphan candidate tests passed.'
     return
@@ -64,11 +83,12 @@ function Get-OrphanCandidate($key) {
     $users = Get-Item -LiteralPath ($key.PSPath + '\UserSyncRoots') -ErrorAction SilentlyContinue
     if (-not $users -or $users.GetValueNames().Count -ne 1) { return }
     $path = $users.GetValue($sid)
-    $eligible = if ($singleId) {
-        $key.PSChildName -eq $singleId -and $path -eq $singlePath -and
-            $singleId -match '^BerryKeep![^!]+!berrykeep\.systemtest\.'
-    } else {
-        Test-OrphanCandidate $key.PSChildName $path $temp
+    $eligible = $false
+    foreach ($tempRoot in $tempRoots) {
+        if (Test-OrphanCandidate $key.PSChildName $path $tempRoot) {
+            $eligible = $true
+            break
+        }
     }
     if ($eligible -and
         -not (Test-Path -LiteralPath $path -ErrorAction Stop)) {
@@ -80,15 +100,11 @@ $failed = 0
 $found = 0
 $names = (Get-Item -LiteralPath $base).GetSubKeyNames()
 foreach ($name in $names) {
-    if ($singleId -and $name -ne $singleId) { continue }
     if ($name -notmatch '^(BerryKeep|Ironmesh)!') { continue }
     try {
         $key = Get-Item -LiteralPath (Join-Path $base $name)
         $candidate = Get-OrphanCandidate $key
-        if (-not $candidate) {
-            if ($singleId) { throw 'Explicit test ID does not match a missing root owned by this user' }
-            continue
-        }
+        if (-not $candidate) { continue }
         $found++
         if (-not $Apply) {
             Write-Output "Would unregister: $($candidate.Id) [$($candidate.Path)]"
@@ -96,10 +112,7 @@ foreach ($name in $names) {
         }
         # Re-read ownership, path and absence immediately before mutation.
         $current = Get-OrphanCandidate (Get-Item -LiteralPath $key.PSPath)
-        if (-not $current -or $current.Path -ne $candidate.Path) {
-            if ($singleId) { throw 'Test root changed before unregistering' }
-            continue
-        }
+        if (-not $current -or $current.Path -ne $candidate.Path) { continue }
         $null = [Windows.Storage.Provider.StorageProviderSyncRootManager,Windows.Storage.Provider,ContentType=WindowsRuntime]
         [Windows.Storage.Provider.StorageProviderSyncRootManager]::Unregister($candidate.Id)
         if (Test-Path -LiteralPath $key.PSPath -ErrorAction Stop) {

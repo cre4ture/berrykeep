@@ -1,0 +1,433 @@
+//! Read Explorer registration metadata and preserve IDs used by older clients.
+//! Windows may return ERROR_NOT_FOUND from WinRT for a legacy ID even while
+//! SyncRootManager still contains its registration. Never modify registry keys.
+#![allow(unsafe_code)]
+
+use anyhow::{Context, Result, bail, ensure};
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use widestring::{U16CStr, U16String};
+use wincs::{SecurityId, SyncRootId, SyncRootIdBuilder};
+use windows_sys::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND,
+    ERROR_SUCCESS, LocalFree,
+};
+use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+use windows_sys::Win32::Security::{
+    Authorization::ConvertSidToStringSidW, GetTokenInformation, TOKEN_USER, TokenUser,
+};
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW,
+    RegGetValueW, RegOpenKeyExW, RegQueryInfoKeyW,
+};
+
+const SYNC_ROOT_MANAGER: &str =
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager";
+
+fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
+    value.as_ref().encode_wide().chain([0]).collect()
+}
+
+/// TokenUser includes a variable-length SID after TOKEN_USER. Allocate the
+/// entire requested buffer (with suitable alignment) rather than a TOKEN_USER alone.
+pub(crate) fn current_user_sid() -> Result<U16String> {
+    let token = -6isize as *mut std::ffi::c_void; // GetCurrentThreadEffectiveToken pseudo-handle
+    let mut bytes = 0u32;
+    let result = unsafe { GetTokenInformation(token, TokenUser, null_mut(), 0, &mut bytes) };
+    let error = std::io::Error::last_os_error();
+    ensure!(
+        result == 0 && error.raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER as i32),
+        "failed to size Windows token user buffer: {error}"
+    );
+    ensure!(
+        bytes as usize >= std::mem::size_of::<TOKEN_USER>(),
+        "short Windows token user buffer"
+    );
+    let mut buffer = vec![0usize; (bytes as usize).div_ceil(std::mem::size_of::<usize>())];
+    let result = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            bytes,
+            &mut bytes,
+        )
+    };
+    if result == 0 {
+        return Err(std::io::Error::last_os_error()).context("failed to read Windows token user");
+    }
+    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    let mut string_sid = null_mut();
+    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut string_sid) } == 0 {
+        return Err(std::io::Error::last_os_error()).context("failed to convert Windows user SID");
+    }
+    let sid = unsafe { U16CStr::from_ptr_str(string_sid).to_ustring() };
+    unsafe {
+        LocalFree(string_sid.cast());
+    }
+    Ok(sid)
+}
+
+fn build_id(sid: U16String, account: &str) -> Result<SyncRootId> {
+    ensure!(
+        !account.trim().is_empty() && !account.contains(['!', '\\', '\0']),
+        "invalid sync root account ID"
+    );
+    Ok(SyncRootIdBuilder::new(U16String::from_str("BerryKeep"))
+        .user_security_id(SecurityId::new_unchecked(sid))
+        .account_name(U16String::from_str(account))
+        .build()?)
+}
+
+pub(crate) fn new_id(account: &str) -> Result<SyncRootId> {
+    build_id(current_user_sid()?, account)
+}
+
+struct RegistryKey(HKEY);
+impl Drop for RegistryKey {
+    fn drop(&mut self) {
+        unsafe {
+            RegCloseKey(self.0);
+        }
+    }
+}
+
+fn not_found(status: u32) -> bool {
+    status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND
+}
+
+fn check(status: u32) -> Result<()> {
+    if status == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(status as i32).into())
+    }
+}
+
+fn open(parent: HKEY, path: &str) -> Result<Option<RegistryKey>> {
+    let mut key = null_mut();
+    let status = unsafe {
+        RegOpenKeyExW(
+            parent,
+            wide(path).as_ptr(),
+            0,
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut key,
+        )
+    };
+    if not_found(status) {
+        return Ok(None);
+    }
+    check(status).with_context(|| format!("failed to open registry key {path}"))?;
+    Ok(Some(RegistryKey(key)))
+}
+
+pub(crate) fn is_registered(id: &SyncRootId) -> Result<bool> {
+    let name = format!("{SYNC_ROOT_MANAGER}\\{}", id.as_hstring().to_string_lossy());
+    Ok(open(HKEY_LOCAL_MACHINE, &name)?.is_some())
+}
+
+fn user_path(key: &RegistryKey, sid: &U16String) -> Result<Option<PathBuf>> {
+    let Some(users) = open(key.0, "UserSyncRoots")? else {
+        return Ok(None);
+    };
+    let sid = wide(OsString::from_wide(sid.as_slice()));
+    let mut bytes = 0u32;
+    let status = unsafe {
+        RegGetValueW(
+            users.0,
+            null(),
+            sid.as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            null_mut(),
+            &mut bytes,
+        )
+    };
+    if not_found(status) {
+        return Ok(None);
+    }
+    check(status)?;
+    let mut values = 0u32;
+    check(unsafe {
+        RegQueryInfoKeyW(
+            users.0,
+            null_mut(),
+            null_mut(),
+            null(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut values,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        )
+    })?;
+    ensure!(
+        values == 1,
+        "refusing to modify a sync-root registration shared by multiple users"
+    );
+    let mut buffer = vec![0u16; (bytes as usize).div_ceil(2)];
+    check(unsafe {
+        RegGetValueW(
+            users.0,
+            null(),
+            sid.as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    })?;
+    let end = buffer
+        .iter()
+        .position(|&ch| ch == 0)
+        .unwrap_or(buffer.len());
+    ensure!(end > 0, "empty sync-root registry path");
+    Ok(Some(PathBuf::from(OsString::from_wide(&buffer[..end]))))
+}
+
+/// Canonicalize the deepest existing ancestor, then append the missing suffix.
+/// This expands 8.3 names even when the sync-root directory was already removed.
+pub(crate) fn normalize_path(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut missing = Vec::new();
+    let mut ancestor = absolute.as_path();
+    loop {
+        match std::fs::canonicalize(ancestor) {
+            Ok(mut canonical) => {
+                for component in missing.into_iter().rev() {
+                    canonical.push(component);
+                }
+                return Ok(canonical);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let (Some(name), Some(parent)) = (ancestor.file_name(), ancestor.parent()) else {
+                    // An explicitly named absent volume may have no existing ancestor.
+                    return Ok(absolute);
+                };
+                missing.push(name);
+                ancestor = parent;
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to normalize {}", ancestor.display()));
+            }
+        }
+    }
+}
+
+fn same_path(left: &Path, right: &Path) -> Result<bool> {
+    let left: Vec<_> = normalize_path(left)?.as_os_str().encode_wide().collect();
+    let right: Vec<_> = normalize_path(right)?.as_os_str().encode_wide().collect();
+    let result = unsafe {
+        CompareStringOrdinal(
+            left.as_ptr(),
+            left.len().try_into()?,
+            right.as_ptr(),
+            right.len().try_into()?,
+            1,
+        )
+    };
+    if result == 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("failed to compare Windows sync-root paths");
+    }
+    Ok(result == CSTR_EQUAL)
+}
+
+/// Find the actual Explorer ID by account AND the owning user's registered path.
+/// Legacy clients sometimes encoded an incorrect SID in the ID, so use the
+/// UserSyncRoots ownership value, not the embedded ID's SID, as authority.
+pub(crate) fn find(account: &str, path: &Path) -> Result<Option<SyncRootId>> {
+    ensure!(
+        !account.trim().is_empty() && !account.contains(['!', '\\', '\0']),
+        "invalid sync root account ID"
+    );
+    let sid = current_user_sid()?;
+    let Some(manager) = open(HKEY_LOCAL_MACHINE, SYNC_ROOT_MANAGER)? else {
+        return Ok(None);
+    };
+    let mut found = None;
+    let mut different_path = false;
+    for index in 0.. {
+        let mut name = [0u16; 512];
+        let mut len = name.len() as u32;
+        let status = unsafe {
+            RegEnumKeyExW(
+                manager.0,
+                index,
+                name.as_mut_ptr(),
+                &mut len,
+                null(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        check(status)?;
+        let Ok(name) = String::from_utf16(&name[..len as usize]) else {
+            continue;
+        };
+        let mut parts = name.splitn(3, '!');
+        let (Some(provider), Some(registered_sid), Some(registered_account)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if !provider.eq_ignore_ascii_case("BerryKeep")
+            || !registered_account.eq_ignore_ascii_case(account)
+        {
+            continue;
+        }
+        let Some(key) = open(manager.0, &name)? else {
+            continue;
+        };
+        let Some(registered_path) = user_path(&key, &sid)? else {
+            ensure!(
+                !registered_sid.eq_ignore_ascii_case(&sid.to_string_lossy()),
+                "sync-root account {account} has no verifiable current-user registration path"
+            );
+            continue;
+        };
+        if !same_path(path, &registered_path)? {
+            different_path = true;
+            continue;
+        }
+        ensure!(
+            found.is_none(),
+            "multiple Explorer registrations match the same account and path"
+        );
+        found = Some(build_id(
+            U16String::from_str(registered_sid),
+            registered_account,
+        )?);
+    }
+    if different_path {
+        bail!("sync-root account {account} is registered for a different path");
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_path_normalizes_existing_parent_and_trailing_separator() {
+        let parent = std::env::temp_dir();
+        let missing = parent.join(format!("berrykeep-missing-{}", uuid::Uuid::new_v4()));
+        let trailing = PathBuf::from(format!("{}\\", missing.display()));
+        assert!(same_path(&missing, &trailing).unwrap());
+        assert_eq!(
+            normalize_path(&missing).unwrap().parent().unwrap(),
+            std::fs::canonicalize(&parent).unwrap()
+        );
+        assert!(!same_path(&missing, &parent.join("different")).unwrap());
+    }
+
+    #[test]
+    fn missing_path_expands_short_existing_ancestor_when_available() {
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let parent = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let parent_wide = wide(parent.as_os_str());
+        let needed = unsafe { GetShortPathNameW(parent_wide.as_ptr(), null_mut(), 0) };
+        if needed == 0 {
+            return;
+        } // The volume may have 8.3 names disabled.
+        let mut short = vec![0u16; needed as usize];
+        let len = unsafe { GetShortPathNameW(parent_wide.as_ptr(), short.as_mut_ptr(), needed) };
+        assert!(len > 0 && len < needed);
+        let short = PathBuf::from(OsString::from_wide(&short[..len as usize]));
+        let leaf = format!("berrykeep-missing-{}", uuid::Uuid::new_v4());
+        assert!(same_path(&short.join(&leaf), &parent.join(&leaf)).unwrap());
+    }
+
+    #[test]
+    fn user_sid_is_the_actual_effective_user_sid() {
+        let output = std::process::Command::new("whoami.exe")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let output = String::from_utf8_lossy(&output.stdout);
+        let sid = current_user_sid().unwrap().to_string_lossy();
+        assert!(
+            output.contains(&format!("\"{sid}\"")),
+            "token SID {sid} was not reported by whoami"
+        );
+    }
+
+    #[test]
+    fn unregister_falls_back_to_cfapi_when_explorer_registration_is_absent() {
+        use crate::runtime::unregister_sync_root_with_account;
+        use crate::sync_root_identity::{SyncRootIdentity, load_registered_sync_root_context};
+        use windows_sys::Win32::Storage::CloudFilters::*;
+
+        let _lock = crate::lock_sync_root_registration_tests();
+        let unique = uuid::Uuid::new_v4();
+        let account = format!("registration-refresh-{unique}");
+        let path = std::env::temp_dir().join(format!("berrykeep-registration-refresh-{unique}"));
+        std::fs::create_dir(&path).unwrap();
+        // This fixture deliberately bypasses the shell API. Keep a path-based
+        // cleanup guard even on assertion failure so it cannot leak state.
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = unsafe { CfUnregisterSyncRoot(wide(self.0.as_os_str()).as_ptr()) };
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Guard(path.clone());
+        let identity =
+            SyncRootIdentity::new(unique, uuid::Uuid::new_v4(), account.clone(), "").encoded();
+        let name = wide("BerryKeep test CFAPI-only root");
+        let version = wide("1.0");
+        let registration = CF_SYNC_REGISTRATION {
+            StructSize: std::mem::size_of::<CF_SYNC_REGISTRATION>() as u32,
+            ProviderName: name.as_ptr(),
+            ProviderVersion: version.as_ptr(),
+            SyncRootIdentity: identity.as_ptr().cast(),
+            SyncRootIdentityLength: identity.len() as u32,
+            ..Default::default()
+        };
+        let policies = CF_SYNC_POLICIES {
+            StructSize: std::mem::size_of::<CF_SYNC_POLICIES>() as u32,
+            Hydration: CF_HYDRATION_POLICY {
+                Primary: CF_HYDRATION_POLICY_PROGRESSIVE,
+                Modifier: CF_HYDRATION_POLICY_MODIFIER_NONE,
+            },
+            Population: CF_POPULATION_POLICY {
+                Primary: CF_POPULATION_POLICY_ALWAYS_FULL,
+                Modifier: CF_POPULATION_POLICY_MODIFIER_NONE,
+            },
+            InSync: CF_INSYNC_POLICY_NONE,
+            HardLink: CF_HARDLINK_POLICY_NONE,
+            PlaceholderManagement: CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT,
+        };
+        let hr = unsafe {
+            CfRegisterSyncRoot(
+                wide(path.as_os_str()).as_ptr(),
+                &registration,
+                &policies,
+                CF_REGISTER_FLAG_NONE,
+            )
+        };
+        assert!(
+            hr >= 0,
+            "CFAPI-only registration failed: 0x{:08x}",
+            hr as u32
+        );
+        assert!(load_registered_sync_root_context(&path).unwrap().is_some());
+        assert!(find(&account, &path).unwrap().is_none());
+        unregister_sync_root_with_account(&path, Some(&account)).unwrap();
+        assert!(load_registered_sync_root_context(&path).unwrap().is_none());
+    }
+}

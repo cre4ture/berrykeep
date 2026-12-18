@@ -53,10 +53,7 @@ use std::time::{Duration, Instant};
 use sync_core::NamespaceMediaMetadata;
 use walkdir::WalkDir;
 use widestring::U16String;
-use wincs::{
-    HydrationPolicy, HydrationType, PopulationType, Registration, SecurityId, SyncRootId,
-    SyncRootIdBuilder,
-};
+use wincs::{HydrationPolicy, HydrationType, PopulationType, Registration, SyncRootId};
 use windows_sys::Win32::Foundation::{
     ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION,
     ERROR_PATH_NOT_FOUND, NTSTATUS, STATUS_CLOUD_FILE_NOT_IN_SYNC,
@@ -971,9 +968,15 @@ fn register_sync_root_with_shell_writer(
         )
     })?;
 
-    let expected_shell_sync_root_id = build_shell_sync_root_id(registration)?;
-    let expected_shell_sync_root_id_string =
-        expected_shell_sync_root_id.as_hstring().to_string_lossy();
+    // Retain the actual ID of a registration made by an earlier client,
+    // rather than creating a second Explorer entry when the encoded SID changed.
+    let resolve_id = || -> Result<SyncRootId> {
+        match crate::shell_registration::find(&registration.sync_root_id, &registration.root_path)?
+        {
+            Some(id) => Ok(id),
+            None => build_shell_sync_root_id(registration),
+        }
+    };
     let expected_identity = |provider_instance_id| {
         SyncRootIdentity::new(
             provider_instance_id,
@@ -1001,11 +1004,9 @@ fn register_sync_root_with_shell_writer(
             ));
         }
 
-        if let Err(error) = write_shell_registration(
-            registration,
-            &expected_shell_sync_root_id,
-            &existing.identity,
-        ) {
+        if let Err(error) = resolve_id()
+            .and_then(|id| write_shell_registration(registration, &id, &existing.identity))
+        {
             tracing::warn!(
                 "sync-root registration: failed to refresh Explorer metadata for {}: {error:#}",
                 registration.root_path.display(),
@@ -1031,6 +1032,9 @@ fn register_sync_root_with_shell_writer(
         ));
     }
 
+    let expected_shell_sync_root_id = resolve_id()?;
+    let expected_shell_sync_root_id_string =
+        expected_shell_sync_root_id.as_hstring().to_string_lossy();
     let sync_root_identity = expected_identity(uuid::Uuid::now_v7());
     tracing::info!(
         "sync-root registration: path={} hydration_type=Progressive hydration_policy=allow_platform_dehydration population_type=AlwaysFull allow_pinning=true cluster_id={} prefix='{}' provider_instance_id={}",
@@ -1077,48 +1081,42 @@ pub fn unregister_sync_root(root_path: &Path) -> Result<()> {
 }
 
 pub fn unregister_sync_root_with_account(root_path: &Path, account: Option<&str>) -> Result<()> {
-    use windows::Storage::Provider::StorageProviderSyncRootManager;
-
-    // Resolve the shell registration before the path-based CFAPI call can remove
-    // the filesystem metadata needed to resolve it.
     if root_path.as_os_str().is_empty() {
         return Err(anyhow!("root path cannot be empty"));
     }
-    if !root_path.try_exists()? {
-        return Err(anyhow!(
-            "sync root path {} is missing; use orphan cleanup",
-            root_path.display()
-        ));
-    }
-    if let Some(context) = load_registered_sync_root_context(root_path)? {
-        let id = SyncRootId::from_path(std::path::absolute(root_path)?)
-            .context("failed to resolve Explorer sync root ID")?;
-        let info = StorageProviderSyncRootManager::GetSyncRootInformationForId(id.as_hstring())?;
-        let registered_path = PathBuf::from(info.Path()?.Path()?.to_string_lossy());
-        if !id.as_hstring().to_string_lossy().starts_with("BerryKeep!")
-            || std::fs::canonicalize(&registered_path)? != std::fs::canonicalize(root_path)?
-        {
-            return Err(anyhow!(
-                "refusing to unregister a different or foreign sync root at {}",
-                registered_path.display()
-            ));
-        }
-        if account.is_some_and(|account| account != context.identity.sync_root_id) {
+    let exists = root_path.try_exists()?;
+    let context = if exists {
+        load_registered_sync_root_context(root_path)?
+    } else {
+        None
+    };
+    let account = match (account, &context) {
+        (Some(requested), Some(context)) if requested != context.identity.sync_root_id => {
             return Err(anyhow!(
                 "requested sync root ID does not match registered root"
             ));
         }
-        tracing::debug!(sync_root_id = %context.identity.sync_root_id, "unregistering Explorer sync root");
-        return unregister_shell_sync_root(&id);
-    }
+        (Some(requested), _) => Some(requested),
+        (None, Some(context)) => Some(context.identity.sync_root_id.as_str()),
+        (None, None) => None,
+    };
+    // Resolve the actual shell ID from its current-user ownership and exact
+    // path, even if the path cannot be opened as a WinRT storage folder.
     if let Some(account) = account {
-        let id = build_shell_sync_root_id_for_account(account)?;
-        if id.is_registered()? {
-            return Err(anyhow!(
-                "requested sync root ID is registered without matching path metadata"
-            ));
+        if let Some(id) = crate::shell_registration::find(account, root_path)? {
+            return unregister_shell_sync_root(&id);
         }
+        if !exists {
+            return Ok(());
+        }
+    } else if !exists {
+        return Err(anyhow!(
+            "sync root path {} is missing; supply the original --sync-root-id to explicitly unregister it",
+            root_path.display()
+        ));
     }
+    // A CFAPI-only root has no Explorer registration. Keep the old path-based
+    // fallback, but do not hide registry query errors or a mismatching root.
     unregister_cfapi_path(root_path)
 }
 
@@ -1129,11 +1127,11 @@ pub(crate) fn unregister_shell_sync_root(id: &SyncRootId) -> Result<()> {
             "refusing to unregister foreign sync root {id_text}"
         ));
     }
-    if id.is_registered()? {
+    if crate::shell_registration::is_registered(id)? {
         id.unregister()
             .with_context(|| format!("failed to unregister Explorer sync root {id_text}"))?;
     }
-    if id.is_registered()? {
+    if crate::shell_registration::is_registered(id)? {
         return Err(anyhow!("Explorer sync root {id_text} is still registered"));
     }
     Ok(())
@@ -2892,20 +2890,7 @@ fn validate_registration(registration: &SyncRootRegistration) -> Result<()> {
 }
 
 pub(crate) fn build_shell_sync_root_id(registration: &SyncRootRegistration) -> Result<SyncRootId> {
-    build_shell_sync_root_id_for_account(&registration.sync_root_id)
-}
-
-pub(crate) fn build_shell_sync_root_id_for_account(account: &str) -> Result<SyncRootId> {
-    if account.trim().is_empty() || account.contains('!') {
-        return Err(anyhow!("invalid sync root account ID"));
-    }
-    SyncRootIdBuilder::new(U16String::from_str("BerryKeep"))
-        .user_security_id(
-            SecurityId::current_user().context("failed to resolve current Windows security id")?,
-        )
-        .account_name(U16String::from_str(account))
-        .build()
-        .map_err(|error| anyhow!("failed to build shell sync root id: {error}"))
+    crate::shell_registration::new_id(&registration.sync_root_id)
 }
 
 fn current_executable_icon_resource() -> Result<U16String> {
@@ -2985,9 +2970,9 @@ mod tests {
         let _guard = TestSyncRootGuard::new(&registration);
         let id = build_shell_sync_root_id(&registration).unwrap();
         register_sync_root(&registration).unwrap();
-        assert!(id.is_registered().unwrap());
+        assert!(crate::shell_registration::is_registered(&id).unwrap());
         unregister_sync_root(&root).unwrap();
-        assert!(!id.is_registered().unwrap());
+        assert!(!crate::shell_registration::is_registered(&id).unwrap());
         unregister_sync_root(&root).unwrap();
     }
 
@@ -3005,10 +2990,35 @@ mod tests {
         let guard = TestSyncRootGuard::new(&registration);
         let id = build_shell_sync_root_id(&registration).unwrap();
         register_sync_root(&registration).unwrap();
-        assert!(id.is_registered().unwrap());
+        assert!(crate::shell_registration::is_registered(&id).unwrap());
         std::fs::remove_dir(&root).unwrap();
         drop(guard);
-        assert!(!id.is_registered().unwrap());
+        assert!(!crate::shell_registration::is_registered(&id).unwrap());
+    }
+
+    #[test]
+    fn explicit_account_unregisters_missing_root_but_rejects_a_wrong_path() {
+        let unique = uuid::Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("berrykeep-registration-refresh-{unique}"));
+        let registration = SyncRootRegistration::new(
+            format!("registration-refresh-{unique}"),
+            "BerryKeep Test",
+            &root,
+            uuid::Uuid::new_v4(),
+            None,
+        );
+        let _guard = TestSyncRootGuard::new(&registration);
+        let id = build_shell_sync_root_id(&registration).unwrap();
+        register_sync_root(&registration).unwrap();
+        let wrong = root.with_extension("other");
+        assert!(
+            unregister_sync_root_with_account(&wrong, Some(&registration.sync_root_id)).is_err()
+        );
+        assert!(crate::shell_registration::is_registered(&id).unwrap());
+        std::fs::remove_dir(&root).unwrap();
+        let trailing = PathBuf::from(format!("{}\\", root.display()));
+        unregister_sync_root_with_account(&trailing, Some(&registration.sync_root_id)).unwrap();
+        assert!(!crate::shell_registration::is_registered(&id).unwrap());
     }
 
     #[test]

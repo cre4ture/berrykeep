@@ -18,6 +18,15 @@ Ordinary provider shutdown preserves the sync root for reconnect. Explicit
 `unregister` removes the Explorer shell registration. Test fixtures retain the
 registration ID so cleanup can still run if the directory has already gone.
 
+For a missing production root, explicitly provide the original account ID and
+registered path (the same arguments used for registration). This does not rely
+on the directory being present. Only a registration with matching account,
+current-user ownership and path is removed:
+
+```powershell
+berrykeep-os-integration unregister --root-path 'C:\MySync' --sync-root-id 'my-account'
+```
+
 After stopping **all** CFAPI test runs, preview old test registrations using the
 Windows OS integration executable:
 
@@ -28,7 +37,7 @@ berrykeep-os-integration cleanup-orphaned-roots --apply
 
 The default is a dry run. The cleanup only considers recognized BerryKeep and
 legacy Ironmesh test IDs whose sole registered path belongs to the current user,
-matches the known test directory layout under the user's local Temp directory,
+matches the known test directory layout under the user's local or configured Temp directory,
 and no longer exists. It uses the Windows shell API, never deletes files or
 registry keys directly, and checks that each removed registration disappears.
 Unknown IDs, live directories and production roots are intentionally excluded.
