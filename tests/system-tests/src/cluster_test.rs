@@ -2657,8 +2657,8 @@ mod tests {
         stop_server(&mut node_c).await;
 
         let result = async {
-            register_node(&http, &base_a, node_id_b, &base_b, "dc-b", "rack-b").await?;
-            register_node(&http, &base_b, node_id_a, &base_a, "dc-a", "rack-a").await?;
+            register_advertised_node(&http, &base_a, node_id_b, &base_b, "dc-b", "rack-b").await?;
+            register_advertised_node(&http, &base_b, node_id_a, &base_a, "dc-a", "rack-a").await?;
             wait_for_online_nodes(&http, &base_a, 2, 120).await?;
             wait_for_online_nodes(&http, &base_b, 2, 120).await?;
 
@@ -2702,7 +2702,7 @@ mod tests {
                     if controller_node_id == peer_node_id {
                         continue;
                     }
-                    register_node(
+                    register_advertised_node(
                         &http,
                         controller_base,
                         peer_node_id,
@@ -2755,10 +2755,10 @@ mod tests {
                 &node_env,
             )
             .await?;
-            register_node(&http, &base_a, node_id_c, &base_c, "dc-c", "rack-c").await?;
-            register_node(&http, &base_b, node_id_c, &base_c, "dc-c", "rack-c").await?;
-            register_node(&http, &base_c, node_id_a, &base_a, "dc-a", "rack-a").await?;
-            register_node(&http, &base_c, node_id_b, &base_b, "dc-b", "rack-b").await?;
+            register_advertised_node(&http, &base_a, node_id_c, &base_c, "dc-c", "rack-c").await?;
+            register_advertised_node(&http, &base_b, node_id_c, &base_c, "dc-c", "rack-c").await?;
+            register_advertised_node(&http, &base_c, node_id_a, &base_a, "dc-a", "rack-a").await?;
+            register_advertised_node(&http, &base_c, node_id_b, &base_b, "dc-b", "rack-b").await?;
             wait_for_online_nodes(&http, &base_c, 3, 120).await?;
             wait_for_authenticated_cluster_status(
                 &client_on_c,

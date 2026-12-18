@@ -1002,6 +1002,46 @@ async fn start_server_with_env_options_inner(
         .require_graceful_shutdown())
 }
 
+/// Preserve authenticated transports when constructing a reciprocal mesh.
+/// Directed HTTPS fixtures should use `register_node` instead.
+pub async fn register_advertised_node(
+    http: &reqwest::Client,
+    controller_base: &str,
+    node_id: &str,
+    public_url: &str,
+    dc: &str,
+    rack: &str,
+) -> Result<()> {
+    let candidates = if let Ok(response) = http
+        .get(format!(
+            "{}/cluster/nodes",
+            public_url.trim_end_matches('/')
+        ))
+        .header("x-berrykeep-admin-token", TEST_ADMIN_TOKEN)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        && response.status().is_success()
+        && let Ok(nodes) = response.json::<Vec<serde_json::Value>>().await
+        && let Some(peer) = nodes.iter().find(|node| node["node_id"] == node_id)
+        && peer["reachability"]["peer_direct_candidates"].is_array()
+    {
+        Some(peer["reachability"]["peer_direct_candidates"].clone())
+    } else {
+        None
+    };
+    register_node_with_candidates(
+        http,
+        controller_base,
+        node_id,
+        public_url,
+        dc,
+        rack,
+        candidates,
+    )
+    .await
+}
+
 pub async fn register_node(
     http: &reqwest::Client,
     controller_base: &str,
@@ -1009,6 +1049,18 @@ pub async fn register_node(
     public_url: &str,
     dc: &str,
     rack: &str,
+) -> Result<()> {
+    register_node_with_candidates(http, controller_base, node_id, public_url, dc, rack, None).await
+}
+
+async fn register_node_with_candidates(
+    http: &reqwest::Client,
+    controller_base: &str,
+    node_id: &str,
+    public_url: &str,
+    dc: &str,
+    rack: &str,
+    candidates: Option<serde_json::Value>,
 ) -> Result<()> {
     let internal_url = {
         let trimmed = public_url.trim_end_matches('/');
@@ -1039,25 +1091,8 @@ pub async fn register_node(
         "free_bytes": 800_000
     });
 
-    // Keep the locators and placement labels requested by the test, while
-    // retaining the live peer's cryptographic QUIC identity. Offline and older
-    // fixtures can still be registered using only their HTTPS locator.
-    if let Ok(response) = http
-        .get(format!(
-            "{}/cluster/nodes",
-            public_url.trim_end_matches('/')
-        ))
-        .header("x-berrykeep-admin-token", TEST_ADMIN_TOKEN)
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await
-        && response.status().is_success()
-        && let Ok(nodes) = response.json::<Vec<serde_json::Value>>().await
-        && let Some(peer) = nodes.iter().find(|node| node["node_id"] == node_id)
-        && peer["reachability"]["peer_direct_candidates"].is_array()
-    {
-        body["reachability"]["peer_direct_candidates"] =
-            peer["reachability"]["peer_direct_candidates"].clone();
+    if let Some(candidates) = candidates {
+        body["reachability"]["peer_direct_candidates"] = candidates;
     }
 
     http.put(format!("{controller_base}/cluster/nodes/{node_id}"))
@@ -1950,6 +1985,20 @@ mod fixture_tests {
                     "fixture peer must advertise its authenticated QUIC identity"
                 );
                 register_node(&http, &base_a, &ids[1], &base_b, "dc-test", "rack-test").await?;
+                let address_only: Vec<serde_json::Value> = http
+                    .get(format!("{base_a}/cluster/nodes"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                assert!(address_only.iter().find(|node| node["node_id"] == ids[1])
+                .context("registered peer missing")?["reachability"]["peer_direct_candidates"]
+                .as_array().context("registered candidates missing")?.iter()
+                .all(|candidate| candidate["kind"] == "direct_https"),
+                "an address-only registration must remain usable in a directed HTTPS fixture");
+                register_advertised_node(&http, &base_a, &ids[1], &base_b, "dc-test", "rack-test")
+                    .await?;
                 let admitted: Vec<serde_json::Value> = http
                     .get(format!("{base_a}/cluster/nodes"))
                     .send()

@@ -129,7 +129,7 @@ async fn permanent_host_retirement_survives_origin_loss_restarts_and_old_identit
     let result = async {
         for origin in 0..4 {
             for peer in 0..4 {
-                if origin != peer { register_node(&http, &bases[origin], &ids[peer], &bases[peer], "dc-test", &format!("rack-{peer}")).await?; }
+                if origin != peer { register_advertised_node(&http, &bases[origin], &ids[peer], &bases[peer], "dc-test", &format!("rack-{peer}")).await?; }
             }
         }
         let internal_a = internal_base_url_from_public_bind(&binds[0])?;
