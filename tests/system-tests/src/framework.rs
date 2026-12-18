@@ -204,17 +204,21 @@ fn internal_bind_from_public_bind(public_bind: &str) -> Result<String> {
 static NEXT_CLUSTER_TEST_BIND_PORT: AtomicU16 = AtomicU16::new(20_000);
 
 pub fn find_available_bind_addr() -> Result<String> {
+    find_available_bind_addr_from(&NEXT_CLUSTER_TEST_BIND_PORT)
+}
+
+fn find_available_bind_addr_from(next: &AtomicU16) -> Result<String> {
     const PUBLIC_PORT_START: u16 = 20_000;
     const PUBLIC_PORT_END_EXCLUSIVE: u16 = 45_000;
     const INTERNAL_PORT_OFFSET: u16 = 10_000;
 
     let candidate_count = usize::from(PUBLIC_PORT_END_EXCLUSIVE - PUBLIC_PORT_START);
-    let start_port = NEXT_CLUSTER_TEST_BIND_PORT.fetch_add(1, Ordering::Relaxed);
-
-    for offset in 0..candidate_count {
+    for _ in 0..candidate_count {
+        // Claim every candidate, including busy ones, so another allocation
+        // cannot scan forward to the same unbound result.
+        let start_port = next.fetch_add(1, Ordering::Relaxed);
         let public_port = PUBLIC_PORT_START
-            + ((start_port.wrapping_sub(PUBLIC_PORT_START) as usize + offset) % candidate_count)
-                as u16;
+            + (usize::from(start_port.wrapping_sub(PUBLIC_PORT_START)) % candidate_count) as u16;
         let internal_port = public_port + INTERNAL_PORT_OFFSET;
         let public_addr = format!("127.0.0.1:{public_port}");
         let internal_addr = format!("127.0.0.1:{internal_port}");
@@ -998,6 +1002,33 @@ async fn start_server_with_env_options_inner(
         .require_graceful_shutdown())
 }
 
+/// Preserve live placement metadata and transports in a reciprocal mesh.
+/// Directed HTTPS fixtures should use `register_node` instead.
+pub async fn register_advertised_node(
+    http: &reqwest::Client,
+    controller_base: &str,
+    node_id: &str,
+    public_url: &str,
+) -> Result<()> {
+    let nodes: Vec<serde_json::Value> = http
+        .get(format!(
+            "{}/cluster/nodes",
+            public_url.trim_end_matches('/')
+        ))
+        .header("x-berrykeep-admin-token", TEST_ADMIN_TOKEN)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let peer = nodes
+        .iter()
+        .find(|node| node["node_id"] == node_id)
+        .with_context(|| format!("peer {node_id} did not advertise itself at {public_url}"))?;
+    register_node_descriptor(http, controller_base, node_id, peer).await
+}
+
 pub async fn register_node(
     http: &reqwest::Client,
     controller_base: &str,
@@ -1035,6 +1066,15 @@ pub async fn register_node(
         "free_bytes": 800_000
     });
 
+    register_node_descriptor(http, controller_base, node_id, &body).await
+}
+
+async fn register_node_descriptor(
+    http: &reqwest::Client,
+    controller_base: &str,
+    node_id: &str,
+    body: &serde_json::Value,
+) -> Result<()> {
     http.put(format!("{controller_base}/cluster/nodes/{node_id}"))
         .header("x-berrykeep-admin-token", TEST_ADMIN_TOKEN)
         .json(&body)
@@ -1591,10 +1631,7 @@ pub async fn wait_for_rendezvous_registered_endpoints(
     let http = reqwest::Client::new();
 
     for _ in 0..retries {
-        if let Ok(resp) = http
-            .get(format!("{base_url}/control/presence"))
-            .send()
-            .await
+        if let Ok(resp) = http.get(format!("{base_url}/control/presence")).send().await
             && let Ok(ok_resp) = resp.error_for_status()
             && let Ok(payload) = ok_resp.json::<serde_json::Value>().await
         {
@@ -1658,7 +1695,10 @@ pub async fn wait_for_rendezvous_candidate_endpoint(
     let http = reqwest::Client::new();
 
     for _ in 0..retries {
-        if let Ok(resp) = http.get(format!("{base_url}/control/presence")).send().await
+        if let Ok(resp) = http
+            .get(format!("{base_url}/control/presence"))
+            .send()
+            .await
             && let Ok(ok_resp) = resp.error_for_status()
             && let Ok(payload) = ok_resp.json::<serde_json::Value>().await
             && payload
@@ -1870,6 +1910,112 @@ pub fn first_chunk_file(root: PathBuf) -> Result<PathBuf> {
     }
 
     bail!("no chunk files found")
+}
+
+#[cfg(test)]
+mod fixture_tests {
+    use super::*;
+
+    #[test]
+    fn fixture_port_allocation_skips_busy_candidates_without_reusing_the_result() -> Result<()> {
+        let occupied = find_available_bind_addr()?;
+        let public = std::net::TcpListener::bind(&occupied)?;
+        let internal = std::net::TcpListener::bind(internal_bind_from_public_bind(&occupied)?)?;
+        let port = occupied.rsplit_once(':').unwrap().1.parse()?;
+        let next = AtomicU16::new(port);
+        let first = find_available_bind_addr_from(&next)?;
+        let second = find_available_bind_addr_from(&next)?;
+        assert_ne!(
+            first, second,
+            "busy ports must not make distinct allocations alias"
+        );
+        drop((public, internal));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fixture_peer_registration_preserves_advertised_quic_identity() -> Result<()> {
+        let dirs = [
+            fresh_data_dir("fixture-peer-a"),
+            fresh_data_dir("fixture-peer-b"),
+        ];
+        let ids = [Uuid::new_v4().to_string(), Uuid::new_v4().to_string()];
+        let bind_a = find_available_bind_addr()?;
+        let mut a = start_open_server_with_config(&bind_a, &dirs[0], &ids[0], 2).await?;
+        let bind_b = find_available_bind_addr()?;
+        let mut b = start_open_server_with_config(&bind_b, &dirs[1], &ids[1], 2).await?;
+        let http = reqwest::Client::new();
+        let base_a = format!("http://{bind_a}");
+        let base_b = format!("http://{bind_b}");
+        let result =
+            async {
+                let advertised: Vec<serde_json::Value> = http
+                    .get(format!("{base_b}/cluster/nodes"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                let expected: Vec<_> = advertised.iter().find(|node| node["node_id"] == ids[1])
+                .context("peer must advertise itself")?["reachability"]["peer_direct_candidates"]
+                .as_array().context("peer candidates missing")?.iter()
+                .filter(|candidate| candidate["kind"] == "direct_quic").cloned().collect();
+                assert!(
+                    !expected.is_empty(),
+                    "fixture peer must advertise its authenticated QUIC identity"
+                );
+                register_node(&http, &base_a, &ids[1], &base_b, "dc-test", "rack-test").await?;
+                let address_only: Vec<serde_json::Value> = http
+                    .get(format!("{base_a}/cluster/nodes"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                assert!(address_only.iter().find(|node| node["node_id"] == ids[1])
+                .context("registered peer missing")?["reachability"]["peer_direct_candidates"]
+                .as_array().context("registered candidates missing")?.iter()
+                .all(|candidate| candidate["kind"] == "direct_https"),
+                "an address-only registration must remain usable in a directed HTTPS fixture");
+                register_advertised_node(&http, &base_a, &ids[1], &base_b)
+                    .await?;
+                let admitted: Vec<serde_json::Value> = http
+                    .get(format!("{base_a}/cluster/nodes"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                let actual: Vec<_> = admitted
+                    .iter()
+                    .find(|node| node["node_id"] == ids[1])
+                    .context("registered peer missing")?["reachability"]["peer_direct_candidates"]
+                    .as_array()
+                    .context("registered candidates missing")?
+                    .iter()
+                    .filter(|candidate| candidate["kind"] == "direct_quic")
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    actual, expected,
+                    "registration must preserve the peer's cryptographic transport identity"
+                );
+                let advertised_peer = advertised.iter().find(|node| node["node_id"] == ids[1]).unwrap();
+                let admitted_peer = admitted.iter().find(|node| node["node_id"] == ids[1]).unwrap();
+                for field in ["labels", "capacity_bytes"] {
+                    assert_eq!(admitted_peer[field], advertised_peer[field],
+                        "mesh registration must retain live {field} so heartbeats do not change placement");
+                }
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+        stop_server(&mut a).await;
+        stop_server(&mut b).await;
+        for directory in dirs {
+            let _ = fs::remove_dir_all(directory);
+        }
+        result
+    }
 }
 
 #[cfg(all(test, unix))]

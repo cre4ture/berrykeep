@@ -120,20 +120,32 @@ Potential transport choices:
 
 The current codebase now implements routine automatic node enrollment renewal as a node-authenticated control-plane operation.
 
+### Shared signing authority
+
+Admitted server nodes now acquire the shared cluster CA signing key over the
+authenticated internal peer transport. Renewal prefers local issuance when the
+node has the required signing material; the original issuer URL remains a
+fallback for nodes that have not received it. Both node and device issuance use
+newly acquired material without a restart. A last surviving signer can renew its
+own identity while startup membership catch-up is pending, subject to its durable
+local retirement state. See [Shared Cluster CA](shared-cluster-ca.md) for the
+trust model, distribution fences, and operational boundaries.
+
 ### First implementation decisions
 
 To keep the first slice low-effort and reviewable, the implementation makes the following concrete choices for the open protocol points:
 
 - Transport:
-  - automatic renewal resolves `bootstrap.enrollment_issuer_url` against the node's current cluster membership view by exact normalized `public_api_url` match,
+  - when local signing material is unavailable, automatic renewal resolves `bootstrap.enrollment_issuer_url` against the node's current cluster membership view by exact normalized `public_api_url` match,
   - after that lookup it sends `POST /cluster/node-enrollments/renew` over the existing internal peer API path,
   - authentication is the existing internal mTLS node certificate and proof of private-key possession from the TLS handshake.
 - Authorization:
   - the issuer requires the authenticated peer certificate `cluster_id` to match the issuer cluster,
   - the authenticated `node_id` must still exist in the issuer's current cluster membership view.
-- Current control-plane limitation:
-  - there is not yet a separate disabled / revoked / replacement lifecycle state for server-node renewal authorization,
-  - in this first slice, removal from current cluster membership is the denial mechanism beyond certificate validity.
+- Current control-plane policy:
+  - durable host retirement and membership catch-up fence remote renewal and signing-key distribution,
+  - a locally known retirement also prevents local self-renewal,
+  - additional disablement and replacement lifecycle states remain future work.
 - Current renewal wire shape:
   - the renewal request no longer sends the full node enrollment package or caller-owned bootstrap metadata,
   - caller-owned local bootstrap fields stay on the renewing node and are merged locally with the issuer response after renewal,
@@ -143,7 +155,7 @@ To keep the first slice low-effort and reviewable, the implementation makes the 
   - validity lifetime and renewal window are now defined purely by the issuing node on each renewal and are not taken from the caller request.
 - Scope limitation:
   - routine automatic renewal currently requires a cluster-mode node enrollment with internal TLS material,
-  - it also requires the issuer node to be discoverable in current cluster membership with a usable peer transport path.
+  - remote fallback also requires the issuer node to be discoverable in current cluster membership with a usable peer transport path.
 - Startup behavior:
   - first-slice automatic renewal runs from the background renewal loop after node startup,
   - it is not attempted before listener startup because issuer resolution now depends on live cluster membership.

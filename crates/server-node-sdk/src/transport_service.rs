@@ -38,7 +38,22 @@ use crate::{
 #[derive(Clone)]
 pub(super) enum TransportExecutionScope {
     Public,
+    /// Compatibility identity from a relay without end-to-end authentication.
     Internal(InternalCaller),
+    VerifiedInternal(InternalCaller),
+}
+
+impl TransportExecutionScope {
+    /// Called only after the mode-specific relay handshake has completed.
+    pub(super) fn from_relay_peer(
+        caller: InternalCaller,
+        mode: transport_sdk::RelayTunnelSecurityMode,
+    ) -> Self {
+        match mode {
+            transport_sdk::RelayTunnelSecurityMode::InnerMtls => Self::VerifiedInternal(caller),
+            transport_sdk::RelayTunnelSecurityMode::LegacyPlaintext => Self::Internal(caller),
+        }
+    }
 }
 
 pub(super) fn strip_public_api_v1_prefix(path: &str) -> &str {
@@ -117,7 +132,8 @@ pub(super) async fn execute_buffered_transport_request(
     scope: &TransportExecutionScope,
     request: &BufferedTransportRequest,
 ) -> Result<BufferedTransportResponse> {
-    if let TransportExecutionScope::Internal(caller) = scope
+    if let TransportExecutionScope::Internal(caller)
+    | TransportExecutionScope::VerifiedInternal(caller) = scope
         && let Err(status) = crate::membership_sync::authorize_peer(
             state,
             caller,
@@ -443,7 +459,9 @@ async fn authorize_direct_transport_fast_path(
     policy: DirectAuthPolicy,
 ) -> Result<Option<BufferedTransportResponse>> {
     let authorized: std::result::Result<(), StatusCode> = match scope {
-        TransportExecutionScope::Internal(_) => Ok(()),
+        TransportExecutionScope::Internal(_) | TransportExecutionScope::VerifiedInternal(_) => {
+            Ok(())
+        }
         TransportExecutionScope::Public => match policy {
             DirectAuthPolicy::Client => {
                 if state.access.client_auth_control.require_client_auth {
@@ -512,8 +530,15 @@ async fn execute_fallback_local_router_request(
     outbound
         .extensions_mut()
         .insert(crate::TransportRequestAuthPath(request.path.clone()));
-    if let TransportExecutionScope::Internal(caller) = scope {
+    if let TransportExecutionScope::Internal(caller)
+    | TransportExecutionScope::VerifiedInternal(caller) = scope
+    {
         outbound.extensions_mut().insert(caller.clone());
+    }
+    if matches!(scope, TransportExecutionScope::VerifiedInternal(_)) {
+        outbound
+            .extensions_mut()
+            .insert(crate::VerifiedPeerTransport);
     }
 
     let response = match scope {
@@ -521,10 +546,12 @@ async fn execute_fallback_local_router_request(
             .oneshot(outbound)
             .await
             .context("failed executing public fallback local multiplex transport request")?,
-        TransportExecutionScope::Internal(_) => build_internal_transport_router(state.clone())
-            .oneshot(outbound)
-            .await
-            .context("failed executing internal fallback local multiplex transport request")?,
+        TransportExecutionScope::Internal(_) | TransportExecutionScope::VerifiedInternal(_) => {
+            build_internal_transport_router(state.clone())
+                .oneshot(outbound)
+                .await
+                .context("failed executing internal fallback local multiplex transport request")?
+        }
     };
     buffered_response_from_axum_response(request.request_id.clone(), response).await
 }
