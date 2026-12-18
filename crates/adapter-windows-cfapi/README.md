@@ -45,6 +45,32 @@ Review failures manually; do not remove arbitrary registrations by provider name
 Native Windows PowerShell 5.1 is used for registry discovery because missing
 directories cannot reliably be opened as WinRT storage folders.
 
+### Temporary test directories
+
+Ordinary sync-agent test fixtures now own their temporary directory with a
+scope guard. The directory is removed even if a test unwinds after a panic.
+A forced process termination cannot execute a Rust destructor. For older
+fixtures and interruptions, use the separate Windows maintenance command:
+
+```powershell
+berrykeep-os-integration cleanup-orphaned-temp --dry-run
+berrykeep-os-integration cleanup-orphaned-temp --apply
+```
+
+Stop all BerryKeep and legacy Ironmesh clients, adapters, builds and tests
+before applying the cleanup. It defaults to preview, accepts only exact known
+test directory names (including historical durable-work test fixtures), and
+requires the directory and its descendants to be at least 24 hours old.
+PID-bearing names are excluded while that PID is alive. Registered sync-root
+paths and their ancestors/descendants are excluded across providers and users;
+a registry read or path-resolution failure prevents cleanup. Registry discovery
+may require an elevated PowerShell session; if access is still denied, review
+the leftovers manually rather than weakening the filter. Reparse points,
+unknown names and trees containing any files (including SQLite state) are
+preserved. Deletion is non-recursive and will fail if another process creates
+a file before removal. The command does not unregister anything. Use
+`cleanup-orphaned-roots` separately for Explorer registrations.
+
 ### Placeholder Hydration
 
 - Files are created as cloud placeholders and hydrate on demand when Windows requests file data.

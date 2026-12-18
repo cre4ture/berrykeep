@@ -1096,7 +1096,6 @@ mod tests {
         assert_eq!(schema_version, BASELINE_SCHEMA_VERSION_CURRENT.to_string());
 
         remove_sqlite_sidecars(&store.path);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1118,7 +1117,6 @@ mod tests {
 
         drop(connection);
         remove_sqlite_sidecars(&store.path);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1170,7 +1168,6 @@ mod tests {
         assert!(error.contains("unsupported sqlite baseline schema version"));
 
         remove_sqlite_sidecars(&store.path);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1203,8 +1200,6 @@ mod tests {
             store.path.file_name().unwrap(),
             FOLDER_AGENT_BASELINE_FILE_NAME
         );
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1227,8 +1222,6 @@ mod tests {
         let selected = newest_remote_conflict_copy(&root, "docs/report.txt").unwrap();
 
         assert_eq!(selected, newer);
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1242,8 +1235,6 @@ mod tests {
         let selected = newest_remote_conflict_copy(&root, "docs/report.txt").unwrap();
 
         assert_eq!(selected, legacy);
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1275,8 +1266,6 @@ mod tests {
                 .exists()
         );
         assert!(remote_dir.join("other.txt.remote-conflict-300").exists());
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1301,8 +1290,6 @@ mod tests {
             .filter(|name| name.contains(".berrykeep-part-"))
             .collect::<Vec<_>>();
         assert!(leftovers.is_empty());
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     fn remove_sqlite_sidecars(path: &Path) {

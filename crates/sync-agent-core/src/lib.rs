@@ -462,8 +462,6 @@ mod tests {
 
         assert!(state.contains_key("nested"));
         assert!(state.contains_key("nested/file.txt"));
-
-        fs::remove_dir_all(root).expect("temp root should be removed");
     }
 
     #[test]
@@ -489,8 +487,6 @@ mod tests {
                 .keys()
                 .any(|path| path.starts_with(".berrykeep-conflicts"))
         );
-
-        fs::remove_dir_all(root).expect("temp root should be removed");
     }
 
     #[test]
@@ -511,8 +507,6 @@ mod tests {
                 .keys()
                 .any(|path| path.starts_with(".ironmesh-conflicts"))
         );
-
-        fs::remove_dir_all(root).expect("temp root should be removed");
     }
 
     #[test]
@@ -548,7 +542,5 @@ mod tests {
                 .and_then(|progress| progress.current_path.clone()),
             None
         );
-
-        fs::remove_dir_all(root).expect("temp root should be removed");
     }
 }

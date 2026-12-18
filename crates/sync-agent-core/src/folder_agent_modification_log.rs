@@ -735,8 +735,6 @@ mod tests {
             .unwrap();
         assert_eq!(uploads.records.len(), 1);
         assert_eq!(uploads.records[0].local_relative_path, "docs/one.txt");
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -768,7 +766,6 @@ mod tests {
         let _ = fs::remove_file(store.path());
         let _ = fs::remove_file(PathBuf::from(format!("{}-wal", store.path().display())));
         let _ = fs::remove_file(PathBuf::from(format!("{}-shm", store.path().display())));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -879,6 +876,5 @@ mod tests {
         let _ = fs::remove_file(store.path());
         let _ = fs::remove_file(PathBuf::from(format!("{}-wal", store.path().display())));
         let _ = fs::remove_file(PathBuf::from(format!("{}-shm", store.path().display())));
-        fs::remove_dir_all(root).unwrap();
     }
 }

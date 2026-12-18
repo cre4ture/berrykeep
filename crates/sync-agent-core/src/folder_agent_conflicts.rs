@@ -475,8 +475,6 @@ mod tests {
 
         assert!(!root.join("nested/file.txt").exists());
         assert!(!root.join("nested/dir").exists());
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -503,8 +501,6 @@ mod tests {
                 .to_string_lossy()
                 .starts_with("report.txt.local-conflict-")
         );
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

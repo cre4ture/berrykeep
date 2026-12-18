@@ -746,8 +746,6 @@ mod tests {
         let preserve = local_paths_to_preserve_on_startup(&root, &local, None, &remote_hashes);
 
         assert!(preserve.is_empty());
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -773,8 +771,6 @@ mod tests {
 
         assert_eq!(preserve.len(), 1);
         assert!(preserve.contains("docs/readme.txt"));
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -818,8 +814,6 @@ mod tests {
             !preserve.contains("docs/readme.txt"),
             "metadata-only drift should not preserve unchanged baseline bytes"
         );
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -854,8 +848,6 @@ mod tests {
         );
 
         assert!(matched.contains("docs/readme.txt"));
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -887,8 +879,6 @@ mod tests {
         );
 
         assert!(matched.contains("docs/readme.txt"));
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -970,8 +960,6 @@ mod tests {
 
         assert!(delete_wins.contains("unchanged.txt"));
         assert!(!delete_wins.contains("changed.txt"));
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1003,8 +991,6 @@ mod tests {
         assert!(conflicts.iter().any(|conflict| {
             conflict.path == "docs/readme.txt" && conflict.reason == "dual_modify_missing_baseline"
         }));
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1048,8 +1034,6 @@ mod tests {
         assert!(conflicts.iter().any(|conflict| {
             conflict.path == "docs/readme.txt" && conflict.reason == "dual_modify_conflict"
         }));
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     fn write_file(root: &std::path::Path, relative_path: &str, bytes: &[u8]) {

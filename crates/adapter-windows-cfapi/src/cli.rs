@@ -236,6 +236,8 @@ enum Commands {
     Register(RegisterArgs),
     Unregister(UnregisterArgs),
     CleanupOrphanedRoots(CleanupOrphanedRootsArgs),
+    /// Preview or remove empty, abandoned test directories under Temp.
+    CleanupOrphanedTemp(CleanupOrphanedTempArgs),
     Pin(PinArgs),
     CancelHydration(CancelHydrationArgs),
 }
@@ -310,6 +312,16 @@ struct CleanupOrphanedRootsArgs {
 }
 
 #[derive(Debug, Parser)]
+struct CleanupOrphanedTempArgs {
+    /// Preview eligible empty test directories (the default).
+    #[arg(long, conflicts_with = "apply")]
+    dry_run: bool,
+    /// Remove eligible empty test directories. Stop all BerryKeep clients, builds and tests first.
+    #[arg(long)]
+    apply: bool,
+}
+
+#[derive(Debug, Parser)]
 struct PinArgs {
     #[arg(long)]
     root_path: String,
@@ -350,7 +362,22 @@ pub fn cli_main() -> anyhow::Result<()> {
             let path = PathBuf::from(args.root_path);
             unregister_sync_root_with_account(&path, args.sync_root_id.as_deref())
         }
-        Commands::CleanupOrphanedRoots(args) => cleanup_orphaned_roots(args.apply && !args.dry_run),
+        Commands::CleanupOrphanedRoots(args) => run_cleanup_script(
+            include_str!("cleanup_orphaned_roots.ps1"),
+            if args.apply && !args.dry_run {
+                "-Apply"
+            } else {
+                ""
+            },
+        ),
+        Commands::CleanupOrphanedTemp(args) => run_cleanup_script(
+            include_str!("cleanup_orphaned_temp.ps1"),
+            if args.apply && !args.dry_run {
+                "-Apply"
+            } else {
+                ""
+            },
+        ),
         Commands::Pin(args) => pin_placeholder_locally(args),
         Commands::CancelHydration(args) => cancel_placeholder_hydration(args),
 
@@ -358,35 +385,37 @@ pub fn cli_main() -> anyhow::Result<()> {
     }
 }
 
-fn cleanup_orphaned_roots(apply: bool) -> anyhow::Result<()> {
+fn run_cleanup_script(script: &str, argument: &str) -> anyhow::Result<()> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let system_root =
         std::env::var_os("SystemRoot").ok_or_else(|| anyhow::anyhow!("SystemRoot is not set"))?;
     let executable =
         PathBuf::from(system_root).join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    // Read the complete embedded script before parsing it. In particular,
+    // a malformed script must fail rather than be silently ignored at EOF.
+    let invocation = format!(
+        "$ErrorActionPreference = 'Stop'; & ([scriptblock]::Create([Console]::In.ReadToEnd())) {argument}"
+    );
     let mut command = Command::new(executable);
     command
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"])
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+        .arg(invocation)
         .stdin(Stdio::piped())
+        .env("BERRYKEEP_CLEANUP_PID", std::process::id().to_string())
         .env(
             "BERRYKEEP_ORPHAN_TEMP",
             crate::shell_registration::normalize_path(&std::env::temp_dir())?,
         );
     let mut child = command.spawn()?;
-    let script = include_str!("cleanup_orphaned_roots.ps1");
-    let argument = if apply { "-Apply" } else { "" };
     let mut stdin = child
         .stdin
         .take()
         .ok_or_else(|| anyhow::anyhow!("missing cleanup stdin"))?;
-    write!(stdin, "& {{\n{script}\n}} {argument}\n")?;
+    stdin.write_all(script.as_bytes())?;
     drop(stdin);
     let status = child.wait()?;
-    anyhow::ensure!(
-        status.success(),
-        "orphaned sync-root cleanup failed: {status}"
-    );
+    anyhow::ensure!(status.success(), "orphaned cleanup failed: {status}");
     Ok(())
 }
 
@@ -1007,7 +1036,18 @@ fn resolve_cli_relative_path(root_path: &std::path::Path, requested_path: &str) 
 
 #[cfg(test)]
 mod tests {
-    use super::{PinHydrationSnapshot, should_request_pin_hydration};
+    use super::{PinHydrationSnapshot, run_cleanup_script, should_request_pin_hydration};
+
+    #[test]
+    fn malformed_cleanup_script_returns_error() {
+        assert!(run_cleanup_script("if (", "").is_err());
+    }
+
+    #[test]
+    fn orphan_cleanup_scripts_pass_self_tests() {
+        run_cleanup_script(include_str!("cleanup_orphaned_roots.ps1"), "-SelfTest").unwrap();
+        run_cleanup_script(include_str!("cleanup_orphaned_temp.ps1"), "-SelfTest").unwrap();
+    }
 
     #[test]
     fn pin_hydration_requests_initial_explicit_hydrate() {

@@ -69,10 +69,15 @@ impl Drop for TestSyncRootGuard {
         if let Err(error) = std::fs::remove_dir_all(&self.root_path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            eprintln!(
+            let message = format!(
                 "failed to remove test sync root {}: {error}",
                 self.root_path.display()
             );
+            if std::thread::panicking() {
+                eprintln!("{message}");
+            } else {
+                panic!("{message}");
+            }
         }
     }
 }
