@@ -58,8 +58,9 @@ use wincs::{
     SyncRootIdBuilder,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_PATH_NOT_FOUND, NTSTATUS,
-    STATUS_CLOUD_FILE_NOT_IN_SYNC, STATUS_CLOUD_FILE_NOT_UNDER_SYNC_ROOT, STATUS_CLOUD_FILE_PINNED,
+    ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION,
+    ERROR_PATH_NOT_FOUND, NTSTATUS, STATUS_CLOUD_FILE_NOT_IN_SYNC,
+    STATUS_CLOUD_FILE_NOT_UNDER_SYNC_ROOT, STATUS_CLOUD_FILE_PINNED,
     STATUS_CLOUD_FILE_REQUEST_CANCELED, STATUS_CLOUD_FILE_UNSUCCESSFUL, STATUS_SUCCESS,
 };
 use windows_sys::Win32::Storage::CloudFilters::*;
@@ -1090,8 +1091,8 @@ pub fn unregister_sync_root_with_account(root_path: &Path, account: Option<&str>
         ));
     }
     if let Some(context) = load_registered_sync_root_context(root_path)? {
-        let id =
-            SyncRootId::from_path(root_path).context("failed to resolve Explorer sync root ID")?;
+        let id = SyncRootId::from_path(std::path::absolute(root_path)?)
+            .context("failed to resolve Explorer sync root ID")?;
         let info = StorageProviderSyncRootManager::GetSyncRootInformationForId(id.as_hstring())?;
         let registered_path = PathBuf::from(info.Path()?.Path()?.to_string_lossy());
         if !id.as_hstring().to_string_lossy().starts_with("BerryKeep!")
@@ -1150,8 +1151,10 @@ fn unregister_cfapi_path(root_path: &Path) -> Result<()> {
     let file_not_found_hr = 0x8007_0000u32 | ERROR_FILE_NOT_FOUND;
     let invalid_function_hr = 0x8007_0000u32 | ERROR_INVALID_FUNCTION;
     let path_not_found_hr = 0x8007_0000u32 | ERROR_PATH_NOT_FOUND;
+    let not_under_sync_root_hr = 0x8007_0000u32 | ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT;
     if hr == 0
         || hr == STATUS_CLOUD_FILE_NOT_UNDER_SYNC_ROOT
+        || hr_u32 == not_under_sync_root_hr
         || hr_u32 == file_not_found_hr
         || hr_u32 == invalid_function_hr
         || hr_u32 == path_not_found_hr
@@ -2986,6 +2989,26 @@ mod tests {
         unregister_sync_root(&root).unwrap();
         assert!(!id.is_registered().unwrap());
         unregister_sync_root(&root).unwrap();
+    }
+
+    #[test]
+    fn test_guard_unregisters_by_id_after_directory_removal() {
+        let unique = uuid::Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("berrykeep-registration-refresh-{unique}"));
+        let registration = SyncRootRegistration::new(
+            format!("registration-refresh-{unique}"),
+            "BerryKeep Test",
+            &root,
+            uuid::Uuid::new_v4(),
+            None,
+        );
+        let guard = TestSyncRootGuard::new(&registration);
+        let id = build_shell_sync_root_id(&registration).unwrap();
+        register_sync_root(&registration).unwrap();
+        assert!(id.is_registered().unwrap());
+        std::fs::remove_dir(&root).unwrap();
+        drop(guard);
+        assert!(!id.is_registered().unwrap());
     }
 
     #[test]

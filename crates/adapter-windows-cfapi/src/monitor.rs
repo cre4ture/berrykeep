@@ -1895,7 +1895,7 @@ mod tests {
     use crate::runtime::{SyncRootRegistration, apply_action_plan, register_sync_root};
     use std::io::Read;
     use std::os::windows::fs::OpenOptionsExt;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::sync::Mutex;
     use sync_core::{NamespaceEntry, SyncSnapshot};
     use windows_sys::Win32::Storage::CloudFilters::{

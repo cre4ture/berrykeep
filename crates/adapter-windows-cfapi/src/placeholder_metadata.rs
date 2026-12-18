@@ -1616,7 +1616,6 @@ mod tests {
     use crate::adapter::{CfapiAction, CfapiActionPlan};
     use crate::runtime::{SyncRootRegistration, apply_action_plan, register_sync_root};
     use std::os::windows::fs::OpenOptionsExt;
-    use std::path::PathBuf;
     use std::time::{Duration, UNIX_EPOCH};
     use sync_core::NamespaceEntry;
     use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_WRITE};
