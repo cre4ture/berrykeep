@@ -179,6 +179,7 @@ mod repair_execution_gate;
 mod replication;
 mod s3_frontend;
 mod setup;
+mod shared_ca;
 mod storage;
 mod transport_service;
 mod ui;
@@ -2362,10 +2363,11 @@ fn validate_rendezvous_client_identity_issuance(state: &ServerState) -> Result<(
     let Some(context) = client_transport_identity_issuance_context(state) else {
         return Ok(());
     };
-    if state.network.cluster_ca_pem.as_deref().is_none() {
+    let trust = load_live_trust_material(state)?;
+    if trust.cluster_ca_pem.as_deref().is_none() {
         bail!("{context} client identity issuance requires cluster_ca_pem");
     }
-    if state.network.internal_ca_key_pem.as_deref().is_none() {
+    if trust.internal_ca_key_pem.as_deref().is_none() {
         bail!("{context} client identity issuance requires internal_ca_key_pem");
     }
     Ok(())
@@ -2393,18 +2395,14 @@ fn issue_client_rendezvous_identity_pem(
 
     validate_rendezvous_client_identity_issuance(state)?;
 
-    let ca_cert_pem = state
-        .network
+    let trust = load_live_trust_material(state)?;
+    let ca_cert_pem = trust
         .cluster_ca_pem
         .as_deref()
         .ok_or_else(|| anyhow!("{context} client identity issuance requires cluster_ca_pem"))?;
-    let ca_key_pem = state
-        .network
-        .internal_ca_key_pem
-        .as_deref()
-        .ok_or_else(|| {
-            anyhow!("{context} client identity issuance requires internal_ca_key_pem")
-        })?;
+    let ca_key_pem = trust.internal_ca_key_pem.as_deref().ok_or_else(|| {
+        anyhow!("{context} client identity issuance requires internal_ca_key_pem")
+    })?;
 
     let issuer_key =
         KeyPair::from_pem(ca_key_pem).context("failed to parse rendezvous client CA key PEM")?;
@@ -4786,10 +4784,17 @@ async fn renew_node_enrollment_package(
         .or(configured_issuer_url)
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(|value| value.trim_end_matches('/').to_string())
-        .context("node enrollment renewal requires bootstrap.enrollment_issuer_url")?;
+        .map(|value| value.trim_end_matches('/').to_string());
     let request = build_node_enrollment_renew_request(&package);
-    let renewed = if is_local_node_enrollment_issuer_url(state, &issuer_url) {
+    let local_package = package.bootstrap.cluster_id == state.cluster_id
+        && package.bootstrap.node_id == state.node_id;
+    let use_local_signer = local_package
+        && shared_ca::can_issue_node_enrollment(state, package.public_tls_material.is_some())?;
+    let renewed = if use_local_signer
+        || issuer_url
+            .as_deref()
+            .is_some_and(|url| is_local_node_enrollment_issuer_url(state, url))
+    {
         if package.bootstrap.cluster_id != state.cluster_id
             || package.bootstrap.node_id != state.node_id
         {
@@ -4806,6 +4811,9 @@ async fn renew_node_enrollment_package(
         .await
         .map_err(|(_, error)| anyhow!("local node enrollment renewal failed: {error}"))?
     } else {
+        let issuer_url = issuer_url.context(
+            "node enrollment renewal requires a local signer or bootstrap.enrollment_issuer_url",
+        )?;
         let issuer_node = resolve_node_enrollment_issuer_descriptor(state, &issuer_url).await?;
         let response = execute_peer_request(
             state,
@@ -5775,7 +5783,14 @@ fn load_live_trust_material(state: &ServerState) -> Result<LiveTrustMaterial> {
         .public_api_ca_pem
         .clone()
         .or(state.network.public_ca_pem.clone());
-    let internal_ca_key_pem = state.network.internal_ca_key_pem.clone();
+    let shared = cluster_ca_pem
+        .as_deref()
+        .map(|ca| shared_ca::load(state.managed_paths.data_dir(), ca))
+        .transpose()?
+        .flatten();
+    let internal_ca_key_pem = shared
+        .map(|material| material.ca_key_pem)
+        .or_else(|| state.network.internal_ca_key_pem.clone());
     let public_ca_key_pem = state.network.public_ca_key_pem.clone().or_else(|| {
         if public_ca_pem.is_none() || public_ca_pem == cluster_ca_pem {
             internal_ca_key_pem.clone()
@@ -6408,12 +6423,14 @@ fn parse_enrollment_auto_renew_enabled(default_enabled: bool) -> bool {
 
 fn default_node_enrollment_auto_renew_enabled(config: &ServerNodeConfig) -> bool {
     config.internal_tls.is_some()
-        && config
-            .enrollment_issuer_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .is_some()
+        && (config.internal_ca_key_path.is_some()
+            || shared_ca::material_path(&config.data_dir).is_file()
+            || config
+                .enrollment_issuer_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .is_some())
 }
 
 fn node_enrollment_auto_renew_check_secs() -> u64 {
@@ -7892,6 +7909,14 @@ async fn run_inner(
         })
         .transpose()?
         .or(embedded_trust_roots.cluster_ca_pem.clone());
+    let shared = cluster_ca_pem
+        .as_deref()
+        .map(|ca| shared_ca::load(&config.data_dir, ca))
+        .transpose()?
+        .flatten();
+    let internal_ca_key_pem = shared
+        .map(|material| material.ca_key_pem)
+        .or(internal_ca_key_pem);
     let public_ca_key_pem = configured_public_ca_key_pem.or_else(|| {
         if public_ca_pem.is_none() || public_ca_pem == cluster_ca_pem {
             internal_ca_key_pem.clone()
@@ -8339,6 +8364,7 @@ async fn start_background_runtimes(
         state.clone(),
         config.replica_view_sync_interval_secs,
     );
+    shared_ca::spawn_synchronizer(state.clone(), config.replica_view_sync_interval_secs);
     spawn_replication_auditor(state.clone(), config.audit_interval_secs);
     spawn_replica_view_synchronizer(state.clone(), config.replica_view_sync_interval_secs);
     if state.repair_config.startup_repair_enabled {
@@ -10305,6 +10331,7 @@ pub(crate) fn build_internal_peer_api() -> Router<ServerState> {
             "/cluster/node-enrollments/renew",
             post(renew_node_enrollment_authenticated),
         )
+        .route(shared_ca::EXCHANGE_PATH, get(shared_ca::export))
         .route(
             "/cluster/availability/subjects/local",
             get(local_available_subjects),
@@ -27814,10 +27841,15 @@ async fn renew_node_enrollment_for_authenticated_caller(
 
     let renewal_authorized = {
         let cluster = state.cluster.lock().await;
-        cluster
-            .list_nodes()
-            .into_iter()
-            .any(|node| node.node_id == caller.node_id)
+        !cluster.is_retired(state.node_id)
+            && !cluster.is_retired(caller.node_id)
+            && if caller.node_id == state.node_id {
+                // A last surviving signer may restart while every other host is offline.
+                // Rekeying its own identity grants no new membership or peer privileges.
+                cluster.peer_candidate(caller.node_id).is_some()
+            } else {
+                cluster.membership_ready() && cluster.node(caller.node_id).is_some()
+            }
     };
     if !renewal_authorized {
         return Err((

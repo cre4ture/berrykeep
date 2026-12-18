@@ -32,6 +32,9 @@ use tokio_rustls::TlsConnector;
 #[path = "membership_sync_tests.rs"]
 mod membership_sync_tests;
 
+#[path = "shared_ca_tests.rs"]
+mod shared_ca_tests;
+
 #[test]
 fn direct_quic_relay_urls_are_trimmed_and_deduplicated() {
     assert_eq!(

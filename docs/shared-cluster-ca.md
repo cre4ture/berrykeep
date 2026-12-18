@@ -1,0 +1,101 @@
+# Shared Cluster CA
+
+## Trust model
+
+Every admitted server node is trusted with the same cluster CA private key. A
+node can issue node and device TLS certificates and renew its own enrollment
+without contacting the node that originally created the cluster. Certificate
+signing does not require a leader, quorum, or shared online database.
+
+Possession of this key permits signing any identity trusted by this cluster CA.
+Compromise of one server can therefore compromise the cluster PKI. Removing a
+node from membership does not invalidate a key it already copied. Every server
+must be operated at the same trust level as the initial signer.
+
+## Distribution
+
+The first node creates the CA during managed setup. Every internal-mTLS server
+node periodically attempts to acquire its own durable copy from an admitted
+peer, independently of object data replication and the object replication
+factor. The first successful authenticated transfer is enough; a node that
+already has the key does not repeatedly download it. Existing clusters acquire
+this behavior after their nodes upgrade.
+
+The internal-only `GET /cluster/shared-ca` endpoint requires:
+
+- a transport-authenticated node identity from this cluster;
+- an admitted caller and an admitted, non-retired serving node;
+- completion of membership catch-up, including durable retirement receipts.
+
+Transfers use the existing authenticated peer transport: HTTPS with node mTLS,
+direct QUIC, or a relay tunnel protected by inner mTLS. Plain HTTP is refused.
+Responses are bound to the protocol version, cluster, source node, and intended
+recipient and have `Cache-Control: no-store, private`. The receiver verifies that
+the CA certificate exactly matches its installed trust anchor and that the
+private key matches the certificate. The transfer cannot replace a trust root.
+Authorization is checked again before the received key is persisted.
+
+Signing material is stored separately from ordinary objects and enrollment
+artifacts at `<data_dir>/managed/signer/shared-ca.json`. The certificate and key
+are replaced together using an atomic, synced file write. On Unix the signer
+directory has mode `0700` and the file has mode `0600`. On Windows its directory
+ACL grants access to the service identity, SYSTEM, and Administrators and the
+file inherits that ACL. Private material is redacted in debug output.
+
+The initial managed `cluster-ca.pem` and `cluster-ca.key` files remain supported
+for setup and existing encrypted backup workflows. Backups containing a CA key
+remain sensitive even after the originating node is retired.
+
+Distribution is asynchronous. Keep the initial signer reachable until another
+node has received its durable copy. Mixed-version peers continue to work, but
+older nodes do not participate in automatic key distribution.
+
+## Renewal and restart
+
+Node enrollment renewal prefers a local signer whenever the node can issue all
+TLS roles in its enrollment. The original `enrollment_issuer_url` remains the
+compatibility fallback for nodes without local signing material. The default
+30-day certificate lifetime and six-day renewal window are unchanged.
+
+Acquired material becomes available immediately to node and device certificate
+issuance; no restart is needed. It is also loaded before startup operations that
+need a signer. Successful node renewal reloads listeners and outbound TLS
+identities through the existing live-reload path.
+
+A last surviving node can restart and renew its own existing identity while
+other nodes are unavailable and membership catch-up is pending. It uses its
+last durable retirement state and cannot renew if that state retires its own
+identity. This exception does not admit peers or allow signing-material exports
+before membership catch-up. As with any disconnected node, retirement decisions
+made elsewhere take effect after they are received.
+
+Automatic node renewal still uses the node enrollment and its managed TLS
+identity. Managed startup with expired credentials continues to use the existing
+setup recovery / re-enrollment workflow. A separately managed public TLS CA still needs its own
+signer; distributing the cluster CA does not distribute unrelated private keys.
+
+## Operational boundaries
+
+This removes the original signer host from the certificate-issuance availability
+path after key distribution. Rendezvous reachability, peer discovery, and admin
+access must independently remain available. Another node can distribute the CA
+and onboard further signers even when the original signer is permanently lost.
+
+Membership and retirement rules use the existing durable membership protocol.
+Shared signing authority does not turn certificate issuance into authorization
+to join or undo a retirement.
+
+A different CA is deliberately rejected by this exchange. A root-key compromise
+requires an operator-coordinated CA replacement that updates server, client, and
+rendezvous trust and removes the old root. Automatic trust-anchor rollover is a
+separate lifecycle operation; distributing the existing CA is not a rollover
+mechanism. The global rendezvous continues to select the same registered cluster
+root, independently of which node issued a leaf certificate.
+
+## Validation
+
+Unit and real-mTLS tests cover trust-anchor/key matching, protocol and recipient
+binding, restrictive storage, authorization, hot availability, local renewal,
+and retained-key refusal after retirement. The process-level system test stops
+the initial signer, restarts the survivor with renewal due, verifies live TLS
+rotation, and onboards a further signer and a client through the survivor.

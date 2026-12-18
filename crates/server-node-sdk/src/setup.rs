@@ -1839,14 +1839,12 @@ pub(crate) fn write_managed_signer_material(
     ca_cert_pem: &str,
     ca_key_pem: &str,
 ) -> Result<()> {
-    let signer_dir = managed_signer_dir(data_dir);
-    std::fs::create_dir_all(&signer_dir)
-        .with_context(|| format!("failed creating {}", signer_dir.display()))?;
+    crate::shared_ca::protect_signer_dir(data_dir)?;
     let cert_path = managed_signer_ca_cert_path(data_dir);
     let key_path = managed_signer_ca_key_path(data_dir);
-    std::fs::write(&cert_path, ca_cert_pem)
+    common::atomic_file::write(&cert_path, ca_cert_pem.as_bytes())
         .with_context(|| format!("failed writing {}", cert_path.display()))?;
-    std::fs::write(&key_path, ca_key_pem)
+    common::atomic_file::write(&key_path, ca_key_pem.as_bytes())
         .with_context(|| format!("failed writing {}", key_path.display()))?;
     Ok(())
 }
