@@ -1180,6 +1180,11 @@ struct InternalCaller {
     cluster_id: ClusterId,
 }
 
+/// Set only after authenticating an encrypted end-to-end peer transport.
+/// A legacy relay's asserted node identity does not carry this proof.
+#[derive(Clone, Copy)]
+struct VerifiedPeerTransport;
+
 #[derive(Debug, Clone)]
 struct TransportRequestAuthPath(String);
 
@@ -2487,6 +2492,7 @@ where
 
     fn call(&mut self, mut req: axum::http::Request<B>) -> Self::Future {
         req.extensions_mut().insert(self.caller.clone());
+        req.extensions_mut().insert(VerifiedPeerTransport);
         self.inner.call(req)
     }
 }
@@ -5785,9 +5791,7 @@ fn load_live_trust_material(state: &ServerState) -> Result<LiveTrustMaterial> {
         .or(state.network.public_ca_pem.clone());
     let shared = cluster_ca_pem
         .as_deref()
-        .map(|ca| shared_ca::load(state.managed_paths.data_dir(), ca))
-        .transpose()?
-        .flatten();
+        .and_then(|ca| shared_ca::load_usable(state.managed_paths.data_dir(), ca));
     let internal_ca_key_pem = shared
         .map(|material| material.ca_key_pem)
         .or_else(|| state.network.internal_ca_key_pem.clone());
@@ -6422,15 +6426,9 @@ fn parse_enrollment_auto_renew_enabled(default_enabled: bool) -> bool {
 }
 
 fn default_node_enrollment_auto_renew_enabled(config: &ServerNodeConfig) -> bool {
-    config.internal_tls.is_some()
-        && (config.internal_ca_key_path.is_some()
-            || shared_ca::material_path(&config.data_dir).is_file()
-            || config
-                .enrollment_issuer_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .is_some())
+    // The issuer or local signing key may become available after startup.
+    // An explicit operator override is still applied by the caller.
+    config.internal_tls.is_some() && config.node_enrollment_path.is_some()
 }
 
 fn node_enrollment_auto_renew_check_secs() -> u64 {
@@ -7911,9 +7909,7 @@ async fn run_inner(
         .or(embedded_trust_roots.cluster_ca_pem.clone());
     let shared = cluster_ca_pem
         .as_deref()
-        .map(|ca| shared_ca::load(&config.data_dir, ca))
-        .transpose()?
-        .flatten();
+        .and_then(|ca| shared_ca::load_usable(&config.data_dir, ca));
     let internal_ca_key_pem = shared
         .map(|material| material.ca_key_pem)
         .or(internal_ca_key_pem);
@@ -10457,6 +10453,7 @@ async fn execute_peer_request_with_generation(
         bail!("membership changed while the peer operation was queued");
     }
     let plan = plan_peer_transport(state, node)?;
+    shared_ca::validate_request_transport(path_and_query, &plan)?;
     let availability_sync = path_and_query == "/cluster/availability/subjects/local";
     let started = availability_sync.then(Instant::now);
 
@@ -11381,7 +11378,8 @@ where
         .await
         .context("failed decoding multiplexed relay request head")?;
     let denied = match &scope {
-        transport_service::TransportExecutionScope::Internal(caller) => {
+        transport_service::TransportExecutionScope::Internal(caller)
+        | transport_service::TransportExecutionScope::VerifiedInternal(caller) => {
             membership_sync::authorize_peer(
                 &state,
                 caller,
@@ -11866,10 +11864,13 @@ async fn complete_relay_multiplex_handshake(
         execution_scope: match &peer {
             PeerIdentity::Device(_) => transport_service::TransportExecutionScope::Public,
             PeerIdentity::Node(node_id) => {
-                transport_service::TransportExecutionScope::Internal(InternalCaller {
-                    node_id: *node_id,
-                    cluster_id: state.cluster_id,
-                })
+                transport_service::TransportExecutionScope::from_relay_peer(
+                    InternalCaller {
+                        node_id: *node_id,
+                        cluster_id: state.cluster_id,
+                    },
+                    relay_session.security_mode,
+                )
             }
         },
         tracked_connection,
@@ -11958,7 +11959,7 @@ async fn complete_direct_quic_multiplex_handshake(
                     node_id
                 );
             }
-            transport_service::TransportExecutionScope::Internal(InternalCaller {
+            transport_service::TransportExecutionScope::VerifiedInternal(InternalCaller {
                 node_id: *node_id,
                 cluster_id: state.cluster_id,
             })

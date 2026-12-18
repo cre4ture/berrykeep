@@ -24,6 +24,8 @@ this behavior after their nodes upgrade.
 The internal-only `GET /cluster/shared-ca` endpoint requires:
 
 - a transport-authenticated node identity from this cluster;
+- verified end-to-end encryption and authentication (an identity asserted by a
+  legacy plaintext relay is insufficient, regardless of the listener configuration);
 - an admitted caller and an admitted, non-retired serving node;
 - completion of membership catch-up, including durable retirement receipts.
 
@@ -34,6 +36,11 @@ recipient and have `Cache-Control: no-store, private`. The receiver verifies tha
 the CA certificate exactly matches its installed trust anchor and that the
 private key matches the certificate. The transfer cannot replace a trust root.
 Authorization is checked again before the received key is persisted.
+
+A stale, expired, mismatched, or corrupt cached copy is never used to sign.
+It is logged and ignored so it cannot block ordinary startup or the configured
+signer / remote issuer fallback. Synchronization replaces that cache with valid
+material from the configured signer or an admitted peer.
 
 Signing material is stored separately from ordinary objects and enrollment
 artifacts at `<data_dir>/managed/signer/shared-ca.json`. The certificate and key
@@ -61,6 +68,11 @@ Acquired material becomes available immediately to node and device certificate
 issuance; no restart is needed. It is also loaded before startup operations that
 need a signer. Successful node renewal reloads listeners and outbound TLS
 identities through the existing live-reload path.
+
+The renewal loop is enabled by default for enrollments with internal TLS even
+when the initial issuer URL and local signing key are absent. It can therefore
+use a key received later without restarting. The explicit auto-renew environment
+override remains supported.
 
 A last surviving node can restart and renew its own existing identity while
 other nodes are unavailable and membership catch-up is pending. It uses its

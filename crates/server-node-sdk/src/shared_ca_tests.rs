@@ -2,6 +2,18 @@ use super::*;
 use crate::shared_ca::SharedCaMaterial;
 use serde_json::json;
 
+async fn export_for_verified_test(
+    state: State<ServerState>,
+    caller: crate::InternalCaller,
+) -> axum::response::Response {
+    crate::shared_ca::export(
+        state,
+        caller,
+        Some(axum::Extension(crate::VerifiedPeerTransport)),
+    )
+    .await
+}
+
 async fn state_with_cluster_ca() -> (ServerState, SharedCaMaterial) {
     let mut state = build_test_state(1, false, MainTestBackend::Sqlite).await;
     let (ca_cert_pem, ca_key_pem) = generate_test_internal_ca();
@@ -40,6 +52,103 @@ async fn shared_ca_enables_node_and_client_issuance_without_restart() {
             .is_some(),
         "client issuance must use the same live signing material"
     );
+    cleanup_test_state(&state).await;
+}
+
+#[tokio::test]
+async fn shared_ca_unusable_cache_preserves_configured_signer_and_repairs_itself() {
+    let (mut state, material) = state_with_cluster_ca().await;
+    install_enrollment(&mut state).await;
+    let (other_ca, other_key) = generate_test_internal_ca();
+    SharedCaMaterial {
+        ca_cert_pem: other_ca,
+        ca_key_pem: other_key,
+    }
+    .persist(state.managed_paths.data_dir())
+    .unwrap();
+    let trust = crate::load_live_trust_material(&state)
+        .expect("a stale cache must not abort startup or issuance");
+    assert_eq!(
+        trust.internal_ca_key_pem.as_deref(),
+        Some(material.ca_key_pem.as_str())
+    );
+    assert!(crate::shared_ca::synchronize_once(&state).await.unwrap());
+    assert!(
+        crate::shared_ca::load(state.managed_paths.data_dir(), &material.ca_cert_pem)
+            .unwrap()
+            .is_some()
+    );
+    std::fs::write(
+        crate::shared_ca::material_path(state.managed_paths.data_dir()),
+        b"corrupt",
+    )
+    .unwrap();
+    assert!(crate::load_live_trust_material(&state).is_ok());
+    assert!(crate::shared_ca::synchronize_once(&state).await.unwrap());
+    cleanup_test_state(&state).await;
+}
+
+#[tokio::test]
+async fn shared_ca_issuerless_node_starts_auto_renew_before_receiving_a_key() {
+    let (mut state, _) = state_with_cluster_ca().await;
+    let path = install_enrollment(&mut state).await;
+    let mut package = transport_sdk::NodeEnrollmentPackage::from_path(&path).unwrap();
+    package.bootstrap.enrollment_issuer_url = None;
+    package.write_to_path(&path).unwrap();
+    let config = ServerNodeConfig::from_enrollment_path(&path).unwrap();
+    assert!(config.internal_ca_key_path.is_none());
+    assert!(!crate::shared_ca::material_path(&config.data_dir).exists());
+    assert!(
+        crate::default_node_enrollment_auto_renew_enabled(&config),
+        "receiving a key later must not require restarting the renewal loop"
+    );
+    cleanup_test_state(&state).await;
+}
+
+#[tokio::test]
+async fn shared_ca_rejects_internal_identity_without_verified_encrypted_transport() {
+    let (mut state, _) = state_with_cluster_ca().await;
+    install_enrollment(&mut state).await;
+    let peer = NodeId::new_v4();
+    register_cluster_node(&state, peer, None, Some("https://approved.example")).await;
+    let caller = crate::InternalCaller {
+        node_id: peer,
+        cluster_id: state.cluster_id,
+    };
+    let request = transport_sdk::BufferedTransportRequest::new(
+        transport_sdk::TransportStreamKind::Rpc,
+        "GET",
+        crate::shared_ca::EXCHANGE_PATH,
+        Vec::new(),
+        Vec::new(),
+    );
+    let response = crate::transport_service::execute_buffered_transport_request(
+        &state,
+        &crate::transport_service::TransportExecutionScope::from_relay_peer(
+            caller.clone(),
+            transport_sdk::RelayTunnelSecurityMode::LegacyPlaintext,
+        ),
+        &request,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        response.status,
+        StatusCode::FORBIDDEN.as_u16(),
+        "a legacy relay identity alone must never authorize CA export"
+    );
+    assert!(!String::from_utf8_lossy(&response.body).contains("PRIVATE KEY"));
+    let verified = crate::transport_service::execute_buffered_transport_request(
+        &state,
+        &crate::transport_service::TransportExecutionScope::from_relay_peer(
+            caller,
+            transport_sdk::RelayTunnelSecurityMode::InnerMtls,
+        ),
+        &request,
+    )
+    .await
+    .unwrap();
+    assert_eq!(verified.status, StatusCode::OK.as_u16());
     cleanup_test_state(&state).await;
 }
 
@@ -146,14 +255,14 @@ async fn shared_ca_export_requires_secure_current_admitted_cluster_membership() 
         cluster_id: state.cluster_id,
     };
     assert_eq!(
-        crate::shared_ca::export(State(state.clone()), caller.clone())
+        export_for_verified_test(State(state.clone()), caller.clone())
             .await
             .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
     install_enrollment(&mut state).await;
     assert_eq!(
-        crate::shared_ca::export(State(state.clone()), caller.clone())
+        export_for_verified_test(State(state.clone()), caller.clone())
             .await
             .status(),
         StatusCode::FORBIDDEN
@@ -164,12 +273,12 @@ async fn shared_ca_export_requires_secure_current_admitted_cluster_membership() 
         cluster_id: ClusterId::new_v4(),
     };
     assert_eq!(
-        crate::shared_ca::export(State(state.clone()), wrong_cluster)
+        export_for_verified_test(State(state.clone()), wrong_cluster)
             .await
             .status(),
         StatusCode::FORBIDDEN
     );
-    let response = crate::shared_ca::export(State(state.clone()), caller.clone()).await;
+    let response = export_for_verified_test(State(state.clone()), caller.clone()).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(
         response.headers()["cache-control"]
@@ -186,7 +295,7 @@ async fn shared_ca_export_requires_secure_current_admitted_cluster_membership() 
 
     state.cluster.lock().await.require_membership_sync(peer);
     assert_eq!(
-        crate::shared_ca::export(State(state.clone()), caller.clone())
+        export_for_verified_test(State(state.clone()), caller.clone())
             .await
             .status(),
         StatusCode::CONFLICT
@@ -198,7 +307,7 @@ async fn shared_ca_export_requires_secure_current_admitted_cluster_membership() 
         .await
         .require_membership_sync(state.node_id);
     assert_eq!(
-        crate::shared_ca::export(State(state.clone()), caller.clone())
+        export_for_verified_test(State(state.clone()), caller.clone())
             .await
             .status(),
         StatusCode::SERVICE_UNAVAILABLE
@@ -210,7 +319,7 @@ async fn shared_ca_export_requires_secure_current_admitted_cluster_membership() 
         .mark_membership_synced(state.node_id);
     state.cluster.lock().await.retire_node(peer);
     assert_eq!(
-        crate::shared_ca::export(State(state.clone()), caller)
+        export_for_verified_test(State(state.clone()), caller)
             .await
             .status(),
         StatusCode::GONE

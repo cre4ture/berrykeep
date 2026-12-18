@@ -9,10 +9,10 @@ use rustls::pki_types::pem::PemObject;
 use serde::{Deserialize, Serialize};
 use x509_parser::prelude::FromDer;
 
-use axum::Json;
 use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use common::{ClusterId, NodeId};
 use futures_util::{StreamExt, stream};
 use std::time::Duration;
@@ -170,6 +170,18 @@ pub(crate) fn load(data_dir: &Path, trusted_ca_pem: &str) -> Result<Option<Share
     Ok(Some(material))
 }
 
+/// An unusable cached copy grants no authority and must not disable a valid
+/// configured signer, the remote issuer fallback, or ordinary node startup.
+pub(crate) fn load_usable(data_dir: &Path, trusted_ca_pem: &str) -> Option<SharedCaMaterial> {
+    match load(data_dir, trusted_ca_pem) {
+        Ok(material) => material,
+        Err(error) => {
+            tracing::warn!(%error, "ignoring unusable cached cluster signing material; waiting for a valid configured signer or admitted peer");
+            None
+        }
+    }
+}
+
 pub(crate) fn can_issue_node_enrollment(
     state: &crate::ServerState,
     public_tls: bool,
@@ -180,9 +192,16 @@ pub(crate) fn can_issue_node_enrollment(
         && (!public_tls || trust.public_ca_key_pem.is_some()))
 }
 
-pub(crate) async fn export(State(state): State<ServerState>, caller: InternalCaller) -> Response {
+pub(crate) async fn export(
+    State(state): State<ServerState>,
+    caller: InternalCaller,
+    transport: Option<Extension<crate::VerifiedPeerTransport>>,
+) -> Response {
     if state.network.internal_tls_runtime.is_none() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if transport.is_none() {
+        return StatusCode::FORBIDDEN.into_response();
     }
     if caller.cluster_id != state.cluster_id {
         return StatusCode::FORBIDDEN.into_response();
@@ -242,17 +261,6 @@ async fn fetch(
     state: &ServerState,
     peer: &crate::cluster::NodeDescriptor,
 ) -> Result<Option<SharedCaTransfer>> {
-    let plan = crate::plan_peer_transport(state, peer)?;
-    if plan.path_kind == transport_sdk::TransportPathKind::DirectHttps {
-        let endpoint = plan
-            .candidate
-            .as_ref()
-            .context("missing shared CA transport candidate")?;
-        ensure!(
-            reqwest::Url::parse(&endpoint.endpoint)?.scheme() == "https",
-            "shared CA exchange requires an encrypted peer transport"
-        );
-    }
     let response = tokio::time::timeout(
         Duration::from_secs(10),
         crate::execute_peer_request(
@@ -293,6 +301,28 @@ async fn fetch(
     Ok(Some(transfer))
 }
 
+/// Validate the actual plan immediately before execution so a reachability
+/// change cannot bypass the secret exchange's transport requirement.
+pub(crate) fn validate_request_transport(
+    path: &str,
+    plan: &transport_sdk::TransportSessionPlan,
+) -> Result<()> {
+    let path = crate::transport_service::strip_public_api_v1_prefix(
+        path.split('?').next().unwrap_or(path),
+    );
+    if path == EXCHANGE_PATH && plan.path_kind == transport_sdk::TransportPathKind::DirectHttps {
+        let endpoint = plan
+            .candidate
+            .as_ref()
+            .context("missing shared CA transport candidate")?;
+        ensure!(
+            reqwest::Url::parse(&endpoint.endpoint)?.scheme() == "https",
+            "shared CA exchange requires an encrypted peer transport"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) async fn synchronize_once(state: &ServerState) -> Result<bool> {
     if state.network.internal_tls_runtime.is_none() {
         return Ok(false);
@@ -311,7 +341,10 @@ pub(crate) async fn synchronize_once(state: &ServerState) -> Result<bool> {
             .collect::<Vec<_>>()
     };
     if let Some(material) = local_material(state)? {
-        if !material_path(state.managed_paths.data_dir()).exists() {
+        if !matches!(
+            load(state.managed_paths.data_dir(), &material.ca_cert_pem),
+            Ok(Some(_))
+        ) {
             material.persist(state.managed_paths.data_dir())?;
             return Ok(true);
         }
