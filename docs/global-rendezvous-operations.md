@@ -24,6 +24,37 @@ encrypted inner TLS stream, not application payloads or inner TLS termination.
 - [ ] Set `BERRYKEEP_RENDEZVOUS_GLOBAL_REGISTRATION_ENABLED=false` until the
   HTTPS endpoint, persistence, audit logging, and abuse controls are verified.
 
+The configured rendezvous client's HTTP and WebSocket connections trust platform
+roots plus any configured private rendezvous CA. This allows a node to use private LAN
+services and public CA-signed global services together while still checking each
+service's hostname or IP address. This additive policy also applies to private-only
+deployments and to nodes using the public-CA or cluster-CA fallback because no
+rendezvous-specific CA was configured. Direct connections retain their configured CA
+scope, with or without a stable node identity. Relay tunnel connections combine
+platform and private roots only for origins in the client's effective rendezvous
+configuration. This includes local seed URLs and authenticated cluster-managed
+contact lists. Cluster-managed updates are trusted configuration and can add
+origins with platform trust. Other
+relay URLs supplied by a ticket retain the configured CA scope. Origin matching
+normalizes HTTP/WebSocket scheme pairs and default ports, and does not grant
+trust to different hosts, ports, or scheme downgrades.
+
+WebSocket TLS setup runs on blocking workers. Transport and web-service proxy
+connections share platform-root snapshots for at most five minutes, so platform
+CA additions and withdrawals take effect without a process restart. Configured
+private CA changes apply to new connections immediately. Partially loaded stores
+retain readable roots for that interval. Empty stores are retried after five
+seconds when platform roots are required; connections with a private CA fallback
+retain the five-minute empty-store backoff. Failed empty reads cannot supersede
+usable concurrent reads, while successful snapshots, including intentional root
+withdrawals, supersede older reads. OS reads happen outside the cache lock,
+allowing other connections to load roots if one read stalls.
+
+Platform loader errors or zero usable platform roots produce a warning with
+certificate and error counts. Ignored certificates in an otherwise usable store
+are logged at debug level. A configured private CA remains usable, so LAN
+connectivity can continue while the platform trust store is repaired.
+
 ## Phase-2 configuration contract
 
 - [ ] `BERRYKEEP_RENDEZVOUS_GLOBAL_CLUSTER_REGISTRY` names the persistent

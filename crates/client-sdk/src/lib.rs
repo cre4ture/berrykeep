@@ -10,6 +10,7 @@ mod managed_client;
 pub mod remote_sync;
 mod route_supervisor;
 mod session_pool;
+mod shared_transport_error;
 mod staged_download_coordination;
 
 pub use berrykeep_client::{
@@ -74,6 +75,6 @@ pub use transport_sdk::{
     ClientBootstrapClaimIssueResponse, ClientBootstrapClaimRedeemRequest,
     ClientBootstrapClaimRedeemResponse, ClientIdentityMaterial, RelayMode, RendezvousClientConfig,
     RendezvousControlClient, RendezvousEndpointConnectionState, RendezvousEndpointStatus,
-    RendezvousRuntimeState, build_signed_request_headers, public_key_fingerprint,
-    rendezvous_client_identity_not_after_unix,
+    RendezvousRuntimeState, RendezvousServiceHealthSnapshot, build_signed_request_headers,
+    public_key_fingerprint, rendezvous_client_identity_not_after_unix,
 };

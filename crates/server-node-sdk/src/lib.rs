@@ -168,6 +168,9 @@ mod host_storage;
 mod listing;
 mod map_config;
 mod map_dataset_import;
+mod membership;
+mod membership_service;
+mod membership_sync;
 mod natural_earth_import;
 mod operations;
 mod reliability_telemetry;
@@ -176,11 +179,14 @@ mod repair_execution_gate;
 mod replication;
 mod s3_frontend;
 mod setup;
+mod shared_ca;
 mod storage;
 mod transport_service;
 mod ui;
 mod web_maps;
 mod web_service_proxy;
+#[cfg(windows)]
+mod windows_signer_acl;
 
 #[cfg(test)]
 use gallery_sync::GallerySyncScope;
@@ -364,6 +370,7 @@ struct ServerState {
     node_hostname: Option<String>,
     store: Arc<TracedRwLock<PersistentStore>>,
     cluster: Arc<Mutex<ClusterService>>,
+    membership: membership_service::MembershipRuntime,
     cluster_task_queue_cache: Arc<Mutex<Option<CachedClusterTaskQueueSnapshot>>>,
     storage: ServerStorageRuntime,
     access: ServerAccessRuntime,
@@ -458,6 +465,7 @@ struct S3ControlPlaneSyncRuntime {
 #[derive(Clone)]
 struct ServerNetworkRuntime {
     public_ca_pem: Option<String>,
+    // Keep configured material for live revalidation; peer keys stay in the cache.
     public_ca_key_pem: Option<String>,
     cluster_ca_pem: Option<String>,
     internal_ca_key_pem: Option<String>,
@@ -1055,7 +1063,18 @@ impl ServerDirectQuicRuntime {
 #[derive(Clone)]
 struct RendezvousEndpointClient {
     url: String,
-    control: RendezvousControlClient,
+    control: Arc<RendezvousControlClient>,
+}
+
+struct RendezvousRelayWakeTask {
+    control: Arc<RendezvousControlClient>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RendezvousRelayWakeTask {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1163,6 +1182,11 @@ struct InternalCaller {
     node_id: NodeId,
     cluster_id: ClusterId,
 }
+
+/// Set only after authenticating an encrypted end-to-end peer transport.
+/// A legacy relay's asserted node identity does not carry this proof.
+#[derive(Clone, Copy)]
+struct VerifiedPeerTransport;
 
 #[derive(Debug, Clone)]
 struct TransportRequestAuthPath(String);
@@ -2063,6 +2087,7 @@ impl AdminSessionStore {
 }
 
 const CLIENT_AUTH_MAX_CLOCK_SKEW_SECS: u64 = 300;
+const DEFAULT_CLIENT_IDENTITY_VALIDITY_SECS: u64 = 90 * 24 * 60 * 60;
 const ADMIN_SESSION_TTL_SECS: u64 = 12 * 60 * 60;
 const UPLOAD_SESSION_TTL_SECS: u64 = 24 * 60 * 60;
 
@@ -2087,14 +2112,21 @@ where
 }
 
 async fn require_internal_caller(
-    State(_state): State<ServerState>,
+    State(state): State<ServerState>,
     request: Request,
     next: Next,
 ) -> std::result::Result<Response, StatusCode> {
-    if request.extensions().get::<InternalCaller>().is_none() {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-
+    let caller = request
+        .extensions()
+        .get::<InternalCaller>()
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    membership_sync::authorize_peer(
+        &state,
+        caller,
+        request.method().as_str(),
+        request.uri().path(),
+    )
+    .await?;
     Ok(next.run(request).await)
 }
 
@@ -2103,6 +2135,10 @@ async fn require_client_auth(
     request: Request,
     next: Next,
 ) -> std::result::Result<Response, StatusCode> {
+    if state.cluster.lock().await.is_retired(state.node_id) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     if !state.access.client_auth_control.require_client_auth {
         return Ok(next.run(request).await);
     }
@@ -2115,6 +2151,10 @@ async fn require_signed_client_auth(
     mut request: Request,
     next: Next,
 ) -> std::result::Result<Response, StatusCode> {
+    if state.cluster.lock().await.is_retired(state.node_id) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     let request_headers = request.headers().clone();
     let request_path_and_query = request_auth_path_and_query(&request);
     let request_method = request.method().as_str().to_string();
@@ -2144,6 +2184,10 @@ async fn require_client_or_admin_auth(
     let request_headers = request.headers().clone();
     if request_has_admin_auth(&state, &request_headers).await {
         return Ok(next.run(request).await);
+    }
+
+    if state.cluster.lock().await.is_retired(state.node_id) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
 
     if !state.access.client_auth_control.require_client_auth {
@@ -2327,10 +2371,11 @@ fn validate_rendezvous_client_identity_issuance(state: &ServerState) -> Result<(
     let Some(context) = client_transport_identity_issuance_context(state) else {
         return Ok(());
     };
-    if state.network.cluster_ca_pem.as_deref().is_none() {
+    let trust = load_live_trust_material(state)?;
+    if trust.cluster_ca_pem.as_deref().is_none() {
         bail!("{context} client identity issuance requires cluster_ca_pem");
     }
-    if state.network.internal_ca_key_pem.as_deref().is_none() {
+    if trust.internal_ca_key_pem.as_deref().is_none() {
         bail!("{context} client identity issuance requires internal_ca_key_pem");
     }
     Ok(())
@@ -2358,18 +2403,14 @@ fn issue_client_rendezvous_identity_pem(
 
     validate_rendezvous_client_identity_issuance(state)?;
 
-    let ca_cert_pem = state
-        .network
+    let trust = load_live_trust_material(state)?;
+    let ca_cert_pem = trust
         .cluster_ca_pem
         .as_deref()
         .ok_or_else(|| anyhow!("{context} client identity issuance requires cluster_ca_pem"))?;
-    let ca_key_pem = state
-        .network
-        .internal_ca_key_pem
-        .as_deref()
-        .ok_or_else(|| {
-            anyhow!("{context} client identity issuance requires internal_ca_key_pem")
-        })?;
+    let ca_key_pem = trust.internal_ca_key_pem.as_deref().ok_or_else(|| {
+        anyhow!("{context} client identity issuance requires internal_ca_key_pem")
+    })?;
 
     let issuer_key =
         KeyPair::from_pem(ca_key_pem).context("failed to parse rendezvous client CA key PEM")?;
@@ -2377,9 +2418,11 @@ fn issue_client_rendezvous_identity_pem(
         .context("failed to build rendezvous client certificate issuer")?;
 
     let issued_at_unix = unix_ts();
-    let not_after_unix = expires_at_unix
-        .filter(|value| *value > issued_at_unix)
-        .unwrap_or_else(|| issued_at_unix + (30 * 24 * 60 * 60));
+    let not_after_unix = match expires_at_unix {
+        Some(value) if value > issued_at_unix => value,
+        Some(value) => bail!("rendezvous client certificate expiry {value} is already expired"),
+        None => issued_at_unix + DEFAULT_CLIENT_IDENTITY_VALIDITY_SECS,
+    };
 
     let mut params =
         CertificateParams::new(Vec::new()).context("failed to initialize client cert params")?;
@@ -2452,6 +2495,7 @@ where
 
     fn call(&mut self, mut req: axum::http::Request<B>) -> Self::Future {
         req.extensions_mut().insert(self.caller.clone());
+        req.extensions_mut().insert(VerifiedPeerTransport);
         self.inner.call(req)
     }
 }
@@ -4749,10 +4793,17 @@ async fn renew_node_enrollment_package(
         .or(configured_issuer_url)
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(|value| value.trim_end_matches('/').to_string())
-        .context("node enrollment renewal requires bootstrap.enrollment_issuer_url")?;
+        .map(|value| value.trim_end_matches('/').to_string());
     let request = build_node_enrollment_renew_request(&package);
-    let renewed = if is_local_node_enrollment_issuer_url(state, &issuer_url) {
+    let local_package = package.bootstrap.cluster_id == state.cluster_id
+        && package.bootstrap.node_id == state.node_id;
+    let use_local_signer = local_package
+        && shared_ca::can_issue_node_enrollment(state, package.public_tls_material.is_some())?;
+    let renew_locally = use_local_signer
+        || issuer_url
+            .as_deref()
+            .is_some_and(|url| is_local_node_enrollment_issuer_url(state, url));
+    let mut renewed = if renew_locally {
         if package.bootstrap.cluster_id != state.cluster_id
             || package.bootstrap.node_id != state.node_id
         {
@@ -4769,7 +4820,10 @@ async fn renew_node_enrollment_package(
         .await
         .map_err(|(_, error)| anyhow!("local node enrollment renewal failed: {error}"))?
     } else {
-        let issuer_node = resolve_node_enrollment_issuer_descriptor(state, &issuer_url).await?;
+        let issuer_url = issuer_url.as_deref().context(
+            "node enrollment renewal requires a local signer or bootstrap.enrollment_issuer_url",
+        )?;
+        let issuer_node = resolve_node_enrollment_issuer_descriptor(state, issuer_url).await?;
         let response = execute_peer_request(
             state,
             &issuer_node,
@@ -4802,6 +4856,11 @@ async fn renew_node_enrollment_package(
             .json::<NodeEnrollmentRenewResponse>()
             .context("failed decoding node enrollment renewal response")?
     };
+    // Self-renewal grants no new remote issuer. Keep the compatibility fallback
+    // for a later loss of local signing material, including issuerless packages.
+    if renew_locally || renewed.enrollment_issuer_url.is_none() {
+        renewed.enrollment_issuer_url = issuer_url;
+    }
     let renewed = merge_node_enrollment_renew_response(package, renewed)?;
     renewed.validate()?;
     renewed.write_to_path(enrollment_path)?;
@@ -5119,6 +5178,9 @@ async fn replace_outbound_clients(state: &ServerState, outbound_clients: Outboun
 }
 
 async fn current_rendezvous_endpoint_clients(state: &ServerState) -> Vec<RendezvousEndpointClient> {
+    if state.cluster.lock().await.is_retired(state.node_id) {
+        return Vec::new();
+    }
     state
         .network
         .outbound_clients
@@ -5735,14 +5797,17 @@ fn load_live_trust_material(state: &ServerState) -> Result<LiveTrustMaterial> {
         .public_api_ca_pem
         .clone()
         .or(state.network.public_ca_pem.clone());
-    let internal_ca_key_pem = state.network.internal_ca_key_pem.clone();
-    let public_ca_key_pem = state.network.public_ca_key_pem.clone().or_else(|| {
-        if public_ca_pem.is_none() || public_ca_pem == cluster_ca_pem {
-            internal_ca_key_pem.clone()
-        } else {
-            None
-        }
-    });
+    let internal_ca_key_pem = shared_ca::configured_or_shared_signing_key(
+        state.managed_paths.data_dir(),
+        cluster_ca_pem.as_deref(),
+        state.network.internal_ca_key_pem.as_deref(),
+    );
+    let public_ca_key_pem = shared_ca::usable_public_signing_key(
+        public_ca_pem.as_deref(),
+        cluster_ca_pem.as_deref(),
+        state.network.public_ca_key_pem.as_deref(),
+        internal_ca_key_pem.as_deref(),
+    );
     let rendezvous_ca_pem = bootstrap_trust_roots
         .rendezvous_ca_pem
         .clone()
@@ -5797,7 +5862,7 @@ fn build_rendezvous_control_clients(
         )?;
         endpoints.push(RendezvousEndpointClient {
             url: url.clone(),
-            control,
+            control: Arc::new(control),
         });
     }
 
@@ -6107,6 +6172,52 @@ async fn register_cluster_with_global_rendezvous_services(
     Ok(())
 }
 
+fn spawn_global_rendezvous_registration_retry(
+    state: ServerState,
+    urls: Vec<String>,
+    service_ca_pem: Option<String>,
+    interval_secs: u64,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
+        loop {
+            ticker.tick().await;
+            let load_state = state.clone();
+            let trust =
+                match tokio::task::spawn_blocking(move || load_live_trust_material(&load_state))
+                    .await
+                    .context("deferred global registration authority task failed")
+                {
+                    Ok(Ok(trust)) => trust,
+                    Ok(Err(error)) | Err(error) => {
+                        warn!(%error, "failed loading deferred global registration authority");
+                        continue;
+                    }
+                };
+            if trust.internal_ca_key_pem.is_none() {
+                continue;
+            }
+            match register_cluster_with_global_rendezvous_services(
+                state.cluster_id,
+                &urls,
+                trust.cluster_ca_pem.as_deref(),
+                trust.internal_ca_key_pem.as_deref(),
+                service_ca_pem.as_deref(),
+            )
+            .await
+            {
+                Ok(()) => {
+                    info!("completed deferred global rendezvous registration");
+                    return;
+                }
+                Err(error) => {
+                    warn!(%error, "deferred global rendezvous registration failed; will retry")
+                }
+            }
+        }
+    })
+}
+
 fn build_outbound_clients_with_urls(
     state: &ServerState,
     rendezvous_urls: &[String],
@@ -6367,13 +6478,9 @@ fn parse_enrollment_auto_renew_enabled(default_enabled: bool) -> bool {
 }
 
 fn default_node_enrollment_auto_renew_enabled(config: &ServerNodeConfig) -> bool {
-    config.internal_tls.is_some()
-        && config
-            .enrollment_issuer_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .is_some()
+    // The issuer or local signing key may become available after startup.
+    // An explicit operator override is still applied by the caller.
+    config.internal_tls.is_some() && config.node_enrollment_path.is_some()
 }
 
 fn node_enrollment_auto_renew_check_secs() -> u64 {
@@ -7614,6 +7721,39 @@ async fn run_inner(
         reqwest::Client::new()
     };
 
+    // Membership decisions load before descriptors, replica backfill, or any worker.
+    // Corruption must not turn a retired identity into an active member.
+    let mut membership_state = membership::MembershipState::new(config.cluster_id);
+    {
+        let store_guard = store.read("server.init.membership").await;
+        membership_state.merge(
+            &store_guard
+                .load_membership_records()
+                .await
+                .context("failed loading durable cluster membership")?,
+        )?;
+        let mut local_records = vec![membership::MembershipRecord::Supports {
+            cluster_id: config.cluster_id,
+            node_id: config.node_id,
+            protocol_version: membership::PROTOCOL_VERSION,
+        }];
+        for record in membership_state.retirements() {
+            local_records.push(membership::MembershipRecord::Applied {
+                cluster_id: config.cluster_id,
+                retirement_id: record.retirement_id,
+                node_id: config.node_id,
+            });
+        }
+        store_guard
+            .membership_persister()
+            .persist(&local_records)
+            .await?;
+        membership_state.merge(&local_records)?;
+    }
+    for node_id in membership_state.retired_nodes() {
+        cluster.retire_node(node_id);
+    }
+
     let load_cluster_nodes_phase_started_at =
         log_server_startup_phase_begin("load_cluster_nodes", startup_phase_anchor);
     let persisted_cluster_nodes = {
@@ -7683,8 +7823,20 @@ async fn run_inner(
         status: cluster::NodeStatus::Online,
     });
 
+    // An empty ledger may be a backup from before the first retirement. Neither
+    // emptiness nor a timeout can safely admit it without consulting a peer.
+    // Local client IO and enrollment remain available while distribution waits.
+    if !cluster.is_retired(config.node_id)
+        && cluster
+            .peer_candidates()
+            .iter()
+            .any(|peer| peer.node_id != config.node_id)
+    {
+        cluster.require_membership_sync(config.node_id);
+    }
+
     let known_node_ids = cluster
-        .list_nodes()
+        .peer_candidates()
         .into_iter()
         .map(|node| node.node_id)
         .collect::<HashSet<_>>();
@@ -7764,7 +7916,7 @@ async fn run_inner(
                 rendezvous_ca_pem: None,
             });
 
-    let internal_ca_key_pem = config
+    let configured_internal_ca_key_pem = config
         .internal_ca_key_path
         .clone()
         .map(|path| {
@@ -7807,13 +7959,6 @@ async fn run_inner(
         })
         .transpose()?
         .or(embedded_trust_roots.cluster_ca_pem.clone());
-    let public_ca_key_pem = configured_public_ca_key_pem.or_else(|| {
-        if public_ca_pem.is_none() || public_ca_pem == cluster_ca_pem {
-            internal_ca_key_pem.clone()
-        } else {
-            None
-        }
-    });
     let configured_rendezvous_service_ca_pem = config
         .rendezvous_ca_cert_path
         .clone()
@@ -7832,15 +7977,28 @@ async fn run_inner(
         .or_else(|| public_ca_pem.clone())
         .or_else(|| cluster_ca_pem.clone());
     let normalized_rendezvous_urls = normalize_rendezvous_url_list(&config.rendezvous_urls)?;
+    let mut deferred_global_registration_urls = None;
     if config.global_rendezvous_registration_enabled {
-        register_cluster_with_global_rendezvous_services(
-            config.cluster_id,
-            &normalized_rendezvous_urls,
+        let registration_key = shared_ca::configured_or_shared_signing_key(
+            &config.data_dir,
             cluster_ca_pem.as_deref(),
-            internal_ca_key_pem.as_deref(),
-            configured_rendezvous_service_ca_pem.as_deref(),
-        )
-        .await?;
+            configured_internal_ca_key_pem.as_deref(),
+        );
+        if registration_key.is_some() {
+            register_cluster_with_global_rendezvous_services(
+                config.cluster_id,
+                &normalized_rendezvous_urls,
+                cluster_ca_pem.as_deref(),
+                registration_key.as_deref(),
+                configured_rendezvous_service_ca_pem.as_deref(),
+            )
+            .await?;
+        } else {
+            warn!(
+                "global rendezvous registration is waiting for usable cluster signing authority; continuing node startup"
+            );
+            deferred_global_registration_urls = Some(normalized_rendezvous_urls.clone());
+        }
     }
     let rendezvous_client_identity_pem = config
         .internal_tls
@@ -7992,6 +8150,7 @@ async fn run_inner(
         node_id: config.node_id,
         node_hostname,
         store,
+        membership: membership_service::MembershipRuntime::new(membership_state),
         cluster: Arc::new(Mutex::new(cluster)),
         cluster_task_queue_cache: Arc::new(Mutex::new(None)),
         storage: ServerStorageRuntime {
@@ -8052,9 +8211,9 @@ async fn run_inner(
         },
         network: ServerNetworkRuntime {
             public_ca_pem,
-            public_ca_key_pem,
+            public_ca_key_pem: configured_public_ca_key_pem,
             cluster_ca_pem,
-            internal_ca_key_pem,
+            internal_ca_key_pem: configured_internal_ca_key_pem,
             public_tls_runtime,
             internal_tls_runtime,
             rendezvous_ca_pem,
@@ -8150,6 +8309,14 @@ async fn run_inner(
     operations::interrupt_runs_after_server_restart(&state).await;
 
     start_background_runtimes(&state, &config, startup_phase_anchor).await;
+    if let Some(urls) = deferred_global_registration_urls {
+        let _registration = spawn_global_rendezvous_registration_retry(
+            state.clone(),
+            urls,
+            configured_rendezvous_service_ca_pem,
+            config.replica_view_sync_interval_secs,
+        );
+    }
 
     let build_http_routers_phase_started_at =
         log_server_startup_phase_begin("build_http_routers", startup_phase_anchor);
@@ -8249,6 +8416,11 @@ async fn start_background_runtimes(
         }
     }
 
+    membership_sync::spawn_membership_synchronizer(
+        state.clone(),
+        config.replica_view_sync_interval_secs,
+    );
+    shared_ca::spawn_synchronizer(state.clone(), config.replica_view_sync_interval_secs);
     spawn_replication_auditor(state.clone(), config.audit_interval_secs);
     spawn_replica_view_synchronizer(state.clone(), config.replica_view_sync_interval_secs);
     if state.repair_config.startup_repair_enabled {
@@ -8386,6 +8558,22 @@ fn build_server_apps(state: &ServerState) -> ServerApps {
         ));
 
     let public_admin_api = Router::new()
+        .route(
+            "/auth/cluster/nodes/{node_id}/retirement-preflight",
+            get(membership_service::retirement_preflight),
+        )
+        .route(
+            "/auth/cluster/nodes/{node_id}/retire",
+            post(membership_service::retire_node),
+        )
+        .route(
+            "/auth/cluster/retirements",
+            get(membership_service::list_retirements),
+        )
+        .route(
+            "/auth/cluster/retirements/{retirement_id}",
+            get(membership_service::retirement_status),
+        )
         .route("/auth/admin/session", get(get_admin_session_status))
         .route("/auth/admin/login", post(login_admin_session))
         .route("/auth/admin/logout", post(logout_admin_session))
@@ -8897,6 +9085,31 @@ fn build_server_apps(state: &ServerState) -> ServerApps {
     }
 }
 
+const SERVER_LISTENER_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+async fn serve_http_listener(
+    bind_addr: SocketAddr,
+    app: Router,
+    shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let handle = Handle::new();
+    let server = axum_server::bind(bind_addr)
+        .handle(handle.clone())
+        .serve(app.into_make_service());
+    tokio::pin!(server);
+
+    tokio::select! {
+        result = &mut server => result,
+        _ = wait_for_shutdown_trigger(shutdown_rx) => {
+            // Match TLS listener shutdown: give active requests time to finish,
+            // then close remaining connections so a stalled client cannot keep
+            // the process alive indefinitely.
+            handle.graceful_shutdown(Some(SERVER_LISTENER_SHUTDOWN_GRACE));
+            server.await
+        }
+    }
+}
+
 async fn run_server_listeners(
     config: ServerNodeConfig,
     state: ServerState,
@@ -8925,9 +9138,7 @@ async fn run_server_listeners(
                 "server node local status (unauthenticated, loopback-only) listener"
             );
 
-            let listener = tokio::net::TcpListener::bind(local_status_bind_addr).await?;
-            axum::serve(listener, local_status_app)
-                .with_graceful_shutdown(wait_for_shutdown_trigger(shutdown_rx))
+            serve_http_listener(local_status_bind_addr, local_status_app, shutdown_rx)
                 .await
                 .context("local status server listener stopped")
         }));
@@ -9000,9 +9211,7 @@ async fn run_server_listeners(
         } else {
             let shutdown_rx = shutdown_rx.clone();
             s3_server_task = Some(tokio::spawn(async move {
-                let listener = tokio::net::TcpListener::bind(s3_bind_addr).await?;
-                axum::serve(listener, s3_app)
-                    .with_graceful_shutdown(wait_for_shutdown_trigger(shutdown_rx))
+                serve_http_listener(s3_bind_addr, s3_app, shutdown_rx)
                     .await
                     .context("S3 HTTP server listener stopped")
             }));
@@ -9037,9 +9246,7 @@ async fn run_server_listeners(
     } else {
         let shutdown_rx = shutdown_rx.clone();
         tokio::spawn(async move {
-            let listener = tokio::net::TcpListener::bind(config.bind_addr).await?;
-            axum::serve(listener, public_app)
-                .with_graceful_shutdown(wait_for_shutdown_trigger(shutdown_rx))
+            serve_http_listener(config.bind_addr, public_app, shutdown_rx)
                 .await
                 .context("public HTTP server listener stopped")
         })
@@ -9066,13 +9273,13 @@ async fn run_server_listeners(
             info!(node_id = %state.node_id, "shutdown signal received");
             let _ = shutdown_tx.send(true);
             if let Some(handle) = public_server_handle.as_ref() {
-                handle.graceful_shutdown(Some(Duration::from_secs(5)));
+                handle.graceful_shutdown(Some(SERVER_LISTENER_SHUTDOWN_GRACE));
             }
             if let Some(handle) = s3_server_handle.as_ref() {
-                handle.graceful_shutdown(Some(Duration::from_secs(5)));
+                handle.graceful_shutdown(Some(SERVER_LISTENER_SHUTDOWN_GRACE));
             }
             if let Some(handle) = internal_server_handle.as_ref() {
-                handle.graceful_shutdown(Some(Duration::from_secs(5)));
+                handle.graceful_shutdown(Some(SERVER_LISTENER_SHUTDOWN_GRACE));
             }
 
             public_server_task
@@ -9087,13 +9294,16 @@ async fn run_server_listeners(
             if let Some(task) = local_status_server_task.take() {
                 task.await.context("local status server task join failure")??;
             }
+            info!(node_id = %state.node_id, "server node HTTP listeners stopped");
             if let Some(task) = embedded_rendezvous_task.take() {
                 task.await.context("embedded rendezvous supervisor task join failure")?;
             }
             shutdown_direct_quic_runtime(&state).await;
+            info!(node_id = %state.node_id, "server node network endpoints stopped");
             if let Err(err) = persist_upload_session_store_now(&state).await {
                 warn!(error = %err, "failed to persist upload session state during shutdown");
             }
+            info!(node_id = %state.node_id, "server node shutdown work completed");
             return Ok(());
         }
     }
@@ -9408,10 +9618,7 @@ fn spawn_rendezvous_presence_heartbeat(
 
             let local_descriptor = {
                 let cluster = state.cluster.lock().await;
-                cluster
-                    .list_nodes()
-                    .into_iter()
-                    .find(|node| node.node_id == state.node_id)
+                cluster.peer_candidate(state.node_id).cloned()
             };
             let registration =
                 build_rendezvous_presence_registration(&state, local_descriptor.as_ref());
@@ -10161,6 +10368,10 @@ fn build_direct_peer_http_client(
 
 pub(crate) fn build_internal_peer_api() -> Router<ServerState> {
     Router::new()
+        .route(
+            membership_sync::EXCHANGE_PATH,
+            get(membership_sync::export_membership).post(membership_sync::import_membership),
+        )
         .route("/cluster/nodes/{node_id}/heartbeat", post(node_heartbeat))
         .route(
             CLIENT_CREDENTIAL_EXPORT_PATH,
@@ -10176,6 +10387,7 @@ pub(crate) fn build_internal_peer_api() -> Router<ServerState> {
             "/cluster/node-enrollments/renew",
             post(renew_node_enrollment_authenticated),
         )
+        .route(shared_ca::EXCHANGE_PATH, get(shared_ca::export))
         .route(
             "/cluster/availability/subjects/local",
             get(local_available_subjects),
@@ -10260,7 +10472,48 @@ async fn execute_peer_request(
     headers: Vec<RelayHttpHeader>,
     body: Vec<u8>,
 ) -> Result<PeerHttpResponse> {
+    execute_peer_request_with_generation(state, node, method, path_and_query, headers, body, None)
+        .await
+}
+
+async fn execute_peer_request_with_generation(
+    state: &ServerState,
+    node: &NodeDescriptor,
+    method: reqwest::Method,
+    path_and_query: &str,
+    headers: Vec<RelayHttpHeader>,
+    body: Vec<u8>,
+    expected_membership_generation: Option<u64>,
+) -> Result<PeerHttpResponse> {
+    let exchange = membership_sync::is_membership_exchange(path_and_query);
+    let (retired, local_ready, admitted) = {
+        let cluster = state.cluster.lock().await;
+        (
+            cluster.is_retired(state.node_id) || cluster.is_retired(node.node_id),
+            cluster.membership_ready(),
+            cluster.node(node.node_id).is_some(),
+        )
+    };
+    if retired && !(exchange && method == reqwest::Method::GET) {
+        bail!("node identity is permanently retired");
+    }
+    if !exchange {
+        if !local_ready {
+            bail!("local node is awaiting membership catch-up");
+        }
+        let membership = state.membership.state.lock().await;
+        if (membership.has_retirements() && !admitted) || !membership.peer_is_current(node.node_id)
+        {
+            bail!("peer has not completed membership catch-up");
+        }
+    }
+    if expected_membership_generation
+        .is_some_and(|expected| expected != state.membership.generation.load(Ordering::SeqCst))
+    {
+        bail!("membership changed while the peer operation was queued");
+    }
     let plan = plan_peer_transport(state, node)?;
+    shared_ca::validate_request_transport(path_and_query, &plan)?;
     let availability_sync = path_and_query == "/cluster/availability/subjects/local";
     let started = availability_sync.then(Instant::now);
 
@@ -11184,6 +11437,43 @@ where
     let request_head = read_transport_request_head(&mut stream)
         .await
         .context("failed decoding multiplexed relay request head")?;
+    let denied = match &scope {
+        transport_service::TransportExecutionScope::Internal(caller)
+        | transport_service::TransportExecutionScope::VerifiedInternal(caller) => {
+            membership_sync::authorize_peer(
+                &state,
+                caller,
+                &request_head.method,
+                &request_head.path,
+            )
+            .await
+            .err()
+        }
+        transport_service::TransportExecutionScope::Public => {
+            if state.cluster.lock().await.is_retired(state.node_id)
+                && !transport_service::strip_public_api_v1_prefix(
+                    request_head
+                        .path
+                        .split('?')
+                        .next()
+                        .unwrap_or(&request_head.path),
+                )
+                .starts_with("/auth/")
+            {
+                Some(StatusCode::SERVICE_UNAVAILABLE)
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(status) = denied {
+        let response = buffered_transport_error_response(
+            request_head.request_id,
+            status.as_u16(),
+            "node membership does not authorize this request".into(),
+        );
+        return write_buffered_transport_response(&mut stream, &response).await;
+    }
     if request_head.kind == TransportStreamKind::ObjectRead {
         return handle_streamed_object_read_request(&state, request_head, &mut stream).await;
     }
@@ -11634,10 +11924,13 @@ async fn complete_relay_multiplex_handshake(
         execution_scope: match &peer {
             PeerIdentity::Device(_) => transport_service::TransportExecutionScope::Public,
             PeerIdentity::Node(node_id) => {
-                transport_service::TransportExecutionScope::Internal(InternalCaller {
-                    node_id: *node_id,
-                    cluster_id: state.cluster_id,
-                })
+                transport_service::TransportExecutionScope::from_relay_peer(
+                    InternalCaller {
+                        node_id: *node_id,
+                        cluster_id: state.cluster_id,
+                    },
+                    relay_session.security_mode,
+                )
             }
         },
         tracked_connection,
@@ -11649,21 +11942,40 @@ async fn direct_quic_peer_matches_node(
     node_id: NodeId,
     remote_endpoint_id: &str,
 ) -> bool {
-    let cluster = state.cluster.lock().await;
-    cluster
-        .list_nodes()
-        .into_iter()
-        .find(|node| node.node_id == node_id)
-        .is_some_and(|node| {
-            node.reachability
-                .peer_direct_candidates
-                .iter()
-                .any(|candidate| {
-                    candidate.kind == CandidateKind::DirectQuic
-                        && endpoint_id_from_candidate(candidate)
-                            .map(|candidate_id| candidate_id == remote_endpoint_id)
-                            .unwrap_or(false)
-                })
+    let known = {
+        let cluster = state.cluster.lock().await;
+        cluster
+            .peer_candidates()
+            .into_iter()
+            .find(|node| node.node_id == node_id)
+            .is_some_and(|node| {
+                node.reachability
+                    .peer_direct_candidates
+                    .iter()
+                    .any(|candidate| {
+                        candidate.kind == CandidateKind::DirectQuic
+                            && endpoint_id_from_candidate(candidate)
+                                .map(|candidate_id| candidate_id == remote_endpoint_id)
+                                .unwrap_or(false)
+                    })
+            })
+    };
+    if known {
+        return true;
+    }
+    state
+        .membership
+        .state
+        .lock()
+        .await
+        .retirements()
+        .iter()
+        .any(|record| {
+            record.target_node_id == node_id
+                && record
+                    .quic_endpoint_ids
+                    .iter()
+                    .any(|endpoint| endpoint == remote_endpoint_id)
         })
 }
 
@@ -11707,7 +12019,7 @@ async fn complete_direct_quic_multiplex_handshake(
                     node_id
                 );
             }
-            transport_service::TransportExecutionScope::Internal(InternalCaller {
+            transport_service::TransportExecutionScope::VerifiedInternal(InternalCaller {
                 node_id: *node_id,
                 cluster_id: state.cluster_id,
             })
@@ -12147,31 +12459,30 @@ fn spawn_rendezvous_relay_wake_task(
     })
 }
 
-fn spawn_rendezvous_relay_multiplex_agent(state: ServerState) {
+fn spawn_rendezvous_relay_multiplex_agent(state: ServerState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut accept_tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+        let mut accept_tasks: HashMap<String, RendezvousRelayWakeTask> = HashMap::new();
 
         loop {
             let clients = current_rendezvous_endpoint_clients(&state).await;
             if clients.is_empty() {
-                for (_, handle) in accept_tasks.drain() {
-                    handle.abort();
-                }
+                accept_tasks.clear();
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
 
-            let active_urls = clients
+            let active_clients = clients
                 .iter()
-                .map(|endpoint| endpoint.url.clone())
-                .collect::<HashSet<_>>();
+                .map(|endpoint| (endpoint.url.as_str(), &endpoint.control))
+                .collect::<HashMap<_, _>>();
 
-            accept_tasks.retain(|url, handle| {
-                let keep = active_urls.contains(url) && !handle.is_finished();
-                if !keep {
-                    handle.abort();
-                }
-                keep
+            // TLS reloads replace the control client even when its URL stays the same.
+            // Drop the old task so its next connection uses the refreshed identity and roots.
+            accept_tasks.retain(|url, task| {
+                active_clients
+                    .get(url.as_str())
+                    .is_some_and(|control| Arc::ptr_eq(control, &task.control))
+                    && !task.handle.is_finished()
             });
 
             for endpoint in clients {
@@ -12180,13 +12491,16 @@ fn spawn_rendezvous_relay_multiplex_agent(state: ServerState) {
                 }
                 accept_tasks.insert(
                     endpoint.url.clone(),
-                    spawn_rendezvous_relay_wake_task(state.clone(), endpoint),
+                    RendezvousRelayWakeTask {
+                        control: endpoint.control.clone(),
+                        handle: spawn_rendezvous_relay_wake_task(state.clone(), endpoint),
+                    },
                 );
             }
 
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-    });
+    })
 }
 
 fn spawn_replication_auditor(state: ServerState, interval_secs: u64) {
@@ -12194,8 +12508,13 @@ fn spawn_replication_auditor(state: ServerState, interval_secs: u64) {
         let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs.max(5)));
 
         loop {
-            ticker.tick().await;
-            run_replication_audit_once(&state).await;
+            tokio::select! {
+                _ = ticker.tick() => {},
+                _ = state.membership.repair_notify.notified() => {},
+            }
+            if state.cluster.lock().await.membership_ready() {
+                run_replication_audit_once(&state).await;
+            }
         }
     });
 }
@@ -14262,6 +14581,25 @@ fn spawn_startup_replication_repair(state: ServerState, delay_secs: u64) {
     tokio::spawn(async move {
         if delay_secs > 0 {
             tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+        }
+
+        loop {
+            let (retired, ready) = {
+                let cluster = state.cluster.lock().await;
+                (
+                    cluster.is_retired(state.node_id),
+                    cluster.membership_ready(),
+                )
+            };
+            if retired {
+                *state.maintenance.startup_repair_status.lock().await =
+                    StartupRepairStatus::Disabled;
+                return;
+            }
+            if ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
 
         let execution_deadline = repair_execution_deadline(&state);
@@ -25130,9 +25468,12 @@ async fn issue_client_bootstrap_impl(
     let endpoints = {
         let mut cluster = state.cluster.lock().await;
         cluster.update_health_and_detect_offline_transition();
+        // Local enrollment and offline-first access remain available during catch-up.
+        // Pending remote peers still need admission before client discovery uses them.
         let mut endpoints = cluster
-            .list_nodes()
+            .peer_candidates()
             .into_iter()
+            .filter(|node| node.node_id == state.node_id || cluster.node(node.node_id).is_some())
             .flat_map(|node| {
                 let node_id = node.node_id;
                 let node_hostname = node.hostname.clone();
@@ -25690,7 +26031,6 @@ fn issue_internal_node_tls_material_for_identity(
     let ca_key_pem = trust_material
         .internal_ca_key_pem
         .as_deref()
-        .or(state.network.internal_ca_key_pem.as_deref())
         .ok_or(StatusCode::PRECONDITION_FAILED)?;
 
     let issuer_key =
@@ -25769,9 +26109,6 @@ fn issue_public_node_tls_material_with_subject_alt_names(
     let ca_key_pem = trust_material
         .public_ca_key_pem
         .as_deref()
-        .or(trust_material.internal_ca_key_pem.as_deref())
-        .or(state.network.public_ca_key_pem.as_deref())
-        .or(state.network.internal_ca_key_pem.as_deref())
         .ok_or(StatusCode::PRECONDITION_FAILED)?;
 
     let issuer_key =
@@ -26019,6 +26356,17 @@ async fn issue_bootstrap_claim(
     (StatusCode::CREATED, Json(response)).into_response()
 }
 
+async fn ensure_node_can_enroll(
+    state: &ServerState,
+    node_id: Option<NodeId>,
+) -> std::result::Result<(), StatusCode> {
+    let cluster = state.cluster.lock().await;
+    if cluster.is_retired(state.node_id) || node_id.is_some_and(|id| cluster.is_retired(id)) {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(())
+}
+
 async fn issue_node_bootstrap(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -26052,6 +26400,9 @@ async fn issue_node_bootstrap(
         .enrollment_issuer_url
         .clone()
         .or(local_public_enrollment_issuer_url(&state).await);
+    if let Err(status) = ensure_node_can_enroll(&state, request.node_id).await {
+        return (status, Json(json!({ "error": "node identity is permanently retired; enroll with a new node ID" }))).into_response();
+    }
     let bootstrap = match build_issued_node_bootstrap(&state, request, enrollment_issuer_url) {
         Ok(bootstrap) => bootstrap,
         Err(status) => {
@@ -26126,6 +26477,9 @@ async fn issue_node_enrollment(
         .enrollment_issuer_url
         .clone()
         .or(local_public_enrollment_issuer_url(&state).await);
+    if let Err(status) = ensure_node_can_enroll(&state, request.node_id).await {
+        return (status, Json(json!({ "error": "node identity is permanently retired; enroll with a new node ID" }))).into_response();
+    }
     let bootstrap = match build_issued_node_bootstrap(&state, request, enrollment_issuer_url) {
         Ok(bootstrap) => bootstrap,
         Err(status) => {
@@ -26322,6 +26676,9 @@ async fn issue_node_enrollment_from_join_request(
     let tls_validity_secs = bootstrap_request.tls_validity_secs;
     let tls_renewal_window_secs = bootstrap_request.tls_renewal_window_secs;
     let enrollment_issuer_url = local_public_enrollment_issuer_url(&state).await;
+    if let Err(status) = ensure_node_can_enroll(&state, bootstrap_request.node_id).await {
+        return (status, Json(json!({ "error": "node identity is permanently retired; enroll with a new node ID" }))).into_response();
+    }
     let bootstrap =
         match build_issued_node_bootstrap(&state, bootstrap_request, enrollment_issuer_url) {
             Ok(bootstrap) => bootstrap,
@@ -26508,9 +26865,7 @@ async fn export_managed_signer_backup_handler(
     let Some(ca_key_pem) = trust_material
         .internal_ca_key_pem
         .as_deref()
-        .or(state.network.internal_ca_key_pem.as_deref())
         .or(trust_material.public_ca_key_pem.as_deref())
-        .or(state.network.public_ca_key_pem.as_deref())
     else {
         append_admin_audit(
             &state,
@@ -26624,7 +26979,9 @@ async fn import_managed_signer_backup_handler(
         &request.backup,
         &request.passphrase,
         Some(state.cluster_id),
-    ) {
+    )
+    .await
+    {
         append_admin_audit(
             &state,
             action,
@@ -26780,9 +27137,7 @@ async fn export_managed_rendezvous_failover_handler(
     let Some(ca_key_pem) = trust_material
         .internal_ca_key_pem
         .as_deref()
-        .or(state.network.internal_ca_key_pem.as_deref())
         .or(trust_material.public_ca_key_pem.as_deref())
-        .or(state.network.public_ca_key_pem.as_deref())
     else {
         append_admin_audit(
             &state,
@@ -27158,9 +27513,7 @@ async fn export_managed_control_plane_promotion_handler(
     let Some(ca_key_pem) = trust_material
         .internal_ca_key_pem
         .as_deref()
-        .or(state.network.internal_ca_key_pem.as_deref())
         .or(trust_material.public_ca_key_pem.as_deref())
-        .or(state.network.public_ca_key_pem.as_deref())
     else {
         append_admin_audit(
             &state,
@@ -27431,7 +27784,9 @@ async fn import_managed_control_plane_promotion_handler(
         &request.package.signer_backup,
         &request.passphrase,
         Some(state.cluster_id),
-    ) {
+    )
+    .await
+    {
         append_admin_audit(
             &state,
             action,
@@ -27541,10 +27896,15 @@ async fn renew_node_enrollment_for_authenticated_caller(
 
     let renewal_authorized = {
         let cluster = state.cluster.lock().await;
-        cluster
-            .list_nodes()
-            .into_iter()
-            .any(|node| node.node_id == caller.node_id)
+        !cluster.is_retired(state.node_id)
+            && !cluster.is_retired(caller.node_id)
+            && if caller.node_id == state.node_id {
+                // A last surviving signer may restart while every other host is offline.
+                // Rekeying its own identity grants no new membership or peer privileges.
+                cluster.peer_candidate(caller.node_id).is_some()
+            } else {
+                cluster.membership_ready() && cluster.node(caller.node_id).is_some()
+            }
     };
     if !renewal_authorized {
         return Err((
@@ -27715,7 +28075,7 @@ async fn enroll_client_device_impl(
     }
 
     let now = unix_ts();
-    let credential_expires_at_unix = Some(now + (30 * 24 * 60 * 60));
+    let credential_expires_at_unix = Some(now + DEFAULT_CLIENT_IDENTITY_VALIDITY_SECS);
     let device_id = request
         .device_id
         .map(|value| value.to_string())
@@ -27914,17 +28274,24 @@ async fn renew_device_rendezvous_identity_response(
     state: &ServerState,
     device_id: &str,
 ) -> Response {
-    let expires_at_unix = {
+    let active_device = {
         let auth_state = state.access.client_credentials.lock().await;
         auth_state
             .credentials
             .iter()
-            .find(|r| r.device_id == device_id && r.revoked_at_unix.is_none())
-            .and_then(|r| r.issued_credential_pem.as_deref())
-            .and_then(parse_credential_pem_expires_at)
+            .any(|record| record.device_id == device_id && record.revoked_at_unix.is_none())
     };
+    if !active_device {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "device is not registered or has been revoked" })),
+        )
+            .into_response();
+    }
 
-    match issue_client_rendezvous_identity_pem(state, device_id, expires_at_unix) {
+    // Request authentication proves the durable device identity. Give each transport certificate
+    // a fresh lifetime instead of capping every renewal at the original enrollment timestamp.
+    match issue_client_rendezvous_identity_pem(state, device_id, None) {
         Ok(Some(pem)) => (
             StatusCode::OK,
             Json(json!({ "rendezvous_client_identity_pem": pem })),
@@ -27941,13 +28308,6 @@ async fn renew_device_rendezvous_identity_response(
         )
             .into_response(),
     }
-}
-
-fn parse_credential_pem_expires_at(credential_pem: &str) -> Option<u64> {
-    credential_pem.lines().find_map(|line| {
-        line.strip_prefix("expires_at_unix=")
-            .and_then(|v| v.trim().parse::<u64>().ok())
-    })
 }
 
 async fn export_client_credentials(
@@ -28651,9 +29011,7 @@ fn update_persisted_node_enrollment_if_possible(
 async fn current_local_node_connection_priority(state: &ServerState) -> i16 {
     let cluster = state.cluster.lock().await;
     cluster
-        .list_nodes()
-        .into_iter()
-        .find(|node| node.node_id == state.node_id)
+        .peer_candidate(state.node_id)
         .and_then(|node| transport_sdk::node_connection_priority_from_labels(&node.labels).ok())
         .unwrap_or_default()
 }
@@ -28693,11 +29051,7 @@ fn persist_node_connection_priority_if_possible(
 async fn apply_local_node_connection_priority(state: &ServerState, priority: i16) -> Result<()> {
     let changed = {
         let mut cluster = state.cluster.lock().await;
-        let Some(mut descriptor) = cluster
-            .list_nodes()
-            .into_iter()
-            .find(|node| node.node_id == state.node_id)
-        else {
+        let Some(mut descriptor) = cluster.peer_candidate(state.node_id).cloned() else {
             bail!("local node descriptor is unavailable");
         };
         if priority == 0 {
@@ -28930,10 +29284,7 @@ async fn refresh_local_node_reachability(state: &ServerState) -> Result<()> {
 
     let changed = {
         let mut cluster = state.cluster.lock().await;
-        let existing = cluster
-            .list_nodes()
-            .into_iter()
-            .find(|node| node.node_id == state.node_id);
+        let existing = cluster.peer_candidate(state.node_id).cloned();
         let labels = existing
             .as_ref()
             .map(|node| node.labels.clone())
@@ -30036,7 +30387,7 @@ async fn list_nodes(State(state): State<ServerState>) -> Json<Vec<NodeDescriptor
     refresh_local_node_storage(&state).await;
     let mut cluster = state.cluster.lock().await;
     cluster.update_health_and_detect_offline_transition();
-    Json(cluster.list_nodes())
+    Json(cluster.peer_candidates())
 }
 
 async fn local_task_queue_snapshot(
@@ -32125,14 +32476,10 @@ fn downsample_storage_stats_samples(
 async fn local_public_enrollment_issuer_url(state: &ServerState) -> Option<String> {
     let mut cluster = state.cluster.lock().await;
     cluster.update_health_and_detect_offline_transition();
-    cluster
-        .list_nodes()
-        .into_iter()
-        .find(|node| node.node_id == state.node_id)
-        .and_then(|node| {
-            node.public_api_url()
-                .map(|url| url.trim_end_matches('/').to_string())
-        })
+    cluster.peer_candidate(state.node_id).and_then(|node| {
+        node.public_api_url()
+            .map(|url| url.trim_end_matches('/').to_string())
+    })
 }
 
 async fn apply_node_heartbeat(
@@ -32182,6 +32529,12 @@ async fn register_node(
         Ok(id) => id,
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
+    {
+        let cluster = state.cluster.lock().await;
+        if cluster.is_retired(node_id) || cluster.is_retired(state.node_id) {
+            return StatusCode::CONFLICT.into_response();
+        }
+    }
     let requested_hostname = match request.hostname {
         Some(hostname) => match normalize_node_hostname(&hostname) {
             Some(hostname) => Some(hostname),
@@ -32303,48 +32656,11 @@ async fn remove_node(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Path(node_id): Path<String>,
-) -> impl IntoResponse {
-    if let Err(status) = authorize_admin_request(
-        &state,
-        &headers,
-        "cluster_node_remove",
-        false,
-        true,
-        json!({}),
-    )
-    .await
-    {
-        return status.into_response();
+) -> Response {
+    match node_id.parse::<NodeId>() {
+        Ok(node_id) => membership_service::retire_legacy(state, headers, node_id).await,
+        Err(_) => StatusCode::BAD_REQUEST.into_response(),
     }
-
-    let node_id = match node_id.parse::<NodeId>() {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-
-    if node_id == state.node_id {
-        return StatusCode::CONFLICT.into_response();
-    }
-
-    let removed = {
-        let mut cluster = state.cluster.lock().await;
-        cluster.remove_node(node_id)
-    };
-
-    if !removed {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-
-    if let Err(err) = persist_cluster_topology_state(&state).await {
-        warn!(
-            error = %err,
-            node_id = %node_id,
-            "failed to persist cluster topology after node removal"
-        );
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
-
-    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn node_heartbeat(
@@ -32575,6 +32891,7 @@ async fn execute_replication_cleanup(
 
     let keys = planning_replication_subjects(&state).await;
 
+    let membership_generation = state.membership.generation.load(Ordering::SeqCst);
     let (plan, nodes) = {
         let mut cluster = state.cluster.lock().await;
         cluster.update_health_and_detect_offline_transition();
@@ -32671,16 +32988,22 @@ async fn execute_replication_cleanup(
         reclaimed_bytes = selected_bytes;
     } else {
         for candidate in selected {
+            if membership_generation != state.membership.generation.load(Ordering::SeqCst) {
+                skipped_items += 1;
+                continue;
+            }
+
             attempted_deletions += 1;
 
             let path_and_query = build_replication_drop_path(&candidate.key, &candidate.version_id);
-            let response = execute_peer_request(
+            let response = execute_peer_request_with_generation(
                 &state,
                 &candidate.node,
                 reqwest::Method::POST,
                 &path_and_query,
                 Vec::new(),
                 Vec::new(),
+                Some(membership_generation),
             )
             .await;
 

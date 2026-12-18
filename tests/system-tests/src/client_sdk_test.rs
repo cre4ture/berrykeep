@@ -1812,22 +1812,37 @@ mod tests {
                 "the unavailable primary route was not reprobed through bounded background maintenance"
             );
 
+            let circuit_deadline = client
+                .connection_route_snapshot()
+                .endpoints
+                .iter()
+                .find(|endpoint| endpoint.locator.trim_end_matches('/') == primary_url)
+                .and_then(|endpoint| endpoint.circuit_open_until_unix_ms)
+                .context("failed maintenance probe should open the primary circuit")?;
             for _ in 0..10 {
                 client.get_json_path("/cluster/status").await?;
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
 
-            let primary_failures_during_outage = client
-                .connection_diagnostics()
+            let outage_after_traffic = client.connection_diagnostics();
+            let primary_after_traffic = outage_after_traffic
                 .endpoints
                 .iter()
                 .find(|endpoint| endpoint.request_base_url == primary_url)
-                .context("primary route diagnostics are missing after fallback traffic")?
-                .total_failures;
-            assert_eq!(
-                primary_failures_during_outage, primary_before_recovery.total_failures,
-                "fallback traffic retried the cooling primary route instead of respecting its circuit breaker"
-            );
+                .context("primary route diagnostics are missing after fallback traffic")?;
+            // On a loaded runner, ten requests can outlast the circuit window.
+            // A retry after that deadline is valid; only attempts admitted while
+            // the observed circuit is still open violate the breaker contract.
+            for attempt in primary_after_traffic
+                .recent_attempts
+                .iter()
+                .skip(primary_before_recovery.recent_attempts.len())
+            {
+                assert!(
+                    attempt.started_unix_ms >= circuit_deadline,
+                    "fallback traffic retried the primary before its circuit deadline {circuit_deadline}: {attempt:#?}"
+                );
+            }
 
             primary = start_open_server_with_config(
                 primary_bind,

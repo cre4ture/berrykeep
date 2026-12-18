@@ -247,13 +247,16 @@ Clarification:
 Decision:
 
 - the first cluster node is the initial signer/controller,
-- the signer role must be transferable later,
+- admitted server nodes automatically acquire the shared cluster CA signing key
+  over authenticated peer transport and become signers themselves,
 - the first implementation does not require encryption at rest for the managed CA key,
 - file ownership and permissions must be kept as narrow as practical.
 
 Follow-up:
 
-- the signer transfer flow should be based on explicit managed-CA backup export/import rather than silently duplicating key material across nodes.
+- encrypted managed-CA backup export/import remains available for recovery;
+  routine redundancy follows the explicit shared-authority trust model documented
+  in [Shared Cluster CA](shared-cluster-ca.md).
 
 ### 11.4 Join-request transport
 

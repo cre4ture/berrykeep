@@ -1,5 +1,6 @@
 #![allow(unsafe_code)]
 
+use crate::java_exception_boundary::{java_io_error, with_java_cleanup};
 use anyhow::{Context, Result};
 use client_sdk::BerryKeepClient;
 use common::content_fingerprint::FingerprintingReader;
@@ -175,11 +176,12 @@ fn with_bridge_env<T>(
         .vm
         .attach_current_thread()
         .context("failed to attach SAF sync thread to JVM")?;
-    let class_ref = env
-        .new_local_ref(state.class.as_obj())
-        .context("failed to create local SAF bridge class ref")?;
-    let class = JClass::from(class_ref);
-    f(&mut env, class)
+    crate::java_exception_boundary::with_java_exception_boundary(&mut env, |env| {
+        let class_ref = env
+            .new_local_ref(state.class.as_obj())
+            .context("failed to create local SAF bridge class ref")?;
+        f(env, JClass::from(class_ref))
+    })
 }
 
 fn optional_tree_uri(options: &FolderAgentRuntimeOptions) -> Result<&str> {
@@ -190,7 +192,7 @@ fn optional_tree_uri(options: &FolderAgentRuntimeOptions) -> Result<&str> {
         .ok_or_else(|| anyhow::anyhow!("SAF runtime requires a non-empty local_tree_uri"))
 }
 
-fn list_tree_snapshot_json(tree_uri: &str) -> Result<String> {
+pub(super) fn list_tree_snapshot_json(tree_uri: &str) -> Result<String> {
     with_bridge_env(|env, class| {
         let j_tree_uri = env
             .new_string(tree_uri)
@@ -770,7 +772,7 @@ impl Read for JavaInputStreamReader<'_, '_> {
                 ],
             )
             .and_then(|value| value.i())
-            .map_err(|err| std::io::Error::other(err.to_string()))?;
+            .map_err(|err| java_io_error(self.env, err))?;
 
         if read < 0 {
             return Ok(0);
@@ -782,16 +784,18 @@ impl Read for JavaInputStreamReader<'_, '_> {
         };
         self.env
             .get_byte_array_region(&self.java_buffer, 0, byte_slice)
-            .map_err(|err| std::io::Error::other(err.to_string()))?;
+            .map_err(|err| java_io_error(self.env, err))?;
         Ok(read)
     }
 }
 
 impl Drop for JavaInputStreamReader<'_, '_> {
     fn drop(&mut self) {
-        let _ = self
-            .env
-            .call_method(&self.input_stream, "close", "()V", &[]);
+        let input_stream = &self.input_stream;
+        let _ = with_java_cleanup(self.env, |env| {
+            env.call_method(input_stream, "close", "()V", &[])?;
+            Ok(())
+        });
     }
 }
 
@@ -809,9 +813,10 @@ impl<'env, 'local> JavaOutputStreamWriter<'env, 'local> {
         let java_buffer = match env.new_byte_array(Self::BUFFER_SIZE as i32) {
             Ok(buffer) => buffer,
             Err(error) => {
-                clear_pending_java_exception(env);
-                let _ = env.call_method(&output_stream, "abort", "()V", &[]);
-                clear_pending_java_exception(env);
+                let _ = with_java_cleanup(env, |env| {
+                    env.call_method(&output_stream, "abort", "()V", &[])?;
+                    Ok(())
+                });
                 return Err(error.into());
             }
         };
@@ -833,7 +838,7 @@ impl<'env, 'local> JavaOutputStreamWriter<'env, 'local> {
             .call_method(&self.output_stream, "close", "()V", &[]);
         match result {
             Ok(_) => Ok(()),
-            Err(error) => Err(jni_output_error(self.env, error)),
+            Err(error) => Err(java_io_error(self.env, error)),
         }
     }
 
@@ -842,14 +847,12 @@ impl<'env, 'local> JavaOutputStreamWriter<'env, 'local> {
             return Ok(());
         }
         self.finalized = true;
-        clear_pending_java_exception(self.env);
-        let result = self
-            .env
-            .call_method(&self.output_stream, "abort", "()V", &[]);
-        match result {
-            Ok(_) => Ok(()),
-            Err(error) => Err(jni_output_error(self.env, error)),
-        }
+        let output_stream = &self.output_stream;
+        with_java_cleanup(self.env, |env| {
+            env.call_method(output_stream, "abort", "()V", &[])?;
+            Ok(())
+        })
+        .map_err(|error| std::io::Error::other(format!("{error:#}")))
     }
 }
 
@@ -867,7 +870,7 @@ impl Write for JavaOutputStreamWriter<'_, '_> {
                 .env
                 .set_byte_array_region(&self.java_buffer, 0, byte_slice)
             {
-                return Err(jni_output_error(self.env, error));
+                return Err(java_io_error(self.env, error));
             }
             let result = self.env.call_method(
                 &self.output_stream,
@@ -880,7 +883,7 @@ impl Write for JavaOutputStreamWriter<'_, '_> {
                 ],
             );
             if let Err(error) = result {
-                return Err(jni_output_error(self.env, error));
+                return Err(java_io_error(self.env, error));
             }
             written += chunk_len;
         }
@@ -894,7 +897,7 @@ impl Write for JavaOutputStreamWriter<'_, '_> {
             .call_method(&self.output_stream, "flush", "()V", &[]);
         match result {
             Ok(_) => Ok(()),
-            Err(error) => Err(jni_output_error(self.env, error)),
+            Err(error) => Err(java_io_error(self.env, error)),
         }
     }
 }
@@ -903,17 +906,6 @@ impl Drop for JavaOutputStreamWriter<'_, '_> {
     fn drop(&mut self) {
         let _ = self.abort();
     }
-}
-
-fn clear_pending_java_exception(env: &mut JNIEnv<'_>) {
-    if env.exception_check().unwrap_or(false) {
-        let _ = env.exception_clear();
-    }
-}
-
-fn jni_output_error(env: &mut JNIEnv<'_>, error: jni::errors::Error) -> std::io::Error {
-    clear_pending_java_exception(env);
-    std::io::Error::other(error.to_string())
 }
 
 fn upload_saf_file(
@@ -947,18 +939,68 @@ fn saf_file_content_fingerprint(
 ) -> Result<String> {
     with_bridge_env(|env, class| {
         let input_stream = open_tree_input_stream(env, &class, tree_uri, relative_path)?;
-        let mut reader = JavaInputStreamReader::new(env, input_stream)?;
-        let mut fingerprinting_reader = FingerprintingReader::new(&mut reader, size_bytes);
-        let mut buffer = [0_u8; 64 * 1024];
-        loop {
-            let read = fingerprinting_reader.read(&mut buffer).with_context(|| {
-                format!("failed to read SAF file for fingerprinting {relative_path}")
-            })?;
-            if read == 0 {
-                break;
-            }
+        fingerprint_java_input_stream(env, input_stream, size_bytes)
+            .with_context(|| format!("failed to fingerprint SAF file {relative_path}"))
+    })
+}
+
+fn fingerprint_java_input_stream<'local>(
+    env: &mut JNIEnv<'local>,
+    input_stream: JObject<'local>,
+    size_bytes: u64,
+) -> Result<String> {
+    let mut reader = JavaInputStreamReader::new(env, input_stream)?;
+    let mut fingerprinting_reader = FingerprintingReader::new(&mut reader, size_bytes);
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = fingerprinting_reader
+            .read(&mut buffer)
+            .context("failed to read SAF input stream for fingerprinting")?;
+        if read == 0 {
+            break;
         }
-        fingerprinting_reader.finish()
+    }
+    fingerprinting_reader.finish()
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn test_output_stream(stream: GlobalRef, operation: String) -> Result<()> {
+    with_bridge_env(|env, _class| {
+        let output_stream = env.new_local_ref(stream.as_obj())?;
+        let mut writer = JavaOutputStreamWriter::new(env, output_stream)?;
+        match operation.as_str() {
+            "write" => writer.write_all(b"x"),
+            "flush" => writer.flush(),
+            "finish" => writer.finish(),
+            "abort" => writer.abort(),
+            _ => anyhow::bail!("unknown output stream test operation: {operation}"),
+        }
+        .context("SAF output stream operation failed")
+    })
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn test_read_input_stream(stream: GlobalRef) -> Result<()> {
+    with_bridge_env(|env, _class| {
+        let input_stream = env.new_local_ref(stream.as_obj())?;
+        let mut reader = JavaInputStreamReader::new(env, input_stream)?;
+        let result = reader.read(&mut [0_u8; 1]);
+        anyhow::ensure!(
+            !reader.env.exception_check()?,
+            "SAF read left a pending Java exception before reader cleanup"
+        );
+        // A caller may need JNI again while unwinding a failed upload.
+        reader.env.new_string("JNI remains usable after read")?;
+        result.context("SAF input stream read failed")?;
+        Ok(())
+    })
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn test_fingerprint_input_stream(stream: GlobalRef, size_bytes: u64) -> Result<String> {
+    with_bridge_env(|env, _class| {
+        let input_stream = env.new_local_ref(stream.as_obj())?;
+        fingerprint_java_input_stream(env, input_stream, size_bytes)
     })
 }
 

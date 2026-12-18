@@ -34,7 +34,7 @@ sync-agent-core = { path = "../../crates/sync-agent-core" }
 time = "0.3"
 tokio = { version = "1", features = ["full"] }
 transport-sdk = { path = "../../crates/transport-sdk" }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.42", features = ["bundled", "fallible_uint"] }
 uuid = { version = "1", features = ["v4"] }
 web-ui-backend = { path = "../../crates/web-ui-backend" }
 
@@ -55,12 +55,14 @@ windows-sys = { version = "0.61", features = [
 ctor = "1.0"
 patchbay = "0.6"
 
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dev-dependencies]
+os_integration = { path = "../../apps/os-integration", package = "os-integration", artifact = "bin" }
+
 [dev-dependencies]
 base64 = "0.22"
 server_node = { path = "../../apps/server-node", package = "server-node", artifact = "bin" }
 cli_client = { path = "../../apps/cli-client", package = "cli-client", artifact = "bin" }
 berrykeep_config_app = { path = "../../apps/config-app", package = "berrykeep-config-app", artifact = "bin" }
-os_integration = { path = "../../apps/os-integration", package = "os-integration", artifact = "bin" }
 berrykeep_folder_agent = { path = "../../apps/folder-agent", package = "berrykeep-folder-agent", artifact = "bin" }
 rendezvous-server = { path = "../../crates/rendezvous-server" }
 rendezvous_service = { path = "../../apps/rendezvous-service", package = "rendezvous-service", artifact = "bin" }

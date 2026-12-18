@@ -8,6 +8,7 @@ pub mod identity;
 pub mod multiplex_transport;
 pub mod mux;
 pub mod peer;
+mod platform_roots;
 pub mod relay;
 pub mod relay_security;
 pub mod relay_tunnel;
@@ -19,6 +20,8 @@ pub mod session;
 pub mod transport_protocol;
 pub mod websocket_client;
 pub mod ws_stream;
+
+pub use platform_roots::platform_root_certificates;
 
 pub use bootstrap::{
     BootstrapEndpoint, BootstrapEndpointUse, BootstrapMutualTlsMaterial, BootstrapServerTlsFiles,
@@ -91,11 +94,12 @@ pub use relay_wake::{
 pub use rendezvous::{
     DiscoveryResponse, IrohRelayAdvertisement, IrohRelayTicket, IrohRelayTicketCollection,
     IrohRelayTicketReleaseRequest, IrohRelayTicketReleaseResponse, IrohRelayTicketRequest,
-    MAX_NODE_CONNECTION_PRIORITY, MIN_NODE_CONNECTION_PRIORITY, NODE_CONNECTION_PRIORITY_LABEL,
-    PresenceEntry, PresenceListResponse, PresenceRegistration,
+    IssuedIrohRelayTicket, MAX_NODE_CONNECTION_PRIORITY, MIN_NODE_CONNECTION_PRIORITY,
+    NODE_CONNECTION_PRIORITY_LABEL, PresenceEntry, PresenceListResponse, PresenceRegistration,
     RENDEZVOUS_IDENTITY_RENEWAL_WINDOW_SECS, RegisterPresenceResponse, RendezvousBackpressure,
     RendezvousClientConfig, RendezvousControlClient, RendezvousEndpointConnectionState,
-    RendezvousEndpointStatus, RendezvousRuntimeState, TransportCapability,
+    RendezvousEndpointStatus, RendezvousRuntimeState, RendezvousServiceHealth,
+    RendezvousServiceHealthSnapshot, ServiceHealth, TransportCapability,
     is_expected_idle_relay_tunnel_accept_timeout, is_rendezvous_backpressure,
     node_connection_priority_from_labels, rendezvous_client_identity_has_expected_cluster_uri_san,
     rendezvous_client_identity_is_expired_at, rendezvous_client_identity_needs_renewal_at,

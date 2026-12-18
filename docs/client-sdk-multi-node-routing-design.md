@@ -105,9 +105,14 @@ For each request:
 1. rank endpoints using current quality state,
 2. try the best candidate,
 3. on transport/session/setup failure, record the failure on that endpoint only,
-4. immediately retry the next candidate,
+4. re-rank the remaining eligible routes using current quality state and immediately retry the best
+   candidate, allowing a concurrent request or health probe to promote a recovered route,
 5. stop failover once a response is received unless the response is one of the small retryable
    gateway/unavailable statuses.
+
+The first attempt preserves explicit route preferences. Retries retain the request's original
+eligible route set, including snapshot-owner and upload-session affinity, and attempt each route at
+most once. An attempt already performing I/O completes before a retry selects its next route.
 
 The router must not hold a global mutex while performing network I/O.
 
@@ -132,6 +137,13 @@ Existing helper methods keep representing the current active route:
 - `transport_session_pool_snapshot()` => active route snapshot.
 
 This preserves current CLI and web-backend expectations.
+
+Route snapshots distinguish attempt starts (`last_used_unix_ms`), successful
+health measurements including probes (`last_success_unix_ms`), and completed
+real requests including auxiliary traffic (`last_successful_use_unix_ms`).
+Android activity labels use the last real completion within two seconds and
+exclude subsequent failures or cooldowns. A health probe cannot restart that
+activity window, and a new in-flight request does not clear a recent completion.
 
 ## Failure handling
 

@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -787,7 +787,11 @@ async fn connect_upstream(service: &WebServiceConfig, url: &Url) -> Result<Box<d
         return Ok(Box::new(tcp));
     }
 
-    let mut tls_config = build_upstream_tls_config(service)?;
+    let tls_service = service.clone();
+    let mut tls_config =
+        tokio::task::spawn_blocking(move || build_upstream_tls_config(&tls_service))
+            .await
+            .context("upstream TLS configuration task failed")??;
     tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let server_name = service
         .tls_server_name
@@ -831,7 +835,11 @@ fn build_upstream_tls_config(service: &WebServiceConfig) -> Result<rustls::Clien
         }
         roots
     } else {
-        native_root_certificates()?
+        let roots = transport_sdk::platform_root_certificates()?;
+        if roots.is_empty() {
+            bail!("failed loading native root certificates");
+        }
+        roots
     };
 
     Ok(rustls::ClientConfig::builder_with_provider(provider)
@@ -839,22 +847,6 @@ fn build_upstream_tls_config(service: &WebServiceConfig) -> Result<rustls::Clien
         .context("failed selecting upstream TLS protocol versions")?
         .with_root_certificates(roots)
         .with_no_client_auth())
-}
-
-fn native_root_certificates() -> Result<RootCertStore> {
-    static NATIVE_ROOTS: OnceLock<RootCertStore> = OnceLock::new();
-    if let Some(roots) = NATIVE_ROOTS.get() {
-        return Ok(roots.clone());
-    }
-
-    let native = rustls_native_certs::load_native_certs();
-    let mut roots = RootCertStore::empty();
-    let (added, _) = roots.add_parsable_certificates(native.certs);
-    if added == 0 {
-        bail!("failed loading native root certificates");
-    }
-    let _ = NATIVE_ROOTS.set(roots.clone());
-    Ok(NATIVE_ROOTS.get().cloned().unwrap_or(roots))
 }
 
 #[derive(Debug)]

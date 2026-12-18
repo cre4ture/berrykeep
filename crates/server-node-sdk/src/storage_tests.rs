@@ -8029,6 +8029,72 @@ async fn persist_and_load_cluster_nodes_roundtrip_impl(backend: StorageTestBacke
     let _ = fs::remove_dir_all(root).await;
 }
 
+async fn membership_ledger_is_append_only_atomic_and_restart_safe_impl(
+    backend: StorageTestBackend,
+) {
+    use crate::membership::{MembershipRecord, NodeRetirement};
+    let (root, store) = backend.init_store("membership-ledger").await;
+    let cluster_id = uuid::Uuid::new_v4();
+    let event = MembershipRecord::Retirement(NodeRetirement {
+        schema_version: 1,
+        retirement_id: uuid::Uuid::new_v4(),
+        cluster_id,
+        target_node_id: uuid::Uuid::new_v4(),
+        initiated_by_node_id: uuid::Uuid::new_v4(),
+        request_id: uuid::Uuid::new_v4(),
+        hostname: None,
+        quic_endpoint_ids: Vec::new(),
+        actor: "admin".into(),
+        reason: "Host destroyed".into(),
+        created_at_unix: 10,
+    });
+    assert!(store.load_membership_records().await.unwrap().is_empty());
+    store
+        .persist_membership_records(std::slice::from_ref(&event))
+        .await
+        .unwrap();
+    store
+        .persist_membership_records(std::slice::from_ref(&event))
+        .await
+        .unwrap();
+    let extra = MembershipRecord::Supports {
+        cluster_id,
+        node_id: uuid::Uuid::new_v4(),
+        protocol_version: 1,
+    };
+    let mut conflict = event.clone();
+    let MembershipRecord::Retirement(record) = &mut conflict else {
+        unreachable!()
+    };
+    record.reason = "Changed payload".into();
+    assert!(
+        store
+            .persist_membership_records(&[extra, conflict])
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store.load_membership_records().await.unwrap(),
+        vec![event.clone()]
+    );
+    // Stale topology persistence is independent from the append-only decisions.
+    store.persist_cluster_nodes(&[]).await.unwrap();
+    drop(store);
+    let reopened = backend.open_store(root.clone()).await;
+    assert_eq!(
+        reopened.load_membership_records().await.unwrap(),
+        vec![event]
+    );
+    drop(reopened);
+    let _ = fs::remove_dir_all(root).await;
+}
+
+run_on_all_metadata_backends!(
+    membership_ledger_is_append_only_atomic_and_restart_safe_impl,
+    membership_ledger_is_append_only_atomic_and_restart_safe,
+    membership_ledger_is_append_only_atomic_and_restart_safe_turso
+);
+
 run_on_all_metadata_backends!(
     persist_and_load_cluster_nodes_roundtrip_impl,
     persist_and_load_cluster_nodes_roundtrip,
