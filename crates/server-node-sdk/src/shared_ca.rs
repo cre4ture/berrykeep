@@ -182,6 +182,25 @@ pub(crate) fn load_usable(data_dir: &Path, trusted_ca_pem: &str) -> Option<Share
     }
 }
 
+/// Configured keys can outlive a cluster enrollment. Presence alone does not
+/// grant signing authority for the currently installed CA.
+pub(crate) fn usable_signing_key(
+    ca_cert_pem: Option<&str>,
+    ca_key_pem: Option<&str>,
+) -> Option<String> {
+    let material = SharedCaMaterial {
+        ca_cert_pem: ca_cert_pem?.to_owned(),
+        ca_key_pem: ca_key_pem?.to_owned(),
+    };
+    match material.validate(&material.ca_cert_pem) {
+        Ok(()) => Some(material.ca_key_pem),
+        Err(error) => {
+            tracing::warn!(%error, "ignoring unusable configured CA signing key");
+            None
+        }
+    }
+}
+
 pub(crate) fn can_issue_node_enrollment(
     state: &crate::ServerState,
     public_tls: bool,
@@ -206,6 +225,9 @@ pub(crate) async fn export(
     if caller.cluster_id != state.cluster_id {
         return StatusCode::FORBIDDEN.into_response();
     }
+    // Disk reads and key parsing must not stall the shared membership locks.
+    let load_state = state.clone();
+    let material = tokio::task::spawn_blocking(move || local_material(&load_state)).await;
     // Use the membership publication lock order. No await separates the final
     // authorization check from serializing the secret response.
     let membership = state.membership.state.lock().await;
@@ -222,11 +244,15 @@ pub(crate) async fn export(
     if cluster.node(caller.node_id).is_none() || !membership.peer_is_current(caller.node_id) {
         return StatusCode::CONFLICT.into_response();
     }
-    let material = match local_material(&state) {
-        Ok(Some(material)) => material,
-        Ok(None) => return StatusCode::PRECONDITION_FAILED.into_response(),
-        Err(error) => {
+    let material = match material {
+        Ok(Ok(Some(material))) => material,
+        Ok(Ok(None)) => return StatusCode::PRECONDITION_FAILED.into_response(),
+        Ok(Err(error)) => {
             tracing::warn!(%error, "failed loading cluster signing material for an admitted peer");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        Err(error) => {
+            tracing::warn!(%error, "cluster signing material loader failed");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
@@ -340,7 +366,14 @@ pub(crate) async fn synchronize_once(state: &ServerState) -> Result<bool> {
             })
             .collect::<Vec<_>>()
     };
-    if let Some(material) = local_material(state)? {
+    let local = match local_material(state) {
+        Ok(material) => material,
+        Err(error) => {
+            tracing::warn!(%error, "local cluster signing material is unavailable; trying admitted peers");
+            None
+        }
+    };
+    if let Some(material) = local {
         if !matches!(
             load(state.managed_paths.data_dir(), &material.ca_cert_pem),
             Ok(Some(_))

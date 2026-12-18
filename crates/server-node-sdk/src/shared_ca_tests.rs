@@ -89,6 +89,51 @@ async fn shared_ca_unusable_cache_preserves_configured_signer_and_repairs_itself
 }
 
 #[tokio::test]
+async fn shared_ca_stale_configured_keys_cannot_sign_or_suppress_the_issuer_fallback() {
+    let (mut state, material) = state_with_cluster_ca().await;
+    install_enrollment(&mut state).await;
+    let (_, stale_key) = generate_test_internal_ca();
+    state.network.internal_ca_key_pem = Some(stale_key.clone());
+    state.network.public_ca_key_pem = Some(stale_key);
+
+    assert!(
+        !crate::shared_ca::can_issue_node_enrollment(&state, true).unwrap(),
+        "a key from another cluster must not suppress the remote issuer fallback"
+    );
+    assert!(
+        crate::issue_internal_node_tls_material_for_identity(
+            &state,
+            state.cluster_id,
+            NodeId::new_v4(),
+            default_tls_issue_policy(),
+        )
+        .is_err()
+    );
+    assert!(
+        crate::issue_public_node_tls_material_with_subject_alt_names(
+            &state,
+            state.node_id,
+            Vec::new(),
+            default_tls_issue_policy(),
+        )
+        .is_err()
+    );
+
+    material.persist(state.managed_paths.data_dir()).unwrap();
+    let trust = crate::load_live_trust_material(&state).unwrap();
+    assert_eq!(
+        trust.internal_ca_key_pem.as_deref(),
+        Some(material.ca_key_pem.as_str())
+    );
+    assert_eq!(
+        trust.public_ca_key_pem.as_deref(),
+        Some(material.ca_key_pem.as_str())
+    );
+    assert!(crate::shared_ca::can_issue_node_enrollment(&state, true).unwrap());
+    cleanup_test_state(&state).await;
+}
+
+#[tokio::test]
 async fn shared_ca_issuerless_node_starts_auto_renew_before_receiving_a_key() {
     let (mut state, _) = state_with_cluster_ca().await;
     let path = install_enrollment(&mut state).await;
@@ -340,7 +385,9 @@ async fn shared_ca_crosses_real_mtls_then_survivor_renews_with_origin_offline() 
     target.network.public_ca_pem = Some(material.ca_cert_pem.clone());
     target.network.internal_ca_key_pem = Some(material.ca_key_pem.clone());
     let target_enrollment = install_enrollment(&mut target).await;
-    target.network.internal_ca_key_pem = None;
+    // A configured key left over from another cluster must neither grant
+    // signing authority nor prevent recovery from the authenticated peer.
+    target.network.internal_ca_key_pem = Some(generate_test_internal_ca().1);
 
     let plain_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let plain_url = format!("http://{}", plain_listener.local_addr().unwrap());
@@ -369,7 +416,13 @@ async fn shared_ca_crosses_real_mtls_then_survivor_renews_with_origin_offline() 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let source_url = format!("https://{}", listener.local_addr().unwrap());
-    register_cluster_node(&target, source.node_id, None, Some(&source_url)).await;
+    register_cluster_node(
+        &target,
+        source.node_id,
+        Some(&source_url),
+        Some(&source_url),
+    )
+    .await;
     register_cluster_node(
         &source,
         target.node_id,
@@ -413,6 +466,30 @@ async fn shared_ca_crosses_real_mtls_then_survivor_renews_with_origin_offline() 
     .unwrap();
     wait_for_http_status(
         &http,
+        &format!("{source_url}/health"),
+        StatusCode::OK,
+        Duration::from_secs(5),
+    )
+    .await;
+    let mut package = transport_sdk::NodeEnrollmentPackage::from_path(&target_enrollment).unwrap();
+    package.bootstrap.enrollment_issuer_url = Some(source_url.clone());
+    package.write_to_path(&target_enrollment).unwrap();
+    assert!(
+        crate::renew_node_enrollment_package(&target, &target_enrollment, None, true)
+            .await
+            .unwrap(),
+        "an unusable configured key must preserve remote renewal"
+    );
+    let renewed_http = crate::build_internal_mtls_http_client_for_expected_peer(
+        &target_tls.ca_cert_path,
+        &target_tls.cert_path,
+        &target_tls.key_path,
+        source.node_id,
+        source.cluster_id,
+    )
+    .unwrap();
+    wait_for_http_status(
+        &renewed_http,
         &format!("{source_url}/health"),
         StatusCode::OK,
         Duration::from_secs(5),

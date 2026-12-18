@@ -42,6 +42,11 @@ It is logged and ignored so it cannot block ordinary startup or the configured
 signer / remote issuer fallback. Synchronization replaces that cache with valid
 material from the configured signer or an admitted peer.
 
+Configured signing keys are checked against their current cluster/public CA as
+well. A key left behind by an earlier enrollment does not enable local renewal
+or block recovery from an admitted peer. The existing issuer remains the
+fallback until usable local signing authority is available.
+
 Signing material is stored separately from ordinary objects and enrollment
 artifacts at `<data_dir>/managed/signer/shared-ca.json`. The certificate and key
 are replaced together using an atomic, synced file write. On Unix the signer

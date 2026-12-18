@@ -5792,16 +5792,16 @@ fn load_live_trust_material(state: &ServerState) -> Result<LiveTrustMaterial> {
     let shared = cluster_ca_pem
         .as_deref()
         .and_then(|ca| shared_ca::load_usable(state.managed_paths.data_dir(), ca));
-    let internal_ca_key_pem = shared
-        .map(|material| material.ca_key_pem)
-        .or_else(|| state.network.internal_ca_key_pem.clone());
-    let public_ca_key_pem = state.network.public_ca_key_pem.clone().or_else(|| {
-        if public_ca_pem.is_none() || public_ca_pem == cluster_ca_pem {
-            internal_ca_key_pem.clone()
-        } else {
-            None
-        }
+    let internal_ca_key_pem = shared.map(|material| material.ca_key_pem).or_else(|| {
+        shared_ca::usable_signing_key(
+            cluster_ca_pem.as_deref(),
+            state.network.internal_ca_key_pem.as_deref(),
+        )
     });
+    let public_root = public_ca_pem.as_deref().or(cluster_ca_pem.as_deref());
+    let public_ca_key_pem =
+        shared_ca::usable_signing_key(public_root, state.network.public_ca_key_pem.as_deref())
+            .or_else(|| shared_ca::usable_signing_key(public_root, internal_ca_key_pem.as_deref()));
     let rendezvous_ca_pem = bootstrap_trust_roots
         .rendezvous_ca_pem
         .clone()
@@ -7910,16 +7910,13 @@ async fn run_inner(
     let shared = cluster_ca_pem
         .as_deref()
         .and_then(|ca| shared_ca::load_usable(&config.data_dir, ca));
-    let internal_ca_key_pem = shared
-        .map(|material| material.ca_key_pem)
-        .or(internal_ca_key_pem);
-    let public_ca_key_pem = configured_public_ca_key_pem.or_else(|| {
-        if public_ca_pem.is_none() || public_ca_pem == cluster_ca_pem {
-            internal_ca_key_pem.clone()
-        } else {
-            None
-        }
+    let internal_ca_key_pem = shared.map(|material| material.ca_key_pem).or_else(|| {
+        shared_ca::usable_signing_key(cluster_ca_pem.as_deref(), internal_ca_key_pem.as_deref())
     });
+    let public_root = public_ca_pem.as_deref().or(cluster_ca_pem.as_deref());
+    let public_ca_key_pem =
+        shared_ca::usable_signing_key(public_root, configured_public_ca_key_pem.as_deref())
+            .or_else(|| shared_ca::usable_signing_key(public_root, internal_ca_key_pem.as_deref()));
     let configured_rendezvous_service_ca_pem = config
         .rendezvous_ca_cert_path
         .clone()
@@ -25971,7 +25968,6 @@ fn issue_internal_node_tls_material_for_identity(
     let ca_key_pem = trust_material
         .internal_ca_key_pem
         .as_deref()
-        .or(state.network.internal_ca_key_pem.as_deref())
         .ok_or(StatusCode::PRECONDITION_FAILED)?;
 
     let issuer_key =
@@ -26050,9 +26046,6 @@ fn issue_public_node_tls_material_with_subject_alt_names(
     let ca_key_pem = trust_material
         .public_ca_key_pem
         .as_deref()
-        .or(trust_material.internal_ca_key_pem.as_deref())
-        .or(state.network.public_ca_key_pem.as_deref())
-        .or(state.network.internal_ca_key_pem.as_deref())
         .ok_or(StatusCode::PRECONDITION_FAILED)?;
 
     let issuer_key =
@@ -26809,9 +26802,7 @@ async fn export_managed_signer_backup_handler(
     let Some(ca_key_pem) = trust_material
         .internal_ca_key_pem
         .as_deref()
-        .or(state.network.internal_ca_key_pem.as_deref())
         .or(trust_material.public_ca_key_pem.as_deref())
-        .or(state.network.public_ca_key_pem.as_deref())
     else {
         append_admin_audit(
             &state,
@@ -27081,9 +27072,7 @@ async fn export_managed_rendezvous_failover_handler(
     let Some(ca_key_pem) = trust_material
         .internal_ca_key_pem
         .as_deref()
-        .or(state.network.internal_ca_key_pem.as_deref())
         .or(trust_material.public_ca_key_pem.as_deref())
-        .or(state.network.public_ca_key_pem.as_deref())
     else {
         append_admin_audit(
             &state,
@@ -27459,9 +27448,7 @@ async fn export_managed_control_plane_promotion_handler(
     let Some(ca_key_pem) = trust_material
         .internal_ca_key_pem
         .as_deref()
-        .or(state.network.internal_ca_key_pem.as_deref())
         .or(trust_material.public_ca_key_pem.as_deref())
-        .or(state.network.public_ca_key_pem.as_deref())
     else {
         append_admin_audit(
             &state,
