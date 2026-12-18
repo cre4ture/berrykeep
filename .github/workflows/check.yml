@@ -46,6 +46,18 @@ jobs:
         # syntax and expression validation enabled while those are addressed.
         run: '"$(go env GOPATH)/bin/actionlint" -ignore "shellcheck reported issue" .github/workflows/*.yml'
 
+      - name: Test release version metadata validation
+        run: python3 -m unittest discover -s scripts -p test_release_versions.py
+
+      - name: Validate release version metadata
+        run: python3 scripts/validate_release_versions.py
+
+      - name: Install release artifact test tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools binutils gnupg
+
+      - name: Test Rendezvous release provenance and signatures
+        run: python3 -m unittest discover -s scripts -p test_rendezvous_release.py
+
   workspace-check:
     name: Check
     runs-on: ubuntu-latest
@@ -196,9 +208,13 @@ jobs:
       - name: Run unit tests
         run: cargo test --locked --workspace
 
+      - name: Test desktop config service controls
+        run: node --test apps/config-app/tests/service-controls.test.mjs
+
   web-smoke-tests:
     name: Web (${{ matrix.suite.label }})
-    runs-on: ubuntu-latest
+    # Playwright 1.58 does not support the Ubuntu 26.04 runner image.
+    runs-on: ubuntu-24.04
     needs: workspace-check
     timeout-minutes: 45
     strategy:
@@ -401,7 +417,7 @@ jobs:
   ios-build:
     name: iOS
     runs-on: macos-latest
-    needs: workspace-check
+    needs: [workspace-check, workflow-lint]
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: "sccache"
@@ -444,6 +460,9 @@ jobs:
 
       - name: Test TestFlight upload helper
         run: apps/apple-file-provider/scripts/test-upload-ios-testflight-ipa.sh
+
+      - name: Test iOS archive signing
+        run: python3 -m unittest discover -s apps/apple-file-provider/scripts -p test_ios_archive.py
 
       - name: Determine iOS signing mode
         run: |
@@ -577,33 +596,7 @@ jobs:
         if: ${{ github.event_name != 'pull_request' || env.IOS_RELEASE_REQUESTED == 'true' }}
         run: |
           rm -rf "$IOS_ARCHIVE_PATH" "$IOS_EXPORT_PATH"
-          if [ "$IOS_SIGNED_EXPORT_ENABLED" = "true" ]; then
-            xcodebuild archive \
-              -project "$IOS_PROJECT_PATH" \
-              -scheme "$IOS_APP_SCHEME" \
-              -configuration Release \
-              -destination "generic/platform=iOS" \
-              -derivedDataPath "$IOS_DERIVED_DATA_PATH" \
-              -archivePath "$IOS_ARCHIVE_PATH" \
-              CODE_SIGN_STYLE=Automatic \
-              CODE_SIGN_IDENTITY="$BERRYKEEP_IOS_SIGNING_IDENTITY" \
-              CODE_SIGNING_ALLOWED=YES \
-              CODE_SIGNING_REQUIRED=YES \
-              CURRENT_PROJECT_VERSION="$IOS_BUILD_NUMBER" \
-              DEVELOPMENT_TEAM="$BERRYKEEP_IOS_DEVELOPMENT_TEAM" \
-              OTHER_CODE_SIGN_FLAGS="--keychain $BERRYKEEP_IOS_KEYCHAIN_PATH"
-          else
-            xcodebuild archive \
-              -project "$IOS_PROJECT_PATH" \
-              -scheme "$IOS_APP_SCHEME" \
-              -configuration Release \
-              -destination "generic/platform=iOS" \
-              -derivedDataPath "$IOS_DERIVED_DATA_PATH" \
-              -archivePath "$IOS_ARCHIVE_PATH" \
-              CURRENT_PROJECT_VERSION="$IOS_BUILD_NUMBER" \
-              CODE_SIGNING_ALLOWED=NO \
-              CODE_SIGNING_REQUIRED=NO
-          fi
+          apps/apple-file-provider/scripts/archive-ios-app.sh
 
       - name: Verify archived iOS File Provider extension
         if: ${{ github.event_name != 'pull_request' || env.IOS_RELEASE_REQUESTED == 'true' }}
@@ -1147,6 +1140,7 @@ jobs:
     name: Required CI
     if: ${{ always() }}
     needs:
+      - workflow-lint
       - workspace-check
       - rustfmt
       - clippy

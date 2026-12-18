@@ -2,6 +2,13 @@
 
 Purpose: fast bootstrap for coding sessions without replaying full tool/chat history.
 
+## Update Protocol
+
+For non-trivial changes, run `just context-refresh` and update the relevant
+section with what changed, why, quick validation, and source-of-truth files.
+Distinguish proposed behavior from implemented behavior. Run `just context-check`
+after updating this document.
+
 ## Repository snapshot
 
 - Project: `berrykeep` (Rust workspace)
@@ -23,6 +30,28 @@ Purpose: fast bootstrap for coding sessions without replaying full tool/chat his
   - Linux FUSE mount binary build + artifact (`linux-fuse-mount-binary-ubuntu`)
   - Windows CFAPI compile check lane
 - Coverage gate excludes `crates/adapter-linux-fuse/` for current MVP stage.
+- The system-test harness builds its OS integration artifact only on Linux and
+  Windows, so portable cluster/client tests also build on macOS. Reproduce with
+  `cargo +nightly -Z bindeps test --manifest-path tests/system-tests/Cargo.toml --lib`.
+  Source of truth: `tests/system-tests/Cargo.toml` and `docs/ci-runbook.md`.
+
+## Rust dependency security
+
+- SQLite consumers share workspace `rusqlite` 0.42 and bundled SQLite through
+  `libsqlite3-sys` 0.40; `tokio-rusqlite` 0.9 uses the same version.
+- Turso dependencies share one workspace declaration with `mimalloc` enabled and
+  unused full-text search disabled. Metadata and telemetry use ordinary SQL tables;
+  enabling `fts` would reintroduce the Tantivy dependency tree.
+- Audit both `Cargo.lock` and `tests/system-tests/Cargo.lock`; the system-test AWS
+  SDK has its own transitive dependency graph. `deny.toml` documents the remaining
+  `paste` maintenance advisory, which has no supported upstream replacement.
+- Quick validation: `cargo audit --file Cargo.lock`,
+  `cargo audit --file tests/system-tests/Cargo.lock`, and
+  `cargo deny --locked --exclude system-tests check advisories licenses sources bans`.
+- Refresh the generated Bazel graph with `bazel mod tidy --lockfile_mode=update`
+  whenever workspace manifests or `Cargo.lock` change.
+- Source of truth: workspace and crate `Cargo.toml` files, both Cargo lockfiles,
+  `MODULE.bazel.lock`, `deny.toml`, and `.github/workflows/security.yml`.
 
 ## Current state (latest implemented)
 
@@ -41,11 +70,66 @@ Purpose: fast bootstrap for coding sessions without replaying full tool/chat his
 - Replication planner stabilized with low-churn semantics and tolerance controls.
 - Upload idempotency behavior improved (unchanged payload can reuse existing version).
 - Web/CLI browsing and snapshot/version flows expanded.
+- Server binaries bound the final Tokio runtime drain to five seconds after
+  service shutdown, so stalled blocking work cannot hold process exit indefinitely.
+  The same bound applies before propagating service errors or panic payloads.
+  The service future is boxed before entering the runtime wrapper to keep setup
+  and runtime startup within the Windows main thread's default stack budget.
+  Shutdown logs distinguish listener, network, persistence, and runtime teardown.
 - Linux Server Node releases use one verified static musl binary per CPU ABI.
   The current portable variants are generic x86_64 and AArch64; client, FUSE,
   and rendezvous packaging remains distribution-specific.
 - `berrykeep-server-node-map-tools` carries the optional GDAL and unzip
   dependencies, keeping them out of the core Server Node package.
+
+### Cluster host retirement
+
+- Admins can permanently remove an offline host on one surviving node. The admin
+  UI confirms the full ID, reason, and potential data loss and displays propagation.
+- Immutable retirement records and receipts persist through SQLite/Turso and merge
+  by union over authenticated bounded peer exchange. Retirement overrides discovery,
+  claims, snapshots, cleanup, enrollment, and still-valid peer certificates.
+- Startup/reconnecting peers catch up before distribution. Retired local identities
+  quarantine while preserving stored data and authenticated admin recovery reads.
+  Unknown online software blocks creation; unknown offline peers warn and require
+  upgrade/catch-up before admission. Self/online removal is rejected. Local client
+  enrollment remains available while distribution waits for membership catch-up;
+  propagation receipts do not imply that surviving data copies have been repaired.
+- Sources: `membership.rs`, `membership_service.rs`, `membership_sync.rs`, `cluster.rs`
+  in `server-node-sdk`, and `docs/cluster-host-retirement-proposal.md`. Tests include
+  model/persistence/API/transport regressions, four-process retirement, and UI smoke.
+  Quick checks: `cargo test --locked -p server-node-sdk --lib retirement`,
+  `pnpm --dir web typecheck`, and `just context-check`.
+
+### Rendezvous TLS lifecycle
+
+- Live certificate or trust-root reloads replace relay wake tasks by client instance,
+  so unchanged rendezvous URLs cannot retain expired credentials.
+- Configured rendezvous WebSocket connections combine platform and configured private roots,
+  including the public-CA or cluster-CA fallback, matching HTTP trust for mixed
+  public/private services and private-only deployments. Direct connections retain
+  their configured CA scope, with or without a stable node identity. Relay ticket
+  URLs gain platform trust only when their origin matches the effective rendezvous
+  configuration, including authenticated cluster-managed contact lists; other
+  ticket URLs retain the configured CA scope.
+- Public wake and tunnel connector APIs retain the supplied CA scope; only the
+  configured rendezvous client opts into mixed trust.
+- WebSocket TLS setup runs on blocking workers and shares a parsed platform-root
+  snapshot refreshed every five minutes; private CA changes apply per connection.
+  The web-service proxy reuses the exported transport helper instead of a separate cache.
+  Usable snapshots expire after five minutes. Empty stores are retried after five
+  seconds when platform roots are required; private CA fallback connections keep
+  the five-minute empty-store backoff. OS reads run outside the shared cache lock;
+  cache poisoning is recoverable. Successful publish generations prevent stalled
+  reads from replacing newer snapshots, including intentional root withdrawals.
+  Failed empty reads cannot supersede a usable concurrent read.
+- Platform loader errors or zero usable roots emit a warning while a configured
+  private CA remains usable. Ignored entries in a usable store are debug diagnostics.
+- Quick validation: `cargo +stable test -p transport-sdk -p server-node-sdk --lib`.
+- Source of truth: `crates/server-node-sdk/src/lib.rs`,
+  `crates/transport-sdk/src/websocket_client.rs`,
+  `crates/transport-sdk/src/platform_roots.rs`, and the node certificate renewal
+  decision and global rendezvous operations documents.
 
 ### Android
 

@@ -273,6 +273,12 @@ just ci-ios
 
 - On macOS, `just ci-required-macos` reproduces the full required set including the iOS lane.
 
+Server Node HTTP and TLS listeners give in-flight requests five seconds to
+finish after a shutdown signal, then close the remaining connections. The
+`http_listeners_bound_shutdown_with_stalled_requests` SDK unit test holds
+requests open on the public, S3, and local-status HTTP listeners to verify
+that they cannot block process teardown indefinitely.
+
 ## Portable Server Node artifacts and packages
 
 The `Static Server Node (x86_64)` job runs on every normal CI invocation and
@@ -318,6 +324,12 @@ The `ios-build` lane runs on `macos-latest` and covers:
 - a `Release` archive for `BerryKeepIosApp`, on pushes/tags/manual runs or on a
   pull request labeled `ci:ios-release` (see
   [iOS release archive builds on pull requests](#ios-release-archive-builds-on-pull-requests))
+
+Signed archives use manual signing with the imported certificate and select
+the installed app and File Provider profiles separately by product name.
+`apps/apple-file-provider/scripts/archive-ios-app.sh` owns these archive
+settings; its tests also resolve the actual Xcode build settings without
+requiring signing credentials.
 
 The `BerryKeepIosProject` XCTest bundle is intentionally unhosted: it links only the shared Apple modules and no longer depends on launching `BerryKeepIosApp` in the simulator.
 
@@ -421,6 +433,14 @@ This usually means the failure is isolated to `tests/system-tests` and/or nightl
 cargo +nightly -Z bindeps test --manifest-path tests/system-tests/Cargo.toml --lib
 ```
 
+The OS integration binary artifact is built only on Linux and Windows, matching
+its platform-specific tests. Portable tests can therefore be reproduced on macOS
+without building the Linux FUSE adapter.
+
+Server-child shutdown failures include bounded stdout/stderr log tails. Use the
+last shutdown phase marker to distinguish listener or network cleanup from the
+server binary's final runtime drain.
+
 For a single test:
 
 ```bash
@@ -492,6 +512,17 @@ cargo +stable test --workspace
 - Do **not** remove required checks globally.
 - Use a small targeted fix PR for nightly lane only.
 - Revert only the offending nightly/system-test change if needed, then follow up with a proper fix.
+
+## Linux Rendezvous release publication
+
+`Release` also calls the reusable `Linux Rendezvous release` workflow and gates
+public publication on its signed static x86_64 MUSL artifact. Signing reuses the
+protected `apt-repository` environment and its pinned archive key. Pull requests
+exercise unsigned builds and packaging regression tests without publication.
+For an existing immutable tag, dispatch `rendezvous-release.yml` from `main`
+with its `tag` input to append only the Linux assets. See
+[Linux Rendezvous release artifacts](linux-rendezvous-release.md) for signing
+inputs, provenance checks, repair behavior, and deployment verification.
 
 ## Advisory security checks
 

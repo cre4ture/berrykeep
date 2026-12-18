@@ -1,16 +1,18 @@
 use anyhow::Context;
 use anyhow::{Result, bail};
 use client_sdk::{
-    ClientIdentityMaterial, ConnectionBootstrap, BerryKeepClient, enroll_connection_input_blocking,
+    BerryKeepClient, ClientIdentityMaterial, ConnectionBootstrap, enroll_connection_input_blocking,
 };
 use reqwest::StatusCode;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::process::{Child, Command};
@@ -199,6 +201,44 @@ fn internal_bind_from_public_bind(public_bind: &str) -> Result<String> {
     Ok(format!("{host}:{internal_port}"))
 }
 
+static NEXT_CLUSTER_TEST_BIND_PORT: AtomicU16 = AtomicU16::new(20_000);
+
+pub fn find_available_bind_addr() -> Result<String> {
+    find_available_bind_addr_from(&NEXT_CLUSTER_TEST_BIND_PORT)
+}
+
+fn find_available_bind_addr_from(next: &AtomicU16) -> Result<String> {
+    const PUBLIC_PORT_START: u16 = 20_000;
+    const PUBLIC_PORT_END_EXCLUSIVE: u16 = 45_000;
+    const INTERNAL_PORT_OFFSET: u16 = 10_000;
+
+    let candidate_count = usize::from(PUBLIC_PORT_END_EXCLUSIVE - PUBLIC_PORT_START);
+    for _ in 0..candidate_count {
+        // Claim every candidate, including busy ones, so another allocation
+        // cannot scan forward to the same unbound result.
+        let start_port = next.fetch_add(1, Ordering::Relaxed);
+        let public_port = PUBLIC_PORT_START
+            + (usize::from(start_port.wrapping_sub(PUBLIC_PORT_START)) % candidate_count) as u16;
+        let internal_port = public_port + INTERNAL_PORT_OFFSET;
+        let public_addr = format!("127.0.0.1:{public_port}");
+        let internal_addr = format!("127.0.0.1:{internal_port}");
+
+        let Ok(public_listener) = std::net::TcpListener::bind(&public_addr) else {
+            continue;
+        };
+        let Ok(internal_listener) = std::net::TcpListener::bind(&internal_addr) else {
+            drop(public_listener);
+            continue;
+        };
+
+        drop(internal_listener);
+        drop(public_listener);
+        return Ok(public_addr);
+    }
+
+    bail!("failed to allocate an available bind address")
+}
+
 pub fn internal_base_url_from_public_bind(public_bind: &str) -> Result<String> {
     Ok(format!(
         "https://{}",
@@ -306,6 +346,23 @@ pub struct ChildGuard {
     _resource_guards: Vec<TestResourceGuard>,
     cleanup_commands: Vec<CleanupCommand>,
     require_graceful_shutdown: bool,
+    log_paths: Vec<PathBuf>,
+}
+
+fn child_log_tail(path: &Path) -> Result<String> {
+    const MAX_TAIL_BYTES: u64 = 16 * 1024;
+    let mut file = fs::File::open(path).context("failed opening child log")?;
+    let length = file
+        .metadata()
+        .context("failed reading child log metadata")?
+        .len();
+    file.seek(SeekFrom::Start(length.saturating_sub(MAX_TAIL_BYTES)))
+        .context("failed seeking child log tail")?;
+    let mut bytes = Vec::new();
+    file.take(MAX_TAIL_BYTES)
+        .read_to_end(&mut bytes)
+        .context("failed reading child log tail")?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[derive(Debug)]
@@ -406,6 +463,7 @@ impl ChildGuard {
             _resource_guards: resource_guards,
             cleanup_commands: Vec::new(),
             require_graceful_shutdown: false,
+            log_paths: Vec::new(),
         }
     }
 
@@ -414,6 +472,12 @@ impl ChildGuard {
         self
     }
 
+    pub fn with_log_paths(mut self, log_paths: Vec<PathBuf>) -> Self {
+        self.log_paths = log_paths;
+        self
+    }
+
+    #[cfg(windows)]
     pub fn id(&self) -> Option<u32> {
         self.child.as_ref().and_then(Child::id)
     }
@@ -460,15 +524,30 @@ impl ChildGuard {
 
         self._resource_guards.clear();
         if let Some(error) = stop_error {
-            return Err(error);
+            return Err(self.attach_shutdown_diagnostics(error));
         }
         Ok(())
+    }
+
+    fn attach_shutdown_diagnostics(&self, error: anyhow::Error) -> anyhow::Error {
+        if self.log_paths.is_empty() {
+            return error;
+        }
+        let mut context = format!("{error:#}");
+        for path in &self.log_paths {
+            let tail = child_log_tail(path)
+                .unwrap_or_else(|error| format!("<log unavailable: {error:#}>"));
+            context.push_str(&format!("\n--- {} (tail) ---\n{tail}", path.display()));
+        }
+        error.context(context)
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
     pub async fn stop_without_cleanup(&mut self) -> Result<()> {
         if let Some(child) = self.child.as_mut() {
-            stop_child(child, self.require_graceful_shutdown).await?;
+            if let Err(error) = stop_child(child, self.require_graceful_shutdown).await {
+                return Err(self.attach_shutdown_diagnostics(error));
+            }
             self.child = None;
         }
 
@@ -658,16 +737,7 @@ pub async fn start_zero_touch_server(bind: &str, data_dir: &Path) -> Result<Chil
             .try_wait()
             .context("failed to query zero-touch server-node process state")?
         {
-            let stderr_tail = std::fs::read_to_string(&stderr_log)
-                .unwrap_or_default()
-                .lines()
-                .rev()
-                .take(80)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n");
+            let stderr_tail = child_log_tail(&stderr_log).unwrap_or_default();
             bail!(
                 "zero-touch server-node exited early on {bind} with status {status}: {err}\n--- stderr (tail) ---\n{stderr_tail}"
             );
@@ -686,7 +756,9 @@ pub async fn start_zero_touch_server(bind: &str, data_dir: &Path) -> Result<Chil
         bail!("zero-touch server-node exited early on {bind} with status {status}");
     }
 
-    Ok(ChildGuard::with_resources(child, resource_guards).require_graceful_shutdown())
+    Ok(ChildGuard::with_resources(child, resource_guards)
+        .with_log_paths(vec![stdout_log, stderr_log])
+        .require_graceful_shutdown())
 }
 
 pub async fn start_open_server_with_data_dir(bind: &str, data_dir: &Path) -> Result<ChildGuard> {
@@ -908,16 +980,7 @@ async fn start_server_with_env_options_inner(
             .try_wait()
             .context("failed to query server-node process state")?
         {
-            let stderr_tail = std::fs::read_to_string(&stderr_log)
-                .unwrap_or_default()
-                .lines()
-                .rev()
-                .take(80)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n");
+            let stderr_tail = child_log_tail(&stderr_log).unwrap_or_default();
             bail!(
                 "server-node exited early on {bind} with status {status}: {err}\n--- stderr (tail) ---\n{stderr_tail}"
             );
@@ -934,7 +997,36 @@ async fn start_server_with_env_options_inner(
     {
         bail!("server-node exited early on {bind} with status {status}");
     }
-    Ok(ChildGuard::with_resources(child, resource_guards).require_graceful_shutdown())
+    Ok(ChildGuard::with_resources(child, resource_guards)
+        .with_log_paths(vec![stdout_log, stderr_log])
+        .require_graceful_shutdown())
+}
+
+/// Preserve live placement metadata and transports in a reciprocal mesh.
+/// Directed HTTPS fixtures should use `register_node` instead.
+pub async fn register_advertised_node(
+    http: &reqwest::Client,
+    controller_base: &str,
+    node_id: &str,
+    public_url: &str,
+) -> Result<()> {
+    let nodes: Vec<serde_json::Value> = http
+        .get(format!(
+            "{}/cluster/nodes",
+            public_url.trim_end_matches('/')
+        ))
+        .header("x-berrykeep-admin-token", TEST_ADMIN_TOKEN)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let peer = nodes
+        .iter()
+        .find(|node| node["node_id"] == node_id)
+        .with_context(|| format!("peer {node_id} did not advertise itself at {public_url}"))?;
+    register_node_descriptor(http, controller_base, node_id, peer).await
 }
 
 pub async fn register_node(
@@ -974,6 +1066,15 @@ pub async fn register_node(
         "free_bytes": 800_000
     });
 
+    register_node_descriptor(http, controller_base, node_id, &body).await
+}
+
+async fn register_node_descriptor(
+    http: &reqwest::Client,
+    controller_base: &str,
+    node_id: &str,
+    body: &serde_json::Value,
+) -> Result<()> {
     http.put(format!("{controller_base}/cluster/nodes/{node_id}"))
         .header("x-berrykeep-admin-token", TEST_ADMIN_TOKEN)
         .json(&body)
@@ -1430,16 +1531,7 @@ pub async fn start_rendezvous_service_with_env(
             .try_wait()
             .context("failed to query rendezvous-service process state")?
         {
-            let stderr_tail = std::fs::read_to_string(&stderr_log)
-                .unwrap_or_default()
-                .lines()
-                .rev()
-                .take(80)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n");
+            let stderr_tail = child_log_tail(&stderr_log).unwrap_or_default();
             bail!(
                 "rendezvous-service exited early on {bind} with status {status}: {err}\n--- stderr (tail) ---\n{stderr_tail}"
             );
@@ -1458,7 +1550,9 @@ pub async fn start_rendezvous_service_with_env(
         bail!("rendezvous-service exited early on {bind} with status {status}");
     }
 
-    Ok(ChildGuard::with_resources(child, resource_guards).require_graceful_shutdown())
+    Ok(ChildGuard::with_resources(child, resource_guards)
+        .with_log_paths(vec![stdout_log, stderr_log])
+        .require_graceful_shutdown())
 }
 
 pub async fn wait_for_server(bind: &str, retries: usize) -> Result<()> {
@@ -1537,10 +1631,7 @@ pub async fn wait_for_rendezvous_registered_endpoints(
     let http = reqwest::Client::new();
 
     for _ in 0..retries {
-        if let Ok(resp) = http
-            .get(format!("{base_url}/control/presence"))
-            .send()
-            .await
+        if let Ok(resp) = http.get(format!("{base_url}/control/presence")).send().await
             && let Ok(ok_resp) = resp.error_for_status()
             && let Ok(payload) = ok_resp.json::<serde_json::Value>().await
         {
@@ -1604,7 +1695,10 @@ pub async fn wait_for_rendezvous_candidate_endpoint(
     let http = reqwest::Client::new();
 
     for _ in 0..retries {
-        if let Ok(resp) = http.get(format!("{base_url}/control/presence")).send().await
+        if let Ok(resp) = http
+            .get(format!("{base_url}/control/presence"))
+            .send()
+            .await
             && let Ok(ok_resp) = resp.error_for_status()
             && let Ok(payload) = ok_resp.json::<serde_json::Value>().await
             && payload
@@ -1818,10 +1912,146 @@ pub fn first_chunk_file(root: PathBuf) -> Result<PathBuf> {
     bail!("no chunk files found")
 }
 
+#[cfg(test)]
+mod fixture_tests {
+    use super::*;
+
+    #[test]
+    fn fixture_port_allocation_skips_busy_candidates_without_reusing_the_result() -> Result<()> {
+        let occupied = find_available_bind_addr()?;
+        let public = std::net::TcpListener::bind(&occupied)?;
+        let internal = std::net::TcpListener::bind(internal_bind_from_public_bind(&occupied)?)?;
+        let port = occupied.rsplit_once(':').unwrap().1.parse()?;
+        let next = AtomicU16::new(port);
+        let first = find_available_bind_addr_from(&next)?;
+        let second = find_available_bind_addr_from(&next)?;
+        assert_ne!(
+            first, second,
+            "busy ports must not make distinct allocations alias"
+        );
+        drop((public, internal));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fixture_peer_registration_preserves_advertised_quic_identity() -> Result<()> {
+        let dirs = [
+            fresh_data_dir("fixture-peer-a"),
+            fresh_data_dir("fixture-peer-b"),
+        ];
+        let ids = [Uuid::new_v4().to_string(), Uuid::new_v4().to_string()];
+        let bind_a = find_available_bind_addr()?;
+        let mut a = start_open_server_with_config(&bind_a, &dirs[0], &ids[0], 2).await?;
+        let bind_b = find_available_bind_addr()?;
+        let mut b = start_open_server_with_config(&bind_b, &dirs[1], &ids[1], 2).await?;
+        let http = reqwest::Client::new();
+        let base_a = format!("http://{bind_a}");
+        let base_b = format!("http://{bind_b}");
+        let result =
+            async {
+                let advertised: Vec<serde_json::Value> = http
+                    .get(format!("{base_b}/cluster/nodes"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                let expected: Vec<_> = advertised.iter().find(|node| node["node_id"] == ids[1])
+                .context("peer must advertise itself")?["reachability"]["peer_direct_candidates"]
+                .as_array().context("peer candidates missing")?.iter()
+                .filter(|candidate| candidate["kind"] == "direct_quic").cloned().collect();
+                assert!(
+                    !expected.is_empty(),
+                    "fixture peer must advertise its authenticated QUIC identity"
+                );
+                register_node(&http, &base_a, &ids[1], &base_b, "dc-test", "rack-test").await?;
+                let address_only: Vec<serde_json::Value> = http
+                    .get(format!("{base_a}/cluster/nodes"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                assert!(address_only.iter().find(|node| node["node_id"] == ids[1])
+                .context("registered peer missing")?["reachability"]["peer_direct_candidates"]
+                .as_array().context("registered candidates missing")?.iter()
+                .all(|candidate| candidate["kind"] == "direct_https"),
+                "an address-only registration must remain usable in a directed HTTPS fixture");
+                register_advertised_node(&http, &base_a, &ids[1], &base_b)
+                    .await?;
+                let admitted: Vec<serde_json::Value> = http
+                    .get(format!("{base_a}/cluster/nodes"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                let actual: Vec<_> = admitted
+                    .iter()
+                    .find(|node| node["node_id"] == ids[1])
+                    .context("registered peer missing")?["reachability"]["peer_direct_candidates"]
+                    .as_array()
+                    .context("registered candidates missing")?
+                    .iter()
+                    .filter(|candidate| candidate["kind"] == "direct_quic")
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    actual, expected,
+                    "registration must preserve the peer's cryptographic transport identity"
+                );
+                let advertised_peer = advertised.iter().find(|node| node["node_id"] == ids[1]).unwrap();
+                let admitted_peer = admitted.iter().find(|node| node["node_id"] == ids[1]).unwrap();
+                for field in ["labels", "capacity_bytes"] {
+                    assert_eq!(admitted_peer[field], advertised_peer[field],
+                        "mesh registration must retain live {field} so heartbeats do not change placement");
+                }
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+        stop_server(&mut a).await;
+        stop_server(&mut b).await;
+        for directory in dirs {
+            let _ = fs::remove_dir_all(directory);
+        }
+        result
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn child_guard_shutdown_errors_include_bounded_log_tails() -> Result<()> {
+        let test_dir = fresh_data_dir("child-guard-stop-diagnostics");
+        let log = test_dir.join("stderr.log");
+        fs::write(
+            &log,
+            format!("{}\nshutdown diagnostic sentinel\n", "x".repeat(64 * 1024)),
+        )?;
+        let mut child = Command::new("sh").args(["-c", "exit 7"]).spawn()?;
+        child.wait().await?;
+        let mut guard = ChildGuard::with_resources(child, Vec::new())
+            .with_log_paths(vec![log])
+            .require_graceful_shutdown();
+        let error = guard
+            .stop()
+            .await
+            .expect_err("the failing child must remain a failure");
+        let message = error.to_string();
+        fs::remove_dir_all(test_dir)?;
+        assert!(
+            message.contains("shutdown diagnostic sentinel"),
+            "shutdown errors need child diagnostics: {message}"
+        );
+        assert!(
+            message.len() < 20 * 1024,
+            "diagnostics must not dump unbounded logs"
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn child_guard_stop_requests_graceful_shutdown() -> Result<()> {

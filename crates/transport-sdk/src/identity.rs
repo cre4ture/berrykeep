@@ -5,7 +5,6 @@ use anyhow::{Context, Result, bail};
 use common::{ClusterId, DeviceId};
 use ed25519_dalek::SigningKey;
 use pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
-use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -72,7 +71,7 @@ impl ClientIdentityMaterial {
         }
 
         let device_id = device_id.unwrap_or_else(next_device_id);
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::generate(&mut rand::rng());
         let private_key_pem = signing_key
             .to_pkcs8_pem(LineEnding::LF)
             .context("failed encoding client private key PEM")?
@@ -173,11 +172,7 @@ impl ClientIdentityMaterial {
     }
 
     pub fn write_to_path(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create directory {}", parent.display()))?;
-        }
-        fs::write(path, self.to_json_pretty()?)
+        common::atomic_file::write(path, self.to_json_pretty()?.as_bytes())
             .with_context(|| format!("failed to write client identity {}", path.display()))
     }
 
@@ -223,7 +218,60 @@ impl ClientIdentityMaterial {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pkcs8::DecodePrivateKey;
     use serde_json::json;
+
+    #[test]
+    fn legacy_pkcs8_identity_fixture_remains_usable() {
+        // Published ed25519-dalek 2.x PKCS#8 fixture. Existing identities must
+        // remain readable when the signing implementation is upgraded.
+        let pem = concat!(
+            "-----BEGIN PRIVATE KEY-----\n",
+            "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC\n",
+            "-----END PRIVATE KEY-----\n",
+        );
+        let key = SigningKey::from_pkcs8_pem(pem).expect("legacy identity should decode");
+        let public_key_hex = key
+            .verifying_key()
+            .to_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(
+            public_key_hex,
+            "19bf44096984cdfe8541bac167dc3b96c85086aa30b6b6cb0c5c38ad703166e1"
+        );
+    }
+
+    #[test]
+    fn atomic_identity_write_preserves_an_open_reader_snapshot() {
+        use std::io::Read;
+        let dir =
+            std::env::temp_dir().join(format!("berrykeep-atomic-identity-{}", Uuid::now_v7()));
+        let path = dir.join("identity.json");
+        let original =
+            ClientIdentityMaterial::generate(Uuid::now_v7(), None, Some("Original".to_string()))
+                .unwrap();
+        original.write_to_path(&path).unwrap();
+        let mut reader = fs::File::open(&path).unwrap();
+        let mut updated = original.clone();
+        updated.label = Some("Updated".to_string());
+        let saved = updated.write_to_path(&path);
+        let mut snapshot = String::new();
+        reader.read_to_string(&mut snapshot).unwrap();
+        assert_eq!(
+            ClientIdentityMaterial::from_json_str(&snapshot).unwrap(),
+            original
+        );
+        drop(reader);
+        #[cfg(not(windows))]
+        saved.unwrap();
+        #[cfg(windows)]
+        let _ = saved;
+        updated.write_to_path(&path).unwrap();
+        assert_eq!(ClientIdentityMaterial::from_path(&path).unwrap(), updated);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn client_enrollment_request_serializes_device_label_and_accepts_legacy_label() {

@@ -61,6 +61,7 @@ import {
 } from "recharts";
 import { formatBytes, formatUnixTs } from "../lib/format";
 import { useAdminAccess } from "../lib/admin-access";
+import { HostRetirementControl, HostRetirementHistory } from "../components/HostRetirement";
 
 type StorageHistoryRangeKey = "24h" | "7d" | "30d" | "90d" | "1y" | "all";
 
@@ -372,13 +373,13 @@ export function DashboardPage() {
               : clusterSummaryLoading
                 ? <Loader size="sm" />
                 : "unknown",
-            hint: "Online / total nodes",
+            hint: "Admitted online / total nodes",
             testId: "dashboard-cluster-nodes-card"
           },
           {
-            label: "Offline Nodes",
+            label: "Offline or pending",
             value: clusterSummary ? clusterSummary.offline_nodes : clusterSummaryLoading ? <Loader size="sm" /> : "unknown",
-            hint: "Detected from cluster heartbeats"
+            hint: "Heartbeats and membership admission"
           },
           {
             label: "Replication Factor",
@@ -1012,6 +1013,7 @@ export function DashboardPage() {
                       <Table.Th>Metadata</Table.Th>
                       <Table.Th>Snapshot</Table.Th>
                       <Table.Th>Last heartbeat</Table.Th>
+                      <Table.Th>Actions</Table.Th>
                     </Table.Tr>
                   </Table.Thead>
                   <Table.Tbody>
@@ -1030,9 +1032,12 @@ export function DashboardPage() {
                           <Table.Td>{node.hostname ?? "unknown"}</Table.Td>
                           <Table.Td><Code>{node.software_version ?? "unknown"}</Code></Table.Td>
                           <Table.Td>
-                            <Badge color={node.status === "online" ? berrykeepPrimaryColor : "gray"} variant="light">
-                              {node.status}
-                            </Badge>
+                            <Group gap="xs" wrap="wrap">
+                              <Badge color={node.status === "online" ? berrykeepPrimaryColor : "gray"} variant="light">
+                                {node.status}
+                              </Badge>
+                              {clusterSummary?.pending_membership_nodes?.includes(node.node_id) ? <Badge color="blue" variant="light">Awaiting membership</Badge> : null}
+                            </Group>
                           </Table.Td>
                           <Table.Td>
                             {node.reachability.relay_required
@@ -1075,11 +1080,15 @@ export function DashboardPage() {
                             )}
                           </Table.Td>
                           <Table.Td>{formatUnixTs(node.last_heartbeat_unix)}</Table.Td>
+                          <Table.Td><HostRetirementControl node={node} localNodeId={clusterSummary?.local_node_id}
+                            localRetired={clusterSummary?.local_node_retired ?? false}
+                            adminToken={normalizedAdminTokenOverride || undefined}
+                            onRetired={() => Promise.all([nodesQuery.refetch(), clusterSummaryQuery.refetch(), replicationPlanQuery.refetch()])} /></Table.Td>
                         </Table.Tr>
                       )})
                     ) : (
                       <Table.Tr>
-                        <Table.Td colSpan={11}>
+                        <Table.Td colSpan={12}>
                           <Text c="dimmed">No nodes discovered yet.</Text>
                         </Table.Td>
                       </Table.Tr>
@@ -1087,6 +1096,10 @@ export function DashboardPage() {
                   </Table.Tbody>
                 </Table>
               </ScrollArea>
+              {clusterSummary?.membership_ready === false && !clusterSummary.local_node_retired ? <Alert color="blue" title="Cluster membership catch-up">
+                Cluster transfers are paused until membership is synchronized. Permanently failed hosts can still be removed here.
+              </Alert> : null}
+              <HostRetirementHistory enabled={canInspectCluster} adminToken={normalizedAdminTokenOverride || undefined} localNodeId={clusterSummary?.local_node_id} />
             </Stack>
           </Card>
         </Grid.Col>

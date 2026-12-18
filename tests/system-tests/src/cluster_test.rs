@@ -6,7 +6,6 @@ mod tests {
     use std::collections::HashSet;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU16, Ordering};
     use std::time::Duration;
     use std::time::Instant;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -202,40 +201,6 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs()
-    }
-
-    static NEXT_CLUSTER_TEST_BIND_PORT: AtomicU16 = AtomicU16::new(20_000);
-
-    fn find_available_bind_addr() -> Result<String> {
-        const PUBLIC_PORT_START: u16 = 20_000;
-        const PUBLIC_PORT_END_EXCLUSIVE: u16 = 45_000;
-        const INTERNAL_PORT_OFFSET: u16 = 10_000;
-
-        let candidate_count = usize::from(PUBLIC_PORT_END_EXCLUSIVE - PUBLIC_PORT_START);
-        let start_port = NEXT_CLUSTER_TEST_BIND_PORT.fetch_add(1, Ordering::Relaxed);
-
-        for offset in 0..candidate_count {
-            let public_port = PUBLIC_PORT_START
-                + ((start_port.wrapping_sub(PUBLIC_PORT_START) as usize + offset) % candidate_count)
-                    as u16;
-            let internal_port = public_port + INTERNAL_PORT_OFFSET;
-            let public_addr = format!("127.0.0.1:{public_port}");
-            let internal_addr = format!("127.0.0.1:{internal_port}");
-
-            let Ok(public_listener) = std::net::TcpListener::bind(&public_addr) else {
-                continue;
-            };
-            let Ok(internal_listener) = std::net::TcpListener::bind(&internal_addr) else {
-                drop(public_listener);
-                continue;
-            };
-
-            drop(internal_listener);
-            drop(public_listener);
-            return Ok(public_addr);
-        }
-
-        bail!("failed to allocate an available bind address")
     }
 
     fn sample_media_jpeg_bytes() -> Vec<u8> {
@@ -1588,7 +1553,7 @@ mod tests {
             "00000000-0000-0000-0000-0000000000a1".to_string(),
             3,
             Some("quorum"),
-            Some(1),
+            Some(5),
             &[],
         )
         .await?;
@@ -1651,13 +1616,10 @@ mod tests {
                 .context("missing provisional version id")?
                 .to_string();
 
-            sleep(Duration::from_millis(2_300)).await;
-            fixture
-                .http
-                .request(Method::GET, "/cluster/status")?
-                .send()
-                .await?
-                .error_for_status()?;
+            // Observe quorum loss rather than assuming both synthetic peers expired
+            // during a fixed sleep. Leave enough time for the authenticated commit
+            // after the recovery heartbeat, including on instrumented CI runners.
+            wait_for_online_nodes(&client, &fixture.http.base_url, 1, 160).await?;
 
             let rejected = fixture
                 .http
@@ -2290,6 +2252,11 @@ mod tests {
         let data_a = fresh_data_dir("media-artifact-restart-a");
         let data_b = fresh_data_dir("media-artifact-restart-b");
 
+        const INCOMPLETE_RETRY_SECS: u64 = 20;
+        let incomplete_retry_secs = INCOMPLETE_RETRY_SECS.to_string();
+        // An initial lookup can cache incomplete while media generation is still
+        // pending. Readiness polling must cover that retry window plus processing.
+        let thumbnail_attempts = ((INCOMPLETE_RETRY_SECS + 10) * 10) as usize;
         let node_env = [
             ("BERRYKEEP_AUTONOMOUS_HEARTBEAT_ENABLED", "true"),
             ("BERRYKEEP_AUTONOMOUS_HEARTBEAT_INTERVAL_SECS", "1"),
@@ -2297,7 +2264,10 @@ mod tests {
             ("BERRYKEEP_REPLICA_VIEW_SYNC_INTERVAL_SECS", "1"),
             ("BERRYKEEP_STARTUP_REPAIR_ENABLED", "false"),
             ("BERRYKEEP_REPLICATION_REPAIR_ENABLED", "false"),
-            ("BERRYKEEP_MEDIA_CACHE_INCOMPLETE_RETRY_SECS", "20"),
+            (
+                "BERRYKEEP_MEDIA_CACHE_INCOMPLETE_RETRY_SECS",
+                incomplete_retry_secs.as_str(),
+            ),
         ];
 
         let mut node_a = start_open_server_with_env_options(
@@ -2405,10 +2375,12 @@ mod tests {
             )
             .await?;
 
-            let image_a_thumbnail_on_a =
-                wait_for_media_thumbnail_bytes(&client, &base_a, image_a_key, 160).await?;
-            let image_b_thumbnail_on_a =
-                wait_for_media_thumbnail_bytes(&client, &base_a, image_b_key, 160).await?;
+            let image_a_thumbnail_on_a = wait_for_media_thumbnail_bytes(
+                &client, &base_a, image_a_key, thumbnail_attempts,
+            ).await?;
+            let image_b_thumbnail_on_a = wait_for_media_thumbnail_bytes(
+                &client, &base_a, image_b_key, thumbnail_attempts,
+            ).await?;
             assert!(
                 !image_a_thumbnail_on_a.is_empty() && !image_b_thumbnail_on_a.is_empty(),
                 "node A should fetch thumbnails for both local and remote media"
@@ -2506,10 +2478,11 @@ mod tests {
                 "node B should keep the incomplete backoff until the retry window elapses"
             );
 
-            sleep(Duration::from_secs(22)).await;
+            sleep(Duration::from_secs(INCOMPLETE_RETRY_SECS + 2)).await;
 
-            let recovered_thumbnail_on_b =
-                wait_for_media_thumbnail_bytes(&client, &base_b, image_a_key, 160).await?;
+            let recovered_thumbnail_on_b = wait_for_media_thumbnail_bytes(
+                &client, &base_b, image_a_key, thumbnail_attempts,
+            ).await?;
             assert_eq!(recovered_thumbnail_on_b, image_a_thumbnail_on_a);
 
             let recovered_entry =
@@ -2695,8 +2668,8 @@ mod tests {
         stop_server(&mut node_c).await;
 
         let result = async {
-            register_node(&http, &base_a, node_id_b, &base_b, "dc-b", "rack-b").await?;
-            register_node(&http, &base_b, node_id_a, &base_a, "dc-a", "rack-a").await?;
+            register_advertised_node(&http, &base_a, node_id_b, &base_b).await?;
+            register_advertised_node(&http, &base_b, node_id_a, &base_a).await?;
             wait_for_online_nodes(&http, &base_a, 2, 120).await?;
             wait_for_online_nodes(&http, &base_b, 2, 120).await?;
 
@@ -2731,22 +2704,20 @@ mod tests {
             )
             .await?;
             let nodes = [
-                (&base_a, node_id_a, "dc-a", "rack-a"),
-                (&base_b, node_id_b, "dc-b", "rack-b"),
-                (&base_c, node_id_c, "dc-c", "rack-c"),
+                (&base_a, node_id_a),
+                (&base_b, node_id_b),
+                (&base_c, node_id_c),
             ];
-            for (controller_base, controller_node_id, _, _) in nodes {
-                for (peer_base, peer_node_id, peer_dc, peer_rack) in nodes {
+            for (controller_base, controller_node_id) in nodes {
+                for (peer_base, peer_node_id) in nodes {
                     if controller_node_id == peer_node_id {
                         continue;
                     }
-                    register_node(
+                    register_advertised_node(
                         &http,
                         controller_base,
                         peer_node_id,
                         peer_base,
-                        peer_dc,
-                        peer_rack,
                     )
                     .await?;
                 }
@@ -2793,10 +2764,10 @@ mod tests {
                 &node_env,
             )
             .await?;
-            register_node(&http, &base_a, node_id_c, &base_c, "dc-c", "rack-c").await?;
-            register_node(&http, &base_b, node_id_c, &base_c, "dc-c", "rack-c").await?;
-            register_node(&http, &base_c, node_id_a, &base_a, "dc-a", "rack-a").await?;
-            register_node(&http, &base_c, node_id_b, &base_b, "dc-b", "rack-b").await?;
+            register_advertised_node(&http, &base_a, node_id_c, &base_c).await?;
+            register_advertised_node(&http, &base_b, node_id_c, &base_c).await?;
+            register_advertised_node(&http, &base_c, node_id_a, &base_a).await?;
+            register_advertised_node(&http, &base_c, node_id_b, &base_b).await?;
             wait_for_online_nodes(&http, &base_c, 3, 120).await?;
             wait_for_authenticated_cluster_status(
                 &client_on_c,
@@ -3007,11 +2978,13 @@ mod tests {
         let remove_node_id = "00000000-0000-0000-0000-0000000000e2";
 
         let data_dir = fresh_data_dir("node-decommission");
-        let mut server = start_open_server_with_env(
+        let mut server = start_open_server_with_env_options(
             bind,
             &data_dir,
             local_node_id,
             2,
+            None,
+            Some(1),
             &[("BERRYKEEP_ADMIN_TOKEN", TEST_ADMIN_TOKEN)],
         )
         .await?;
@@ -3044,6 +3017,14 @@ mod tests {
                 .context("cluster nodes response is not an array")?;
             assert!(before_len >= 2);
 
+            let online_conflict = http
+                .delete(format!("{base_url}/cluster/nodes/{remove_node_id}"))
+                .header("x-berrykeep-admin-token", TEST_ADMIN_TOKEN)
+                .send()
+                .await?;
+            assert_eq!(online_conflict.status(), StatusCode::CONFLICT);
+            wait_for_online_nodes(&http, &base_url, 1, 80).await?;
+
             let remove_response = http
                 .delete(format!("{base_url}/cluster/nodes/{remove_node_id}"))
                 .header("x-berrykeep-admin-token", TEST_ADMIN_TOKEN)
@@ -3073,12 +3054,19 @@ mod tests {
             });
             assert!(removed_absent, "decommissioned node should be absent");
 
-            let not_found = http
+            let repeated = http
                 .delete(format!("{base_url}/cluster/nodes/{remove_node_id}"))
                 .header("x-berrykeep-admin-token", TEST_ADMIN_TOKEN)
                 .send()
                 .await?;
-            assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+            assert_eq!(repeated.status(), StatusCode::NO_CONTENT);
+
+            let unknown = http
+                .delete(format!("{base_url}/cluster/nodes/{}", Uuid::new_v4()))
+                .header("x-berrykeep-admin-token", TEST_ADMIN_TOKEN)
+                .send()
+                .await?;
+            assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
 
             let local_conflict = http
                 .delete(format!("{base_url}/cluster/nodes/{local_node_id}"))
@@ -4416,6 +4404,21 @@ mod tests {
                 client_identity_path.exists(),
                 "expected client identity file to be written"
             );
+
+            // Enrollment fan-out is asynchronous. The client may select either
+            // relay target, so both nodes must recognize the identity before PUT.
+            let identity = ClientIdentityMaterial::from_path(&client_identity_path)?;
+            for base_url in [&base_a, &base_b] {
+                let authenticated =
+                    AuthenticatedTestHttp::new(base_url.clone(), identity.clone());
+                wait_for_authenticated_cluster_status(
+                    &authenticated,
+                    StatusCode::OK,
+                    "relay target enrollment fan-out",
+                    160,
+                )
+                .await?;
+            }
 
             let put_output = run_cli(&[
                 "--bootstrap-file",
