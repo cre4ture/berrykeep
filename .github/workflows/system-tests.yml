@@ -40,6 +40,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Verify private signer Windows ACLs
+        if: ${{ matrix.label == 'win' }}
+        shell: powershell
+        run: ./scripts/test-private-signer-acl.ps1
+
       - name: Install Linux FUSE runtime
         if: ${{ matrix.label == 'linux' }}
         uses: ./.github/actions/setup-linux-fuse

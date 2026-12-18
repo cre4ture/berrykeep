@@ -129,22 +129,7 @@ pub(crate) fn protect_signer_dir(data_dir: &Path) -> Result<()> {
 fn protect_windows_signer_dir(directory: &Path) -> Result<()> {
     // Use the OS ACL implementation without unsafe bindings. The path is passed as
     // an environment value, never interpolated into PowerShell source.
-    const SCRIPT: &str = r#"
-$ErrorActionPreference = 'Stop'
-$directory = [Environment]::GetEnvironmentVariable('BERRYKEEP_PRIVATE_SIGNER_DIRECTORY')
-$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-$acl = [System.Security.AccessControl.DirectorySecurity]::new()
-$acl.SetAccessRuleProtection($true, $false)
-$acl.SetOwner($identity)
-$principals = @($identity.Value, 'S-1-5-18', 'S-1-5-32-544') | Select-Object -Unique
-foreach ($sid in $principals) {
-    $principal = [System.Security.Principal.SecurityIdentifier]::new($sid)
-    $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
-        $principal, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')
-    $acl.AddAccessRule($rule)
-}
-Set-Acl -LiteralPath $directory -AclObject $acl
-"#;
+    const SCRIPT: &str = include_str!("private_signer_acl.ps1");
     let output = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
         .env("BERRYKEEP_PRIVATE_SIGNER_DIRECTORY", directory)
