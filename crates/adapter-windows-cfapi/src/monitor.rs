@@ -1892,9 +1892,7 @@ fn parent_directories_for_path(path: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::placeholder_metadata::reconcile_existing_placeholders;
-    use crate::runtime::{
-        SyncRootRegistration, apply_action_plan, register_sync_root, unregister_sync_root,
-    };
+    use crate::runtime::{SyncRootRegistration, apply_action_plan, register_sync_root};
     use std::io::Read;
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
@@ -1925,17 +1923,7 @@ mod tests {
 
     /// A real Windows CFAPI registration so the monitor observes the same placeholder kind that
     /// remote reconciliation removes in production.
-    struct RegisteredMonitorTestSyncRoot {
-        root_path: PathBuf,
-        _registration_lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl Drop for RegisteredMonitorTestSyncRoot {
-        fn drop(&mut self) {
-            let _ = unregister_sync_root(&self.root_path);
-            let _ = std::fs::remove_dir_all(&self.root_path);
-        }
-    }
+    use crate::TestSyncRootGuard;
 
     impl Uploader for MockUploader {
         fn upload_reader(
@@ -2413,10 +2401,7 @@ mod tests {
         );
     }
 
-    fn registered_monitor_test_sync_root(
-        test_name: &str,
-    ) -> (RegisteredMonitorTestSyncRoot, uuid::Uuid) {
-        let registration_lock = crate::lock_sync_root_registration_tests();
+    fn registered_monitor_test_sync_root(test_name: &str) -> (TestSyncRootGuard, uuid::Uuid) {
         let unique = uuid::Uuid::new_v4();
         let root_path =
             std::env::temp_dir().join(format!("berrykeep-monitor-{test_name}-{unique}"));
@@ -2427,16 +2412,10 @@ mod tests {
             uuid::Uuid::new_v4(),
             None,
         );
+        let guard = TestSyncRootGuard::new(&registration);
         let identity =
             register_sync_root(&registration).expect("test sync root registration should succeed");
-
-        (
-            RegisteredMonitorTestSyncRoot {
-                root_path,
-                _registration_lock: registration_lock,
-            },
-            identity.provider_instance_id,
-        )
+        (guard, identity.provider_instance_id)
     }
 
     fn create_clean_provider_placeholder(

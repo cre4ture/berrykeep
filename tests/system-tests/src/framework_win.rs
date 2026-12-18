@@ -180,10 +180,13 @@ async fn start_cfapi_adapter_with_resolved_inputs(
     let unique_sync_root_id = {
         let mut hasher = DefaultHasher::new();
         root_path_arg.hash(&mut hasher);
-        format!("{sync_root_id}.{:016x}", hasher.finish())
+        // Keep long descriptive test IDs compact, preserving the unique suffix
+        // and the exact ID saved for cleanup.
+        let label: String = sync_root_id.chars().take(47).collect();
+        format!("{label}.{:016x}", hasher.finish())
     };
 
-    let unregister_args = cfapi_unregister_args(root_path);
+    let unregister_args = cfapi_unregister_args(root_path, &unique_sync_root_id);
 
     let mut command = Command::new(&os_integration_bin);
     command
@@ -247,7 +250,7 @@ async fn start_cfapi_adapter_with_resolved_inputs(
     let child = match command.stdout(stdout_stdio).stderr(stderr_stdio).spawn() {
         Ok(child) => child,
         Err(error) => {
-            unregister_cfapi_sync_root(&os_integration_bin, root_path)
+            unregister_cfapi_sync_root(&os_integration_bin, root_path, &unique_sync_root_id)
                 .await
                 .ok();
             return Err(error).context("failed to spawn os-integration serve");
@@ -264,17 +267,23 @@ async fn start_cfapi_adapter_with_resolved_inputs(
     )
 }
 
-fn cfapi_unregister_args(root_path: &Path) -> Vec<OsString> {
+fn cfapi_unregister_args(root_path: &Path, sync_root_id: &str) -> Vec<OsString> {
     vec![
         OsString::from("unregister"),
         OsString::from("--root-path"),
         root_path.as_os_str().to_os_string(),
+        OsString::from("--sync-root-id"),
+        OsString::from(sync_root_id),
     ]
 }
 
-async fn unregister_cfapi_sync_root(os_integration_bin: &Path, root_path: &Path) -> Result<()> {
+async fn unregister_cfapi_sync_root(
+    os_integration_bin: &Path,
+    root_path: &Path,
+    sync_root_id: &str,
+) -> Result<()> {
     let output = Command::new(os_integration_bin)
-        .args(cfapi_unregister_args(root_path))
+        .args(cfapi_unregister_args(root_path, sync_root_id))
         .output()
         .await
         .context("failed to execute os-integration unregister")?;

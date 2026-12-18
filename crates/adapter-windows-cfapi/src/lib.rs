@@ -29,3 +29,49 @@ pub(crate) fn lock_sync_root_registration_tests() -> std::sync::MutexGuard<'stat
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
+
+/// Keeps the exact Explorer ID even when a test renames or removes its directory.
+#[cfg(test)]
+pub(crate) struct TestSyncRootGuard {
+    pub root_path: std::path::PathBuf,
+    id: wincs::SyncRootId,
+    _registration_lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl TestSyncRootGuard {
+    pub fn new(registration: &runtime::SyncRootRegistration) -> Self {
+        let lock = lock_sync_root_registration_tests();
+        let id = runtime::build_shell_sync_root_id(registration)
+            .expect("test sync root ID should build");
+        Self {
+            root_path: registration.root_path.clone(),
+            id,
+            _registration_lock: lock,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestSyncRootGuard {
+    fn drop(&mut self) {
+        if let Err(error) = runtime::unregister_shell_sync_root(&self.id) {
+            eprintln!(
+                "failed to unregister test sync root {}: {error:#}",
+                self.root_path.display()
+            );
+            if !std::thread::panicking() {
+                panic!("test sync root cleanup failed: {error:#}");
+            }
+            return;
+        }
+        if let Err(error) = std::fs::remove_dir_all(&self.root_path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "failed to remove test sync root {}: {error}",
+                    self.root_path.display()
+                );
+            }
+        }
+    }
+}

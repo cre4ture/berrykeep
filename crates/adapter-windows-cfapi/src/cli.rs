@@ -30,7 +30,8 @@ use crate::placeholder_metadata::{
 };
 use crate::runtime::{
     CfapiRuntime, SyncRootRegistration, apply_action_plan_with_observed_placeholder_paths,
-    connect_sync_root, reconcile_sync_states, register_sync_root, unregister_sync_root,
+    connect_sync_root, reconcile_sync_states, register_sync_root,
+    unregister_sync_root_with_account,
 };
 use crate::windows_status::{
     WindowsStatusOptions, WindowsStatusPublisher, WindowsTrayIconHandle, spawn_remote_status_thread,
@@ -234,6 +235,7 @@ enum Commands {
     Serve(ServeArgs),
     Register(RegisterArgs),
     Unregister(UnregisterArgs),
+    CleanupOrphanedRoots(CleanupOrphanedRootsArgs),
     Pin(PinArgs),
     CancelHydration(CancelHydrationArgs),
 }
@@ -292,6 +294,19 @@ struct RegisterArgs {
 struct UnregisterArgs {
     #[arg(long)]
     root_path: String,
+    /// Account ID of a system-test root, even if its directory is already gone.
+    #[arg(long)]
+    sync_root_id: Option<String>,
+}
+
+#[derive(Debug, Parser)]
+struct CleanupOrphanedRootsArgs {
+    /// Preview eligible test registrations (the default).
+    #[arg(long, conflicts_with = "apply")]
+    dry_run: bool,
+    /// Unregister confirmed missing test roots. Stop all CFAPI tests first.
+    #[arg(long)]
+    apply: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -331,12 +346,62 @@ pub fn cli_main() -> anyhow::Result<()> {
             );
             register_sync_root(&registration).map(|_| ())
         }
-        Commands::Unregister(args) => unregister_sync_root(&PathBuf::from(args.root_path)),
+        Commands::Unregister(args) => {
+            let path = PathBuf::from(args.root_path);
+            if let Some(account) = args.sync_root_id.as_deref() {
+                if !path.try_exists()? && account.starts_with("berrykeep.systemtest.") {
+                    let id = crate::runtime::build_shell_sync_root_id_for_account(account)?;
+                    return cleanup_orphaned_roots(
+                        true,
+                        Some((id.as_hstring().to_string_lossy(), path)),
+                    );
+                }
+            }
+            unregister_sync_root_with_account(&path, args.sync_root_id.as_deref())
+        }
+        Commands::CleanupOrphanedRoots(args) => {
+            cleanup_orphaned_roots(args.apply && !args.dry_run, None)
+        }
         Commands::Pin(args) => pin_placeholder_locally(args),
         Commands::CancelHydration(args) => cancel_placeholder_hydration(args),
 
         Commands::Serve(args) => serve_sync_root(args),
     }
+}
+
+fn cleanup_orphaned_roots(apply: bool, single: Option<(String, PathBuf)>) -> anyhow::Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let system_root =
+        std::env::var_os("SystemRoot").ok_or_else(|| anyhow::anyhow!("SystemRoot is not set"))?;
+    let executable =
+        PathBuf::from(system_root).join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let mut command = Command::new(executable);
+    command
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"])
+        .stdin(Stdio::piped())
+        .env_remove("BERRYKEEP_ORPHAN_ID")
+        .env_remove("BERRYKEEP_ORPHAN_PATH");
+    if let Some((id, path)) = single {
+        command
+            .env("BERRYKEEP_ORPHAN_ID", id)
+            .env("BERRYKEEP_ORPHAN_PATH", path);
+    }
+    let mut child = command.spawn()?;
+    let script = include_str!("cleanup_orphaned_roots.ps1");
+    let argument = if apply { "-Apply" } else { "" };
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("missing cleanup stdin"))?;
+    write!(stdin, "& {{\n{script}\n}} {argument}\n")?;
+    drop(stdin);
+    let status = child.wait()?;
+    anyhow::ensure!(
+        status.success(),
+        "orphaned sync-root cleanup failed: {status}"
+    );
+    Ok(())
 }
 
 fn serve_sync_root(args: ServeArgs) -> anyhow::Result<()> {

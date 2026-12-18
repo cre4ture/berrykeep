@@ -1072,6 +1072,74 @@ fn register_sync_root_with_shell_writer(
 }
 
 pub fn unregister_sync_root(root_path: &Path) -> Result<()> {
+    unregister_sync_root_with_account(root_path, None)
+}
+
+pub fn unregister_sync_root_with_account(root_path: &Path, account: Option<&str>) -> Result<()> {
+    use windows::Storage::Provider::StorageProviderSyncRootManager;
+
+    // Resolve the shell registration before the path-based CFAPI call can remove
+    // the filesystem metadata needed to resolve it.
+    if root_path.as_os_str().is_empty() {
+        return Err(anyhow!("root path cannot be empty"));
+    }
+    if !root_path.try_exists()? {
+        return Err(anyhow!(
+            "sync root path {} is missing; use orphan cleanup",
+            root_path.display()
+        ));
+    }
+    if let Some(context) = load_registered_sync_root_context(root_path)? {
+        let id =
+            SyncRootId::from_path(root_path).context("failed to resolve Explorer sync root ID")?;
+        let info = StorageProviderSyncRootManager::GetSyncRootInformationForId(id.as_hstring())?;
+        let registered_path = PathBuf::from(info.Path()?.Path()?.to_string_lossy());
+        if !id.as_hstring().to_string_lossy().starts_with("BerryKeep!")
+            || std::fs::canonicalize(&registered_path)? != std::fs::canonicalize(root_path)?
+        {
+            return Err(anyhow!(
+                "refusing to unregister a different or foreign sync root at {}",
+                registered_path.display()
+            ));
+        }
+        if account.is_some_and(|account| account != context.identity.sync_root_id) {
+            return Err(anyhow!(
+                "requested sync root ID does not match registered root"
+            ));
+        }
+        tracing::debug!(sync_root_id = %context.identity.sync_root_id, "unregistering Explorer sync root");
+        return unregister_shell_sync_root(&id);
+    }
+    if let Some(account) = account {
+        let id = build_shell_sync_root_id_for_account(account)?;
+        if id.is_registered()? {
+            return Err(anyhow!(
+                "requested sync root ID is registered without matching path metadata"
+            ));
+        }
+    }
+    unregister_cfapi_path(root_path)
+}
+
+pub(crate) fn unregister_shell_sync_root(id: &SyncRootId) -> Result<()> {
+    let id_text = id.as_hstring().to_string_lossy();
+    if !id_text.starts_with("BerryKeep!") {
+        return Err(anyhow!(
+            "refusing to unregister foreign sync root {id_text}"
+        ));
+    }
+    if id.is_registered()? {
+        id.unregister()
+            .with_context(|| format!("failed to unregister Explorer sync root {id_text}"))?;
+    }
+    if id.is_registered()? {
+        return Err(anyhow!("Explorer sync root {id_text} is still registered"));
+    }
+    Ok(())
+}
+
+// Retain support for unregistered filesystem paths and older CFAPI-only roots.
+fn unregister_cfapi_path(root_path: &Path) -> Result<()> {
     if root_path.as_os_str().is_empty() {
         return Err(anyhow!("root path cannot be empty"));
     }
@@ -2820,12 +2888,19 @@ fn validate_registration(registration: &SyncRootRegistration) -> Result<()> {
     Ok(())
 }
 
-fn build_shell_sync_root_id(registration: &SyncRootRegistration) -> Result<SyncRootId> {
+pub(crate) fn build_shell_sync_root_id(registration: &SyncRootRegistration) -> Result<SyncRootId> {
+    build_shell_sync_root_id_for_account(&registration.sync_root_id)
+}
+
+pub(crate) fn build_shell_sync_root_id_for_account(account: &str) -> Result<SyncRootId> {
+    if account.trim().is_empty() || account.contains('!') {
+        return Err(anyhow!("invalid sync root account ID"));
+    }
     SyncRootIdBuilder::new(U16String::from_str("BerryKeep"))
         .user_security_id(
             SecurityId::current_user().context("failed to resolve current Windows security id")?,
         )
-        .account_name(U16String::from_str(&registration.sync_root_id))
+        .account_name(U16String::from_str(account))
         .build()
         .map_err(|error| anyhow!("failed to build shell sync root id: {error}"))
 }
@@ -2891,25 +2966,26 @@ mod tests {
     use std::time::Duration;
     use windows_sys::Win32::Storage::CloudFilters::CF_PROCESS_INFO;
 
-    struct TestSyncRootGuard {
-        root_path: PathBuf,
-        _registration_lock: std::sync::MutexGuard<'static, ()>,
-    }
+    use crate::TestSyncRootGuard;
 
-    impl TestSyncRootGuard {
-        fn new(root_path: PathBuf) -> Self {
-            Self {
-                root_path,
-                _registration_lock: crate::lock_sync_root_registration_tests(),
-            }
-        }
-    }
-
-    impl Drop for TestSyncRootGuard {
-        fn drop(&mut self) {
-            let _ = unregister_sync_root(&self.root_path);
-            let _ = std::fs::remove_dir_all(&self.root_path);
-        }
+    #[test]
+    fn unregister_removes_explorer_registration() {
+        let unique = uuid::Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("berrykeep-registration-refresh-{unique}"));
+        let registration = SyncRootRegistration::new(
+            format!("registration-refresh-{unique}"),
+            "BerryKeep Test",
+            &root,
+            uuid::Uuid::new_v4(),
+            None,
+        );
+        let _guard = TestSyncRootGuard::new(&registration);
+        let id = build_shell_sync_root_id(&registration).unwrap();
+        register_sync_root(&registration).unwrap();
+        assert!(id.is_registered().unwrap());
+        unregister_sync_root(&root).unwrap();
+        assert!(!id.is_registered().unwrap());
+        unregister_sync_root(&root).unwrap();
     }
 
     #[test]
@@ -2928,7 +3004,6 @@ mod tests {
         let unique = uuid::Uuid::new_v4();
         let sync_root =
             std::env::temp_dir().join(format!("berrykeep-registration-failure-{unique}"));
-        let _guard = TestSyncRootGuard::new(sync_root.clone());
         let registration = SyncRootRegistration::new(
             format!("registration-failure-{unique}"),
             "BerryKeep Test",
@@ -2936,6 +3011,7 @@ mod tests {
             uuid::Uuid::new_v4(),
             None,
         );
+        let _guard = TestSyncRootGuard::new(&registration);
         let failed_initial_registration =
             register_sync_root_with_shell_writer(&registration, |_, _, _| {
                 Err(anyhow!("injected shell registration failure"))
@@ -2968,7 +3044,6 @@ mod tests {
         let unique = uuid::Uuid::new_v4();
         let sync_root =
             std::env::temp_dir().join(format!("berrykeep-registration-refresh-{unique}"));
-        let _guard = TestSyncRootGuard::new(sync_root.clone());
         let registration = SyncRootRegistration::new(
             format!("registration-refresh-{unique}"),
             "BerryKeep Test",
@@ -2976,6 +3051,7 @@ mod tests {
             uuid::Uuid::new_v4(),
             None,
         );
+        let _guard = TestSyncRootGuard::new(&registration);
 
         let registered_identity = register_sync_root(&registration)
             .expect("initial sync root registration should succeed");
@@ -3254,7 +3330,6 @@ mod tests {
         let unique = uuid::Uuid::new_v4();
         let sync_root =
             std::env::temp_dir().join(format!("berrykeep-apply-action-plan-placeholder-{unique}"));
-        let _guard = TestSyncRootGuard::new(sync_root.clone());
         let registration = SyncRootRegistration::new(
             format!("test-sync-root-{unique}"),
             "BerryKeep Test",
@@ -3262,6 +3337,7 @@ mod tests {
             uuid::Uuid::new_v4(),
             None,
         );
+        let _guard = TestSyncRootGuard::new(&registration);
         let registered_identity =
             register_sync_root(&registration).expect("sync root registration should succeed");
 
@@ -3333,7 +3409,6 @@ mod tests {
         let sync_root = std::env::temp_dir().join(format!(
             "berrykeep-apply-action-plan-ambiguous-object-{unique}"
         ));
-        let _guard = TestSyncRootGuard::new(sync_root.clone());
         let registration = SyncRootRegistration::new(
             format!("test-sync-root-{unique}"),
             "BerryKeep Test",
@@ -3341,6 +3416,7 @@ mod tests {
             uuid::Uuid::new_v4(),
             None,
         );
+        let _guard = TestSyncRootGuard::new(&registration);
         let registered_identity =
             register_sync_root(&registration).expect("sync root registration should succeed");
         let action = |path: &str| CfapiAction::EnsurePlaceholder {
@@ -3374,7 +3450,6 @@ mod tests {
         let sync_root = std::env::temp_dir().join(format!(
             "berrykeep-apply-action-plan-existing-object-{unique}"
         ));
-        let _guard = TestSyncRootGuard::new(sync_root.clone());
         let registration = SyncRootRegistration::new(
             format!("test-sync-root-{unique}"),
             "BerryKeep Test",
@@ -3382,6 +3457,7 @@ mod tests {
             uuid::Uuid::new_v4(),
             None,
         );
+        let _guard = TestSyncRootGuard::new(&registration);
         let registered_identity =
             register_sync_root(&registration).expect("sync root registration should succeed");
         let action = |path: &str| CfapiAction::EnsurePlaceholder {
