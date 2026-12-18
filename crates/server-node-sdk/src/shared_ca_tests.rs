@@ -56,9 +56,24 @@ async fn shared_ca_enables_node_and_client_issuance_without_restart() {
 }
 
 #[tokio::test]
-async fn shared_ca_unusable_cache_preserves_configured_signer_and_repairs_itself() {
+async fn shared_ca_configured_signer_outranks_cache_without_creating_another_key_copy() {
     let (mut state, material) = state_with_cluster_ca().await;
     install_enrollment(&mut state).await;
+    assert!(!crate::shared_ca::synchronize_once(&state).await.unwrap());
+    assert!(!crate::shared_ca::material_path(state.managed_paths.data_dir()).exists());
+    let cached = SharedCaMaterial {
+        ca_cert_pem: material.ca_cert_pem.clone(),
+        ca_key_pem: material.ca_key_pem.replace('\n', "\r\n"),
+    };
+    cached.persist(state.managed_paths.data_dir()).unwrap();
+    assert!(
+        crate::load_live_trust_material(&state)
+            .unwrap()
+            .internal_ca_key_pem
+            .as_deref()
+            == Some(material.ca_key_pem.as_str()),
+        "the configured key must outrank a cached copy"
+    );
     let (other_ca, other_key) = generate_test_internal_ca();
     SharedCaMaterial {
         ca_cert_pem: other_ca,
@@ -72,19 +87,15 @@ async fn shared_ca_unusable_cache_preserves_configured_signer_and_repairs_itself
         trust.internal_ca_key_pem.as_deref(),
         Some(material.ca_key_pem.as_str())
     );
-    assert!(crate::shared_ca::synchronize_once(&state).await.unwrap());
-    assert!(
-        crate::shared_ca::load(state.managed_paths.data_dir(), &material.ca_cert_pem)
-            .unwrap()
-            .is_some()
-    );
+    assert!(!crate::shared_ca::synchronize_once(&state).await.unwrap());
+    assert!(crate::shared_ca::load(state.managed_paths.data_dir(), &material.ca_cert_pem).is_err());
     std::fs::write(
         crate::shared_ca::material_path(state.managed_paths.data_dir()),
         b"corrupt",
     )
     .unwrap();
     assert!(crate::load_live_trust_material(&state).is_ok());
-    assert!(crate::shared_ca::synchronize_once(&state).await.unwrap());
+    assert!(!crate::shared_ca::synchronize_once(&state).await.unwrap());
     cleanup_test_state(&state).await;
 }
 
@@ -190,6 +201,70 @@ async fn shared_ca_staged_import_is_not_published_after_source_retirement() {
         0,
         "denied publication must discard its private staged copy"
     );
+    cleanup_test_state(&state).await;
+}
+
+#[tokio::test]
+async fn shared_ca_global_registration_retries_when_a_peer_signer_arrives() {
+    let (mut state, material) = state_with_cluster_ca().await;
+    state.network.internal_ca_key_pem = None;
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (service_ca, _, service_cert, service_key) =
+        generate_test_https_ca_and_server_material(address, "deferred-global-registration");
+    let root = state.managed_paths.data_dir();
+    let client_ca_path = root.join("registration-client-ca.pem");
+    let cert_path = root.join("registration-service.pem");
+    let key_path = root.join("registration-service.key");
+    std::fs::write(&client_ca_path, &material.ca_cert_pem).unwrap();
+    std::fs::write(&cert_path, service_cert).unwrap();
+    std::fs::write(&key_path, service_key).unwrap();
+    let captured = GlobalRendezvousRegistrationCaptureState {
+        challenge: transport_sdk::ClusterRegistrationChallengeResponse {
+            protocol_version: transport_sdk::CLUSTER_REGISTRATION_PROTOCOL_VERSION,
+            cluster_id: state.cluster_id,
+            cluster_ca_fingerprint_sha256: transport_sdk::cluster_ca_fingerprint_sha256(
+                &material.ca_cert_pem,
+            )
+            .unwrap(),
+            proof_algorithm: transport_sdk::ClusterRegistrationProofAlgorithm::EcdsaP256Sha256Asn1,
+            challenge_id: uuid::Uuid::now_v7(),
+            challenge_nonce_b64u: "BwcHBwcHBwcHBwcHBwcHBw".into(),
+            expires_at_unix: crate::unix_ts() + 60,
+        },
+        challenge_request: Arc::new(Mutex::new(None)),
+        completion_request: Arc::new(Mutex::new(None)),
+        completion_response: GlobalRendezvousRegistrationCompletionResponse::Record,
+    };
+    let server = spawn_global_rendezvous_registration_capture_server(
+        listener,
+        &client_ca_path,
+        &cert_path,
+        &key_path,
+        captured.clone(),
+        Arc::new(Mutex::new(None)),
+    );
+    let retry = crate::spawn_global_rendezvous_registration_retry(
+        state.clone(),
+        vec![format!("https://{address}")],
+        Some(service_ca),
+        1,
+    );
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(captured.challenge_request.lock().await.is_none());
+    assert!(
+        !retry.is_finished(),
+        "missing authority must remain retryable"
+    );
+    material.persist(state.managed_paths.data_dir()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), retry)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(captured.completion_request.lock().await.is_some());
+    server.abort();
+    let _ = server.await;
     cleanup_test_state(&state).await;
 }
 

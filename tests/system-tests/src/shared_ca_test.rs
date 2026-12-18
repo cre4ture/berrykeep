@@ -8,6 +8,94 @@ use std::time::{Duration, Instant};
 use tokio::time::sleep;
 use transport_sdk::NodeEnrollmentPackage;
 
+#[tokio::test]
+async fn configured_ca_recovers_after_temporary_certificate_invalidity_without_restart()
+-> Result<()> {
+    use rcgen::{
+        CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType,
+    };
+    use time::OffsetDateTime;
+    use uuid::Uuid;
+
+    let data = fresh_data_dir("shared-ca-clock-recovery");
+    let bind = find_available_bind_addr()?;
+    let node_id = Uuid::new_v4().to_string();
+    let cluster_id = Uuid::new_v4().to_string();
+    let now = OffsetDateTime::now_utc();
+    let ca_key = KeyPair::generate()?;
+    let ca_key_pem = ca_key.serialize_pem();
+    let mut ca_params = CertificateParams::new(Vec::new())?;
+    ca_params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    ca_params.not_before = now + time::Duration::hours(1);
+    ca_params.not_after = now + time::Duration::days(365);
+    let future_ca = ca_params.self_signed(&ca_key)?.pem();
+    let issuer = Issuer::from_ca_cert_pem(&future_ca, KeyPair::from_pem(&ca_key_pem)?)?;
+    let node_key = KeyPair::generate()?;
+    let mut leaf = CertificateParams::new(vec!["localhost".into(), "127.0.0.1".into()])?;
+    leaf.not_before = now - time::Duration::hours(1);
+    leaf.not_after = now + time::Duration::days(30);
+    leaf.extended_key_usages = vec![
+        ExtendedKeyUsagePurpose::ClientAuth,
+        ExtendedKeyUsagePurpose::ServerAuth,
+    ];
+    leaf.subject_alt_names.extend([
+        SanType::URI(format!("urn:berrykeep:node:{node_id}").try_into()?),
+        SanType::URI(format!("urn:berrykeep:cluster:{cluster_id}").try_into()?),
+    ]);
+    let ca_path = data.join("configured-ca.pem");
+    let ca_key_path = data.join("configured-ca.key");
+    let cert_path = data.join("configured-node.pem");
+    let key_path = data.join("configured-node.key");
+    std::fs::write(&ca_path, &future_ca)?;
+    std::fs::write(&ca_key_path, &ca_key_pem)?;
+    std::fs::write(&cert_path, leaf.signed_by(&node_key, &issuer)?.pem())?;
+    std::fs::write(&key_path, node_key.serialize_pem())?;
+    let paths = [
+        ca_path.display().to_string(),
+        ca_key_path.display().to_string(),
+        cert_path.display().to_string(),
+        key_path.display().to_string(),
+    ];
+    let env = [
+        ("BERRYKEEP_CLUSTER_ID", cluster_id.as_str()),
+        ("BERRYKEEP_INTERNAL_TLS_CA_CERT", paths[0].as_str()),
+        ("BERRYKEEP_INTERNAL_TLS_CA_KEY", paths[1].as_str()),
+        ("BERRYKEEP_INTERNAL_TLS_CERT", paths[2].as_str()),
+        ("BERRYKEEP_INTERNAL_TLS_KEY", paths[3].as_str()),
+        ("BERRYKEEP_RENDEZVOUS_URLS", "https://127.0.0.1:9"),
+        ("BERRYKEEP_RENDEZVOUS_CA_CERT", paths[0].as_str()),
+        ("BERRYKEEP_RENDEZVOUS_REGISTRATION_ENABLED", "true"),
+        ("BERRYKEEP_RENDEZVOUS_MTLS_REQUIRED", "true"),
+        ("BERRYKEEP_GLOBAL_RENDEZVOUS_REGISTRATION_ENABLED", "true"),
+    ];
+    let mut server = start_open_server_with_env(&bind, &data, &node_id, 1, &env).await?;
+    let result = async {
+        let http = Client::new();
+        let request = json!({
+            "node_id": Uuid::new_v4(), "data_dir": data.join("issued"),
+            "bind_addr": "127.0.0.1:18443", "public_url": "https://issued.example:18443",
+            "internal_bind_addr": "127.0.0.1:19443", "internal_url": "https://issued.example:19443",
+            "internal_tls": { "ca_cert_path": "tls/ca.pem", "cert_path": "tls/node.pem", "key_path": "tls/node.key" }
+        });
+        let issue = || http.post(format!("http://{bind}/auth/node-enrollments/issue"))
+            .header("x-berrykeep-admin-token", TEST_ADMIN_TOKEN).json(&request);
+        assert_eq!(issue().send().await?.status(), StatusCode::PRECONDITION_FAILED);
+        // Updating only the certificate's validity models the clock becoming
+        // usable while retaining exactly the configured private key.
+        ca_params.not_before = now - time::Duration::hours(1);
+        std::fs::write(&ca_path, ca_params.self_signed(&ca_key)?.pem())?;
+        let response = issue().send().await?;
+        let status = response.status();
+        if !status.is_success() { bail!("configured signer did not recover live: {status}: {}", response.text().await?); }
+        assert!(!data.join("managed/signer/shared-ca.json").exists());
+        Ok::<(), anyhow::Error>(())
+    }.await;
+    stop_server(&mut server).await;
+    let _ = std::fs::remove_dir_all(data);
+    result
+}
+
 fn enrollment_path(data_dir: &Path) -> PathBuf {
     data_dir.join("managed/runtime/node-enrollment.json")
 }

@@ -99,6 +99,7 @@ impl SharedCaMaterial {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn persist(&self, data_dir: &Path) -> Result<()> {
         self.prepare(data_dir)?.commit()
     }
@@ -171,6 +172,18 @@ pub(crate) fn usable_signing_key(
             None
         }
     }
+}
+
+pub(crate) fn configured_or_shared_signing_key(
+    data_dir: &Path,
+    trusted_ca_pem: Option<&str>,
+    configured_key_pem: Option<&str>,
+) -> Option<String> {
+    usable_signing_key(trusted_ca_pem, configured_key_pem).or_else(|| {
+        trusted_ca_pem
+            .and_then(|ca| load_usable(data_dir, ca))
+            .map(|material| material.ca_key_pem)
+    })
 }
 
 pub(crate) fn usable_public_signing_key(
@@ -369,11 +382,11 @@ pub(crate) async fn synchronize_once(state: &ServerState) -> Result<bool> {
             .collect::<Vec<_>>()
     };
     let local_state = state.clone();
-    match tokio::task::spawn_blocking(move || synchronize_local_copy(&local_state))
+    match tokio::task::spawn_blocking(move || local_material(&local_state))
         .await
         .context("local shared CA synchronization task failed")?
     {
-        Ok(Some(changed)) => return Ok(changed),
+        Ok(Some(_)) => return Ok(false),
         Ok(None) => {}
         Err(error) => {
             tracing::warn!(%error, "local cluster signing material is unavailable; trying admitted peers");
@@ -397,20 +410,6 @@ pub(crate) async fn synchronize_once(state: &ServerState) -> Result<bool> {
         return Ok(true);
     }
     Ok(false)
-}
-
-fn synchronize_local_copy(state: &ServerState) -> Result<Option<bool>> {
-    let Some(material) = local_material(state)? else {
-        return Ok(None);
-    };
-    let changed = !matches!(
-        load(state.managed_paths.data_dir(), &material.ca_cert_pem),
-        Ok(Some(_))
-    );
-    if changed {
-        material.persist(state.managed_paths.data_dir())?;
-    }
-    Ok(Some(changed))
 }
 
 pub(crate) async fn install_from_peer(

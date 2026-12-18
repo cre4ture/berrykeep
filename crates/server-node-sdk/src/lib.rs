@@ -465,6 +465,7 @@ struct S3ControlPlaneSyncRuntime {
 #[derive(Clone)]
 struct ServerNetworkRuntime {
     public_ca_pem: Option<String>,
+    // Keep configured material for live revalidation; peer keys stay in the cache.
     public_ca_key_pem: Option<String>,
     cluster_ca_pem: Option<String>,
     internal_ca_key_pem: Option<String>,
@@ -5796,15 +5797,11 @@ fn load_live_trust_material(state: &ServerState) -> Result<LiveTrustMaterial> {
         .public_api_ca_pem
         .clone()
         .or(state.network.public_ca_pem.clone());
-    let shared = cluster_ca_pem
-        .as_deref()
-        .and_then(|ca| shared_ca::load_usable(state.managed_paths.data_dir(), ca));
-    let internal_ca_key_pem = shared.map(|material| material.ca_key_pem).or_else(|| {
-        shared_ca::usable_signing_key(
-            cluster_ca_pem.as_deref(),
-            state.network.internal_ca_key_pem.as_deref(),
-        )
-    });
+    let internal_ca_key_pem = shared_ca::configured_or_shared_signing_key(
+        state.managed_paths.data_dir(),
+        cluster_ca_pem.as_deref(),
+        state.network.internal_ca_key_pem.as_deref(),
+    );
     let public_ca_key_pem = shared_ca::usable_public_signing_key(
         public_ca_pem.as_deref(),
         cluster_ca_pem.as_deref(),
@@ -6173,6 +6170,52 @@ async fn register_cluster_with_global_rendezvous_services(
     }
 
     Ok(())
+}
+
+fn spawn_global_rendezvous_registration_retry(
+    state: ServerState,
+    urls: Vec<String>,
+    service_ca_pem: Option<String>,
+    interval_secs: u64,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
+        loop {
+            ticker.tick().await;
+            let load_state = state.clone();
+            let trust =
+                match tokio::task::spawn_blocking(move || load_live_trust_material(&load_state))
+                    .await
+                    .context("deferred global registration authority task failed")
+                {
+                    Ok(Ok(trust)) => trust,
+                    Ok(Err(error)) | Err(error) => {
+                        warn!(%error, "failed loading deferred global registration authority");
+                        continue;
+                    }
+                };
+            if trust.internal_ca_key_pem.is_none() {
+                continue;
+            }
+            match register_cluster_with_global_rendezvous_services(
+                state.cluster_id,
+                &urls,
+                trust.cluster_ca_pem.as_deref(),
+                trust.internal_ca_key_pem.as_deref(),
+                service_ca_pem.as_deref(),
+            )
+            .await
+            {
+                Ok(()) => {
+                    info!("completed deferred global rendezvous registration");
+                    return;
+                }
+                Err(error) => {
+                    warn!(%error, "deferred global rendezvous registration failed; will retry")
+                }
+            }
+        }
+    })
 }
 
 fn build_outbound_clients_with_urls(
@@ -7873,7 +7916,7 @@ async fn run_inner(
                 rendezvous_ca_pem: None,
             });
 
-    let internal_ca_key_pem = config
+    let configured_internal_ca_key_pem = config
         .internal_ca_key_path
         .clone()
         .map(|path| {
@@ -7916,18 +7959,6 @@ async fn run_inner(
         })
         .transpose()?
         .or(embedded_trust_roots.cluster_ca_pem.clone());
-    let shared = cluster_ca_pem
-        .as_deref()
-        .and_then(|ca| shared_ca::load_usable(&config.data_dir, ca));
-    let internal_ca_key_pem = shared.map(|material| material.ca_key_pem).or_else(|| {
-        shared_ca::usable_signing_key(cluster_ca_pem.as_deref(), internal_ca_key_pem.as_deref())
-    });
-    let public_ca_key_pem = shared_ca::usable_public_signing_key(
-        public_ca_pem.as_deref(),
-        cluster_ca_pem.as_deref(),
-        configured_public_ca_key_pem.as_deref(),
-        internal_ca_key_pem.as_deref(),
-    );
     let configured_rendezvous_service_ca_pem = config
         .rendezvous_ca_cert_path
         .clone()
@@ -7946,15 +7977,28 @@ async fn run_inner(
         .or_else(|| public_ca_pem.clone())
         .or_else(|| cluster_ca_pem.clone());
     let normalized_rendezvous_urls = normalize_rendezvous_url_list(&config.rendezvous_urls)?;
+    let mut deferred_global_registration_urls = None;
     if config.global_rendezvous_registration_enabled {
-        register_cluster_with_global_rendezvous_services(
-            config.cluster_id,
-            &normalized_rendezvous_urls,
+        let registration_key = shared_ca::configured_or_shared_signing_key(
+            &config.data_dir,
             cluster_ca_pem.as_deref(),
-            internal_ca_key_pem.as_deref(),
-            configured_rendezvous_service_ca_pem.as_deref(),
-        )
-        .await?;
+            configured_internal_ca_key_pem.as_deref(),
+        );
+        if registration_key.is_some() {
+            register_cluster_with_global_rendezvous_services(
+                config.cluster_id,
+                &normalized_rendezvous_urls,
+                cluster_ca_pem.as_deref(),
+                registration_key.as_deref(),
+                configured_rendezvous_service_ca_pem.as_deref(),
+            )
+            .await?;
+        } else {
+            warn!(
+                "global rendezvous registration is waiting for usable cluster signing authority; continuing node startup"
+            );
+            deferred_global_registration_urls = Some(normalized_rendezvous_urls.clone());
+        }
     }
     let rendezvous_client_identity_pem = config
         .internal_tls
@@ -8167,9 +8211,9 @@ async fn run_inner(
         },
         network: ServerNetworkRuntime {
             public_ca_pem,
-            public_ca_key_pem,
+            public_ca_key_pem: configured_public_ca_key_pem,
             cluster_ca_pem,
-            internal_ca_key_pem,
+            internal_ca_key_pem: configured_internal_ca_key_pem,
             public_tls_runtime,
             internal_tls_runtime,
             rendezvous_ca_pem,
@@ -8265,6 +8309,14 @@ async fn run_inner(
     operations::interrupt_runs_after_server_restart(&state).await;
 
     start_background_runtimes(&state, &config, startup_phase_anchor).await;
+    if let Some(urls) = deferred_global_registration_urls {
+        let _registration = spawn_global_rendezvous_registration_retry(
+            state.clone(),
+            urls,
+            configured_rendezvous_service_ca_pem,
+            config.replica_view_sync_interval_secs,
+        );
+    }
 
     let build_http_routers_phase_started_at =
         log_server_startup_phase_begin("build_http_routers", startup_phase_anchor);

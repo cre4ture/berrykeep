@@ -42,14 +42,25 @@ worker retains those locks even if its caller is cancelled, so retirement cannot
 race an unfinished import.
 
 A stale, expired, mismatched, or corrupt cached copy is never used to sign.
-It is logged and ignored so it cannot block ordinary startup or the configured
-signer / remote issuer fallback. Synchronization replaces that cache with valid
-material from the configured signer or an admitted peer.
+An unusable copy cannot block ordinary startup or the configured signer / remote
+issuer fallback. Nodes without a usable configured signer replace that cache
+with valid material received from an admitted peer.
 
 Configured signing keys are checked against their current cluster/public CA as
 well. A key left behind by an earlier enrollment does not enable local renewal
 or block recovery from an admitted peer. The existing issuer remains the
 fallback until usable local signing authority is available.
+
+A usable configured signer takes precedence and is used without copying its key
+into the data directory. Only material received from peers is stored in
+`shared-ca.json`. Membership controls distribution: removing a configured key
+path is not a way to revoke an admitted node's shared signing authority.
+
+Configured key material is retained for live validation rather than discarded
+when temporarily unusable, for example before clock synchronization. If optional
+global rendezvous registration has to wait for a usable signer, ordinary node
+startup continues and registration retries in the background. Issuance remains
+disabled until CA validation succeeds.
 
 Signing material is stored separately from ordinary objects and enrollment
 artifacts at `<data_dir>/managed/signer/shared-ca.json`. The certificate and key
