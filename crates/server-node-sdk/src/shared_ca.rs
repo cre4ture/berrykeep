@@ -149,7 +149,7 @@ pub(crate) fn load_usable(data_dir: &Path, trusted_ca_pem: &str) -> Option<Share
     match load(data_dir, trusted_ca_pem) {
         Ok(material) => material,
         Err(error) => {
-            tracing::warn!(%error, "ignoring unusable cached cluster signing material; waiting for a valid configured signer or admitted peer");
+            tracing::debug!(%error, "ignoring unusable cached cluster signing material; waiting for a valid configured signer or admitted peer");
             None
         }
     }
@@ -168,7 +168,7 @@ pub(crate) fn usable_signing_key(
     match material.validate(&material.ca_cert_pem) {
         Ok(()) => Some(material.ca_key_pem),
         Err(error) => {
-            tracing::warn!(%error, "ignoring unusable configured CA signing key");
+            tracing::debug!(%error, "ignoring unusable configured CA signing key");
             None
         }
     }

@@ -145,7 +145,7 @@ async fn shared_ca_stale_configured_keys_cannot_sign_or_suppress_the_issuer_fall
 }
 
 #[tokio::test]
-async fn shared_ca_separate_public_ca_without_its_key_is_not_a_configuration_warning() {
+async fn shared_ca_unavailable_authority_does_not_warn_on_each_request() {
     struct WarningCounter(Arc<AtomicUsize>);
     impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarningCounter {
         fn on_event(
@@ -160,6 +160,9 @@ async fn shared_ca_separate_public_ca_without_its_key_is_not_a_configuration_war
     }
     let (mut state, _) = state_with_cluster_ca().await;
     state.network.public_ca_pem = Some(generate_test_internal_ca().0);
+    let cache_path = crate::shared_ca::material_path(state.managed_paths.data_dir());
+    std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+    std::fs::write(&cache_path, b"corrupt").unwrap();
     let warnings = Arc::new(AtomicUsize::new(0));
     let subscriber = tracing_subscriber::layer::SubscriberExt::with(
         tracing_subscriber::registry(),
@@ -169,11 +172,20 @@ async fn shared_ca_separate_public_ca_without_its_key_is_not_a_configuration_war
         let trust = crate::load_live_trust_material(&state).unwrap();
         assert!(trust.internal_ca_key_pem.is_some());
         assert!(trust.public_ca_key_pem.is_none());
+        state.network.internal_ca_key_pem = Some(generate_test_internal_ca().1);
+        for _ in 0..3 {
+            assert!(
+                crate::load_live_trust_material(&state)
+                    .unwrap()
+                    .internal_ca_key_pem
+                    .is_none()
+            );
+        }
     });
     assert_eq!(
         warnings.load(Ordering::SeqCst),
         0,
-        "a supported external public CA without its private key must not emit warnings"
+        "supported absent or unusable authority must not emit a warning per request"
     );
     cleanup_test_state(&state).await;
 }
