@@ -3027,8 +3027,10 @@ mod tests {
     #[test]
     fn registration_reuses_shell_id_after_old_root_directory_is_removed() {
         let unique = uuid::Uuid::new_v4();
-        let old_root = std::env::temp_dir().join(format!("berrykeep-registration-refresh-{unique}"));
-        let new_root = std::env::temp_dir().join(format!("berrykeep-registration-failure-{unique}"));
+        let old_root =
+            std::env::temp_dir().join(format!("berrykeep-registration-refresh-{unique}"));
+        let new_root =
+            std::env::temp_dir().join(format!("berrykeep-registration-failure-{unique}"));
         let account = format!("registration-refresh-{unique}");
         let cluster_id = uuid::Uuid::new_v4();
         let old = SyncRootRegistration::new(
