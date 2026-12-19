@@ -1087,7 +1087,10 @@ pub fn unregister_sync_root_with_account(root_path: &Path, account: Option<&str>
     if root_path.as_os_str().is_empty() {
         return Err(anyhow!("root path cannot be empty"));
     }
-    let exists = root_path.try_exists()?;
+    let exists = crate::shell_registration::exists_for_unregister(
+        root_path.try_exists(),
+        account.is_some(),
+    )?;
     let context = if exists {
         load_registered_sync_root_context(root_path)?
     } else {
@@ -1103,11 +1106,15 @@ pub fn unregister_sync_root_with_account(root_path: &Path, account: Option<&str>
         (None, Some(context)) => Some(context.identity.sync_root_id.as_str()),
         (None, None) => None,
     };
-    // Resolve the actual shell ID from its current-user ownership and exact
-    // path, even if the path cannot be opened as a WinRT storage folder.
+    // Resolve all verified shell IDs by current-user ownership and exact path,
+    // even when the path cannot be opened as a WinRT storage folder.
     if let Some(account) = account {
-        if let Some(id) = crate::shell_registration::find(account, root_path)? {
-            return unregister_shell_sync_root(&id);
+        let ids = crate::shell_registration::find_for_unregister(account, root_path)?;
+        if !ids.is_empty() {
+            return crate::shell_registration::unregister_matches_with(
+                &ids,
+                unregister_shell_sync_root,
+            );
         }
         if !exists {
             return Ok(());
@@ -3054,14 +3061,13 @@ mod tests {
         );
         guard.root_path = new_root.clone();
         register_sync_root(&new).unwrap();
-        let actual = crate::shell_registration::find(&account, &new_root)
-            .unwrap()
-            .expect("new path should be registered");
+        let actual = crate::shell_registration::find_for_unregister(&account, &new_root).unwrap();
+        assert_eq!(actual.len(), 1, "new path should have one registered ID");
         assert_eq!(
-            actual.as_hstring().to_string_lossy(),
+            actual[0].as_hstring().to_string_lossy(),
             id.as_hstring().to_string_lossy()
         );
-        assert!(crate::shell_registration::find(&account, &old_root).is_err());
+        assert!(crate::shell_registration::find_for_unregister(&account, &old_root).is_err());
     }
 
     #[test]

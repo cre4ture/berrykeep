@@ -6,13 +6,15 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::{null, null_mut};
 use widestring::{U16CStr, U16String};
 use wincs::{SecurityId, SyncRootId, SyncRootIdBuilder};
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND,
-    ERROR_SUCCESS, LocalFree,
+    ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH, ERROR_CONNECTION_UNAVAIL, ERROR_DEV_NOT_EXIST,
+    ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_INVALID_DRIVE, ERROR_NETWORK_UNREACHABLE, ERROR_NO_MORE_ITEMS, ERROR_NO_NETWORK,
+    ERROR_NOT_READY, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, LocalFree,
 };
 use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows_sys::Win32::Security::{
@@ -191,14 +193,52 @@ fn user_path(key: &RegistryKey, sid: &U16String) -> Result<Option<PathBuf>> {
     Ok(Some(PathBuf::from(OsString::from_wide(&buffer[..end]))))
 }
 
+/// Only known storage/network availability errors permit explicit shell-ID
+/// recovery. In particular, access-denied and unrelated I/O errors are fatal.
+fn is_unavailable_path(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error().map(|code| code as u32),
+        Some(
+            ERROR_NOT_READY
+                | ERROR_BAD_NETPATH
+                | ERROR_BAD_NET_NAME
+                | ERROR_DEV_NOT_EXIST
+                | ERROR_DEVICE_NOT_CONNECTED
+                | ERROR_INVALID_DRIVE
+                | ERROR_CONNECTION_UNAVAIL
+                | ERROR_NETWORK_UNREACHABLE
+                | ERROR_NO_NETWORK
+        )
+    )
+}
+
+pub(crate) fn exists_for_unregister(
+    result: std::io::Result<bool>,
+    explicit_account: bool,
+) -> Result<bool> {
+    match result {
+        Ok(exists) => Ok(exists),
+        Err(error) if explicit_account && is_unavailable_path(&error) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Canonicalize the deepest existing ancestor, then append the missing suffix.
 /// This expands 8.3 names even when the sync-root directory was already removed.
 pub(crate) fn normalize_path(path: &Path) -> Result<PathBuf> {
+    normalize_path_with(path, false, |ancestor| std::fs::canonicalize(ancestor))
+}
+
+fn normalize_path_with(
+    path: &Path,
+    allow_unavailable: bool,
+    mut canonicalize: impl FnMut(&Path) -> std::io::Result<PathBuf>,
+) -> Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
     let mut missing = Vec::new();
     let mut ancestor = absolute.as_path();
     loop {
-        match std::fs::canonicalize(ancestor) {
+        match canonicalize(ancestor) {
             Ok(mut canonical) => {
                 for component in missing.into_iter().rev() {
                     canonical.push(component);
@@ -213,6 +253,11 @@ pub(crate) fn normalize_path(path: &Path) -> Result<PathBuf> {
                 missing.push(name);
                 ancestor = parent;
             }
+            Err(error) if allow_unavailable && is_unavailable_path(&error) => {
+                // No canonical path can be obtained on a detached volume.
+                // Compare the absolute spelling only; never infer an alias.
+                return Ok(absolute);
+            }
             Err(error) => {
                 return Err(error)
                     .with_context(|| format!("failed to normalize {}", ancestor.display()));
@@ -221,9 +266,50 @@ pub(crate) fn normalize_path(path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn same_path(left: &Path, right: &Path) -> Result<bool> {
-    let left: Vec<_> = normalize_path(left)?.as_os_str().encode_wide().collect();
-    let right: Vec<_> = normalize_path(right)?.as_os_str().encode_wide().collect();
+/// Ordinary and verbatim drive/UNC spellings may describe the same offline
+/// directory. Do not equate namespace forms with ambiguous dot/space suffixes
+/// or relative components: those can have different Win32 semantics.
+fn comparison_units(path: &Path) -> Vec<u16> {
+    let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
+    let ordinary_components = path.components().all(|component| match component {
+        Component::Normal(name) => !matches!(name.encode_wide().last(), Some(0x20 | 0x2e)),
+        Component::CurDir | Component::ParentDir => false,
+        _ => true,
+    });
+    if ordinary_components && let Some(Component::Prefix(prefix)) = path.components().next() {
+        match prefix.kind() {
+            Prefix::VerbatimDisk(_) => {
+                drop(units.drain(..4));
+            }
+            Prefix::VerbatimUNC(_, _) => {
+                drop(units.splice(..8, [b'\\' as u16, b'\\' as u16]));
+            }
+            _ => {}
+        }
+    }
+    // A trailing separator does not identify a different directory.
+    while units.last() == Some(&(b'\\' as u16)) {
+        units.pop();
+    }
+    units
+}
+
+fn same_path(left: &Path, right: &Path, allow_unavailable: bool) -> Result<bool> {
+    same_path_with(left, right, allow_unavailable, |ancestor| {
+        std::fs::canonicalize(ancestor)
+    })
+}
+
+fn same_path_with(
+    left: &Path,
+    right: &Path,
+    allow_unavailable: bool,
+    mut canonicalize: impl FnMut(&Path) -> std::io::Result<PathBuf>,
+) -> Result<bool> {
+    let left = normalize_path_with(left, allow_unavailable, &mut canonicalize)?;
+    let right = normalize_path_with(right, allow_unavailable, &mut canonicalize)?;
+    let left = comparison_units(&left);
+    let right = comparison_units(&right);
     let result = unsafe {
         CompareStringOrdinal(
             left.as_ptr(),
@@ -242,8 +328,9 @@ fn same_path(left: &Path, right: &Path) -> Result<bool> {
 
 #[derive(Default)]
 struct RegistrationMatches {
-    exact: Option<SyncRootId>,
+    exact: Vec<SyncRootId>,
     different: Vec<(SyncRootId, PathBuf)>,
+    allow_unavailable: bool,
     unverifiable_current_user: bool,
 }
 
@@ -275,12 +362,8 @@ impl RegistrationMatches {
         registered_path: PathBuf,
         requested_path: &Path,
     ) -> Result<()> {
-        if same_path(requested_path, &registered_path)? {
-            ensure!(
-                self.exact.is_none(),
-                "multiple Explorer registrations match the same account and path"
-            );
-            self.exact = Some(id);
+        if same_path(requested_path, &registered_path, self.allow_unavailable)? {
+            self.exact.push(id);
         } else {
             self.different.push((id, registered_path));
         }
@@ -289,15 +372,15 @@ impl RegistrationMatches {
 
     fn ensure_verifiable_or_absent(&self, account: &str) -> Result<()> {
         ensure!(
-            !self.unverifiable_current_user || self.exact.is_some() || !self.different.is_empty(),
+            !self.unverifiable_current_user || !self.exact.is_empty() || !self.different.is_empty(),
             "sync-root account {account} has no verifiable current-user registration path"
         );
         Ok(())
     }
 
-    fn for_unregister(self, account: &str) -> Result<Option<SyncRootId>> {
+    fn for_unregister(self, account: &str) -> Result<Vec<SyncRootId>> {
         self.ensure_verifiable_or_absent(account)?;
-        if self.exact.is_none() && !self.different.is_empty() {
+        if self.exact.is_empty() && !self.different.is_empty() {
             bail!("sync-root account {account} is registered for a different path");
         }
         Ok(self.exact)
@@ -305,7 +388,12 @@ impl RegistrationMatches {
 
     fn for_registration(self, account: &str) -> Result<Option<SyncRootId>> {
         self.ensure_verifiable_or_absent(account)?;
-        if let Some(id) = self.exact {
+        let mut exact = self.exact;
+        ensure!(
+            exact.len() <= 1,
+            "multiple Explorer registrations match account {account} and path; explicitly unregister them using --sync-root-id and --root-path first"
+        );
+        if let Some(id) = exact.pop() {
             return Ok(Some(id));
         }
         let mut different = self.different;
@@ -327,20 +415,39 @@ impl RegistrationMatches {
     }
 }
 
-/// Find the actual Explorer ID by account AND the owning user's registered path.
+/// Find all exact Explorer IDs by account AND the owning user's registered path.
 /// Legacy clients sometimes encoded an incorrect SID in the ID, so use the
 /// UserSyncRoots ownership value, not the embedded ID's SID, as authority.
-pub(crate) fn find(account: &str, path: &Path) -> Result<Option<SyncRootId>> {
-    find_owned(account, path)?.for_unregister(account)
+pub(crate) fn find_for_unregister(account: &str, path: &Path) -> Result<Vec<SyncRootId>> {
+    find_owned(account, path, true)?.for_unregister(account)
+}
+
+/// Attempt every verified exact match, even if Windows rejects one of them.
+pub(crate) fn unregister_matches_with(
+    ids: &[SyncRootId],
+    mut unregister: impl FnMut(&SyncRootId) -> Result<()>,
+) -> Result<()> {
+    let mut failures = Vec::new();
+    for id in ids {
+        if let Err(error) = unregister(id) {
+            failures.push(format!("{}: {error:#}", id.as_hstring().to_string_lossy()));
+        }
+    }
+    ensure!(
+        failures.is_empty(),
+        "failed to unregister verified Explorer sync roots: {}",
+        failures.join("; ")
+    );
+    Ok(())
 }
 
 /// Registration may deliberately reuse a unique ID whose previous path is gone;
 /// explicit unregister must still require an exact path match.
 pub(crate) fn find_for_registration(account: &str, path: &Path) -> Result<Option<SyncRootId>> {
-    find_owned(account, path)?.for_registration(account)
+    find_owned(account, path, false)?.for_registration(account)
 }
 
-fn find_owned(account: &str, path: &Path) -> Result<RegistrationMatches> {
+fn find_owned(account: &str, path: &Path, allow_unavailable: bool) -> Result<RegistrationMatches> {
     ensure!(
         !account.trim().is_empty() && !account.contains(['!', '\\', '\0']),
         "invalid sync root account ID"
@@ -350,7 +457,10 @@ fn find_owned(account: &str, path: &Path) -> Result<RegistrationMatches> {
     let Some(manager) = open(HKEY_LOCAL_MACHINE, SYNC_ROOT_MANAGER)? else {
         return Ok(RegistrationMatches::default());
     };
-    let mut matches = RegistrationMatches::default();
+    let mut matches = RegistrationMatches {
+        allow_unavailable,
+        ..Default::default()
+    };
     for index in 0.. {
         let mut name = [0u16; 512];
         let mut len = name.len() as u32;
@@ -425,14 +535,16 @@ mod tests {
                         .unwrap();
                 }
                 let selected = if registering {
-                    matches.for_registration("test-selection")
+                    matches
+                        .for_registration("test-selection")
+                        .unwrap()
+                        .into_iter()
+                        .collect::<Vec<_>>()
                 } else {
-                    matches.for_unregister("test-selection")
+                    matches.for_unregister("test-selection").unwrap()
                 };
-                assert_eq!(
-                    selected.unwrap().unwrap().as_hstring().to_string_lossy(),
-                    expected
-                );
+                assert_eq!(selected.len(), 1);
+                assert_eq!(selected[0].as_hstring().to_string_lossy(), expected);
             }
         }
     }
@@ -447,11 +559,11 @@ mod tests {
                 .record_registry_entry(current_sid, current_sid, "test-selection", None, &wanted)
                 .unwrap();
             let result = if registering {
-                matches.for_registration("test-selection")
+                matches.for_registration("test-selection").is_err()
             } else {
-                matches.for_unregister("test-selection")
+                matches.for_unregister("test-selection").is_err()
             };
-            assert!(result.is_err());
+            assert!(result);
         }
     }
 
@@ -527,14 +639,16 @@ mod tests {
                     matches.record(id, path, &wanted).unwrap();
                 }
                 let selected = if registering {
-                    matches.for_registration("test-selection")
+                    matches
+                        .for_registration("test-selection")
+                        .unwrap()
+                        .into_iter()
+                        .collect::<Vec<_>>()
                 } else {
-                    matches.for_unregister("test-selection")
+                    matches.for_unregister("test-selection").unwrap()
                 };
-                assert_eq!(
-                    selected.unwrap().unwrap().as_hstring().to_string_lossy(),
-                    expected
-                );
+                assert_eq!(selected.len(), 1);
+                assert_eq!(selected[0].as_hstring().to_string_lossy(), expected);
             }
         }
     }
@@ -598,25 +712,114 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_exact_matches_are_rejected() {
-        let wanted = std::env::temp_dir().join("berrykeep-selection-wanted");
-        let mut matches = RegistrationMatches::default();
-        matches
-            .record(
-                test_id("S-1-5-21-100-200-300-1001"),
-                wanted.clone(),
-                &wanted,
-            )
-            .unwrap();
-        assert!(
+    fn unregister_collects_duplicate_exact_matches_but_registration_requires_cleanup() {
+        let parent = std::env::temp_dir();
+        let wanted = parent.join("berrykeep-selection-wanted");
+        let other = parent.join("berrykeep-selection-other");
+        for registering in [false, true] {
+            let mut matches = RegistrationMatches::default();
+            for sid in ["S-1-5-21-100-200-300-1001", "S-1-5-21-100-200-300-1002"] {
+                matches
+                    .record(test_id(sid), wanted.clone(), &wanted)
+                    .unwrap();
+            }
             matches
-                .record(
-                    test_id("S-1-5-21-100-200-300-1002"),
-                    wanted.clone(),
-                    &wanted,
-                )
-                .is_err()
+                .record(test_id("S-1-5-21-100-200-300-1003"), other.clone(), &wanted)
+                .unwrap();
+            if registering {
+                let error = matches
+                    .for_registration("test-selection")
+                    .err()
+                    .expect("ambiguous registration must fail");
+                assert!(error.to_string().contains("explicitly unregister"));
+            } else {
+                let selected = matches.for_unregister("test-selection").unwrap();
+                assert_eq!(selected.len(), 2);
+                for (id, sid) in selected
+                    .iter()
+                    .zip(["S-1-5-21-100-200-300-1001", "S-1-5-21-100-200-300-1002"])
+                {
+                    assert_eq!(
+                        id.as_hstring().to_string_lossy(),
+                        test_id(sid).as_hstring().to_string_lossy()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unregister_attempts_each_verified_id_after_an_individual_failure() {
+        let ids = [
+            test_id("S-1-5-21-100-200-300-1001"),
+            test_id("S-1-5-21-100-200-300-1002"),
+        ];
+        let mut attempted = Vec::new();
+        let error = unregister_matches_with(&ids, |id| {
+            let name = id.as_hstring().to_string_lossy();
+            attempted.push(name);
+            if attempted.len() == 1 {
+                bail!("injected unregister failure");
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(attempted.len(), 2);
+        assert!(error.to_string().contains(&attempted[0]));
+        assert!(error.to_string().contains("injected unregister failure"));
+    }
+
+    #[test]
+    fn unavailable_volume_can_be_normalized_for_explicit_unregister() {
+        let path = Path::new(r"D:\berrykeep\offline");
+        let error = || std::io::Error::from_raw_os_error(ERROR_NOT_READY as i32);
+        assert!(normalize_path_with(path, false, |_| Err(error())).is_err());
+        assert!(normalize_path_with(path, true, |_| Err(error())).is_ok());
+        assert!(!exists_for_unregister(Err(error()), true).unwrap());
+        assert!(exists_for_unregister(Err(error()), false).is_err());
+    }
+
+    #[test]
+    fn offline_drive_and_unc_paths_require_an_exact_unambiguous_spelling() {
+        for (ordinary, verbatim, different, code) in [
+            (
+                r"D:\berrykeep\offline",
+                r"\\?\D:\berrykeep\offline\",
+                r"D:\berrykeep\other",
+                ERROR_NOT_READY,
+            ),
+            (
+                r"\\server\share\offline",
+                r"\\?\UNC\server\share\offline",
+                r"\\server\share\other",
+                ERROR_BAD_NETPATH,
+            ),
+        ] {
+            let compare = |left: &str, right: &str| {
+                same_path_with(Path::new(left), Path::new(right), true, |_| {
+                    Err(std::io::Error::from_raw_os_error(code as i32))
+                })
+            };
+            assert!(compare(ordinary, verbatim).unwrap());
+            assert!(!compare(ordinary, different).unwrap());
+        }
+        assert!(
+            !same_path_with(
+                Path::new(r"D:\berrykeep\offline."),
+                Path::new(r"\\?\D:\berrykeep\offline."),
+                true,
+                |_| Err(std::io::Error::from_raw_os_error(ERROR_NOT_READY as i32)),
+            )
+            .unwrap()
         );
+    }
+
+    #[test]
+    fn access_denied_is_not_an_unavailable_volume() {
+        let denied = || std::io::Error::from_raw_os_error(5);
+        let path = Path::new(r"D:\berrykeep\offline");
+        assert!(exists_for_unregister(Err(denied()), true).is_err());
+        assert!(normalize_path_with(path, true, |_| Err(denied())).is_err());
     }
 
     #[test]
@@ -624,12 +827,12 @@ mod tests {
         let parent = std::env::temp_dir();
         let missing = parent.join(format!("berrykeep-missing-{}", uuid::Uuid::new_v4()));
         let trailing = PathBuf::from(format!("{}\\", missing.display()));
-        assert!(same_path(&missing, &trailing).unwrap());
+        assert!(same_path(&missing, &trailing, false).unwrap());
         assert_eq!(
             normalize_path(&missing).unwrap().parent().unwrap(),
             std::fs::canonicalize(&parent).unwrap()
         );
-        assert!(!same_path(&missing, &parent.join("different")).unwrap());
+        assert!(!same_path(&missing, &parent.join("different"), false).unwrap());
     }
 
     #[test]
@@ -646,7 +849,7 @@ mod tests {
         assert!(len > 0 && len < needed);
         let short = PathBuf::from(OsString::from_wide(&short[..len as usize]));
         let leaf = format!("berrykeep-missing-{}", uuid::Uuid::new_v4());
-        assert!(same_path(&short.join(&leaf), &parent.join(&leaf)).unwrap());
+        assert!(same_path(&short.join(&leaf), &parent.join(&leaf), false).unwrap());
     }
 
     #[test]
@@ -725,7 +928,7 @@ mod tests {
             hr as u32
         );
         assert!(load_registered_sync_root_context(&path).unwrap().is_some());
-        assert!(find(&account, &path).unwrap().is_none());
+        assert!(find_for_unregister(&account, &path).unwrap().is_empty());
         unregister_sync_root_with_account(&path, Some(&account)).unwrap();
         assert!(load_registered_sync_root_context(&path).unwrap().is_none());
     }

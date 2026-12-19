@@ -25,9 +25,14 @@ Ordinary provider shutdown preserves the sync root for reconnect. Explicit
 registration ID so cleanup can still run if the directory has already gone.
 
 For a missing production root, explicitly provide the original account ID and
-registered path (the same arguments used for registration). This does not rely
-on the directory being present. Only a registration with matching account,
-current-user ownership and path is removed:
+registered path (the same arguments used for registration). This also supports
+a detached or unavailable drive/share when Windows reports an availability
+error. Without access to the volume, the path must match the stored absolute
+spelling (ordinary and verbatim drive/UNC paths are supported); the adapter
+cannot resolve aliases on an offline volume. Access-denied and other unexpected
+errors are not treated as missing. All registrations with matching account,
+sole current-user ownership and exact path are removed, including duplicate
+legacy IDs. No files are removed:
 
 ```powershell
 berrykeep-os-integration unregister --root-path 'C:\MySync' --sync-root-id 'my-account'
