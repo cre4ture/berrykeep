@@ -17,6 +17,8 @@ owned Explorer registration ID if its previous directory is missing. It does
 not automatically relocate an existing directory or choose between multiple
 different registrations; explicitly unregister the old paths first. An exact
 account/path match remains preferred over stale registrations at other paths.
+Without an exact owned match, shared or unverifiable ownership blocks new
+registration and relocation, even when another owned path has disappeared.
 Failure to resolve a safe Explorer ID is fatal even when refreshing an existing
 CFAPI root; a shell metadata write failure remains a warning for an already
 registered root.

@@ -396,6 +396,10 @@ impl RegistrationMatches {
         if !self.exact.is_empty() || !self.different.is_empty() {
             return Ok(());
         }
+        self.ensure_no_ambiguous_ownership(account)
+    }
+
+    fn ensure_no_ambiguous_ownership(&self, account: &str) -> Result<()> {
         ensure!(
             !self.shared_current_user,
             "sync-root account {account} has a registration shared by multiple users; see the CFAPI adapter README for manual recovery"
@@ -432,16 +436,18 @@ impl RegistrationMatches {
         Ok(self.exact)
     }
 
-    fn for_registration(self, account: &str) -> Result<Option<SyncRootId>> {
-        self.ensure_verifiable_or_absent(account)?;
-        let mut exact = self.exact;
+    fn for_registration(mut self, account: &str) -> Result<Option<SyncRootId>> {
         ensure!(
-            exact.len() <= 1,
+            self.exact.len() <= 1,
             "multiple Explorer registrations match account {account} and path; explicitly unregister them using --sync-root-id and --root-path first"
         );
-        if let Some(id) = exact.pop() {
+        if let Some(id) = self.exact.pop() {
             return Ok(Some(id));
         }
+        // An exact owned ID needs no relocation. Otherwise, a shared or
+        // unverifiable registration may already claim the requested path.
+        // Do not create or relocate an ID until that ambiguity is resolved.
+        self.ensure_no_ambiguous_ownership(account)?;
         let mut different = self.different;
         ensure!(
             different.len() <= 1,
@@ -710,41 +716,44 @@ mod tests {
     }
 
     #[test]
-    fn verified_missing_legacy_path_remains_reusable_with_unverifiable_current_sid() {
+    fn missing_legacy_path_is_not_reusable_with_ambiguous_ownership() {
         let parent = std::env::temp_dir();
         let wanted = parent.join("berrykeep-selection-wanted");
         let missing = parent.join(format!("berrykeep-missing-{}", uuid::Uuid::new_v4()));
         let current_sid = "S-1-5-21-100-200-300-1001";
         let legacy_sid = "S-1-5-21-100-200-300-1002";
-        let expected = test_id(legacy_sid).as_hstring().to_string_lossy();
-        let mut matches = RegistrationMatches::default();
-        matches
-            .record_registry_entry(
-                current_sid,
-                current_sid,
-                "test-selection",
-                RegistryPath::Unverifiable,
-                &wanted,
-            )
-            .unwrap();
-        matches
-            .record_registry_entry(
-                legacy_sid,
-                current_sid,
-                "test-selection",
-                RegistryPath::Owned(missing),
-                &wanted,
-            )
-            .unwrap();
-        assert_eq!(
-            matches
-                .for_registration("test-selection")
-                .unwrap()
-                .unwrap()
-                .as_hstring()
-                .to_string_lossy(),
-            expected
-        );
+        for shared in [false, true] {
+            for reverse in [false, true] {
+                let ambiguous = if shared {
+                    RegistryPath::Shared
+                } else {
+                    RegistryPath::Unverifiable
+                };
+                let mut entries = [
+                    (current_sid, ambiguous),
+                    (legacy_sid, RegistryPath::Owned(missing.clone())),
+                ];
+                if reverse {
+                    entries.reverse();
+                }
+                let mut matches = RegistrationMatches::default();
+                for (sid, state) in entries {
+                    matches
+                        .record_registry_entry(sid, current_sid, "test-selection", state, &wanted)
+                        .unwrap();
+                }
+                let Err(error) = matches.for_registration("test-selection") else {
+                    panic!("ambiguous ownership must prevent relocation");
+                };
+                let expected = if shared {
+                    "shared by multiple users"
+                } else {
+                    "no verifiable current-user registration path"
+                };
+                assert!(error.to_string().contains(expected));
+                assert!(error.to_string().contains("README"));
+            }
+        }
     }
 
     #[test]
@@ -900,10 +909,9 @@ mod tests {
                 .record(test_id("S-1-5-21-100-200-300-1003"), other.clone(), &wanted)
                 .unwrap();
             if registering {
-                let error = matches
-                    .for_registration("test-selection")
-                    .err()
-                    .expect("ambiguous registration must fail");
+                let Err(error) = matches.for_registration("test-selection") else {
+                    panic!("ambiguous registration must fail");
+                };
                 assert!(error.to_string().contains("explicitly unregister"));
             } else {
                 let selected = matches.for_unregister("test-selection", false).unwrap();
