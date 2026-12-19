@@ -56,28 +56,73 @@ impl TestSyncRootGuard {
 #[cfg(test)]
 impl Drop for TestSyncRootGuard {
     fn drop(&mut self) {
-        if let Err(error) = runtime::unregister_shell_sync_root(&self.id) {
-            eprintln!(
-                "failed to unregister test sync root {}: {error:#}",
-                self.root_path.display()
-            );
-            if !std::thread::panicking() {
-                panic!("test sync root cleanup failed: {error:#}");
-            }
-            return;
-        }
-        if let Err(error) = std::fs::remove_dir_all(&self.root_path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            let message = format!(
-                "failed to remove test sync root {}: {error}",
-                self.root_path.display()
-            );
+        let failures = cleanup_test_sync_root(&self.root_path, || {
+            runtime::unregister_shell_sync_root(&self.id)
+        });
+        if !failures.is_empty() {
+            let message = failures.join("; ");
             if std::thread::panicking() {
-                eprintln!("{message}");
+                eprintln!("test sync root cleanup failed: {message}");
             } else {
-                panic!("{message}");
+                panic!("test sync root cleanup failed: {message}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+fn cleanup_test_sync_root(
+    root_path: &std::path::Path,
+    unregister: impl FnOnce() -> anyhow::Result<()>,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    if let Err(error) = unregister() {
+        failures.push(format!(
+            "failed to unregister test sync root {}: {error:#}",
+            root_path.display()
+        ));
+    }
+    if let Err(error) = std::fs::remove_dir_all(root_path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        failures.push(format!(
+            "failed to remove test sync root {}: {error}",
+            root_path.display()
+        ));
+    }
+    failures
+}
+
+#[cfg(test)]
+mod test_sync_root_cleanup_tests {
+    use super::cleanup_test_sync_root;
+
+    #[test]
+    fn failed_unregister_does_not_skip_directory_removal() {
+        let path =
+            std::env::temp_dir().join(format!("berrykeep-cleanup-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&path).unwrap();
+        let failures =
+            cleanup_test_sync_root(&path, || Err(anyhow::anyhow!("injected unregister")));
+        let removed = !path.exists();
+        if !removed {
+            std::fs::remove_dir(&path).unwrap();
+        }
+        assert!(removed);
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("injected unregister"));
+    }
+
+    #[test]
+    fn cleanup_reports_both_failures() {
+        let path =
+            std::env::temp_dir().join(format!("berrykeep-cleanup-test-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"not a directory").unwrap();
+        let failures =
+            cleanup_test_sync_root(&path, || Err(anyhow::anyhow!("injected unregister")));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(failures.len(), 2);
+        assert!(failures[0].contains("injected unregister"));
+        assert!(failures[1].contains("failed to remove test sync root"));
     }
 }

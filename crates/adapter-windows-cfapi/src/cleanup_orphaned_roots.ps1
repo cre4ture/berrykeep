@@ -75,6 +75,27 @@ function Test-MissingOrphanCandidate($id, $path, $tempRoot) {
         (Test-TempRootAvailable $tempRoot)
 }
 
+function Get-OrphanCandidate($keyPath) {
+    $key = Get-Item -LiteralPath $keyPath -ErrorAction Stop
+    try {
+        $users = Get-Item -LiteralPath ($key.PSPath + '\UserSyncRoots') -ErrorAction SilentlyContinue
+        if (-not $users) { return }
+        try {
+            if ($users.GetValueNames().Count -ne 1) { return }
+            $path = $users.GetValue($sid)
+            foreach ($tempRoot in $tempRoots) {
+                if (Test-MissingOrphanCandidate $key.PSChildName $path $tempRoot) {
+                    return [pscustomobject]@{ Id = $key.PSChildName; Path = $path }
+                }
+            }
+        } finally {
+            $users.Dispose()
+        }
+    } finally {
+        $key.Dispose()
+    }
+}
+
 if ($SelfTest) {
     $t = 'C:\Users\tester\AppData\Local\Temp'
     $u = '0b790b44-cb75-4ff4-913b-dc7e27ef45da'
@@ -135,19 +156,36 @@ if ($SelfTest) {
         [IO.Directory]::Delete($fixture, $false)
     }
     if ($regressions.Count -gt 0) { throw ($regressions -join '; ') }
-    Write-Output 'Orphan candidate tests passed.'
-    return
-}
-
-function Get-OrphanCandidate($key) {
-    $users = Get-Item -LiteralPath ($key.PSPath + '\UserSyncRoots') -ErrorAction SilentlyContinue
-    if (-not $users -or $users.GetValueNames().Count -ne 1) { return }
-    $path = $users.GetValue($sid)
-    foreach ($tempRoot in $tempRoots) {
-        if (Test-MissingOrphanCandidate $key.PSChildName $path $tempRoot) {
-            return [pscustomobject]@{ Id = $key.PSChildName; Path = $path }
+    # Exercise early-return and exception paths without touching the live registry.
+    & {
+        $mockKey = [pscustomobject]@{ PSPath = 'mock-root'; PSChildName = 'mock-id'; Disposed = $false }
+        $mockUsers = [pscustomobject]@{ Disposed = $false; ThrowOnRead = $false }
+        $mockKey | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $this.Disposed = $true }
+        $mockUsers | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $this.Disposed = $true }
+        $mockUsers | Add-Member -MemberType ScriptMethod -Name GetValueNames -Value {
+            if ($this.ThrowOnRead) { throw 'injected registry read failure' }
+            return @('one', 'two')
+        }
+        function Get-Item($LiteralPath, $ErrorAction) {
+            if ($LiteralPath -eq 'mock-root') { return $mockKey }
+            if ($LiteralPath -eq 'mock-root\UserSyncRoots') { return $mockUsers }
+            throw "Unexpected mock key: $LiteralPath"
+        }
+        $null = Get-OrphanCandidate 'mock-root'
+        if (-not $mockKey.Disposed -or -not $mockUsers.Disposed) {
+            throw 'Registry handles were not disposed on early return'
+        }
+        $mockKey.Disposed = $false
+        $mockUsers.Disposed = $false
+        $mockUsers.ThrowOnRead = $true
+        $threw = $false
+        try { $null = Get-OrphanCandidate 'mock-root' } catch { $threw = $true }
+        if (-not $threw -or -not $mockKey.Disposed -or -not $mockUsers.Disposed) {
+            throw 'Registry handles were not disposed on a read error'
         }
     }
+    Write-Output 'Orphan candidate tests passed.'
+    return
 }
 
 $tempRoots = @(Get-ExistingTempRoots @(
@@ -157,12 +195,17 @@ $tempRoots = @(Get-ExistingTempRoots @(
 ))
 $failed = 0
 $found = 0
-$names = (Get-Item -LiteralPath $base).GetSubKeyNames()
+$manager = Get-Item -LiteralPath $base
+try {
+    $names = $manager.GetSubKeyNames()
+} finally {
+    $manager.Dispose()
+}
 foreach ($name in $names) {
     if ($name -notmatch '^(BerryKeep|Ironmesh)!') { continue }
     try {
-        $key = Get-Item -LiteralPath (Join-Path $base $name)
-        $candidate = Get-OrphanCandidate $key
+        $keyPath = Join-Path $base $name
+        $candidate = Get-OrphanCandidate $keyPath
         if (-not $candidate) { continue }
         $found++
         if (-not $Apply) {
@@ -170,11 +213,11 @@ foreach ($name in $names) {
             continue
         }
         # Re-read ownership, path and absence immediately before mutation.
-        $current = Get-OrphanCandidate (Get-Item -LiteralPath $key.PSPath)
+        $current = Get-OrphanCandidate $keyPath
         if (-not $current -or $current.Path -ne $candidate.Path) { continue }
         $null = [Windows.Storage.Provider.StorageProviderSyncRootManager,Windows.Storage.Provider,ContentType=WindowsRuntime]
         [Windows.Storage.Provider.StorageProviderSyncRootManager]::Unregister($candidate.Id)
-        if (Test-Path -LiteralPath $key.PSPath -ErrorAction Stop) {
+        if (Test-Path -LiteralPath $keyPath -ErrorAction Stop) {
             throw 'Windows still reports the registration after unregistering it'
         }
         Write-Output "Unregistered: $($candidate.Id)"
