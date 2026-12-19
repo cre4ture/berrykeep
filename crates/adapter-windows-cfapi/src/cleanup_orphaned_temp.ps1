@@ -98,19 +98,26 @@ function Get-EmptyTreePlan($Directory, [datetime]$Cutoff) {
 function Get-RegisteredPaths {
     # Inspect every provider and user, not only BerryKeep. Registry read errors
     # are fatal: absence of evidence is not evidence of absence.
-    foreach ($key in (Get-ChildItem -LiteralPath $syncRootKey)) {
-        $users = $key.OpenSubKey('UserSyncRoots')
-        if (-not $users) { continue }
+    # Stream the enumeration rather than materializing live key handles up front.
+    Get-ChildItem -LiteralPath $syncRootKey | ForEach-Object {
+        $key = $_
         try {
-            foreach ($name in $users.GetValueNames()) {
-                $path = $users.GetValue($name)
-                if ($path -isnot [string] -or -not $path) {
-                    throw "Cannot interpret registered path for $($key.PSChildName)"
+            $users = $key.OpenSubKey('UserSyncRoots')
+            if ($users) {
+                try {
+                    foreach ($name in $users.GetValueNames()) {
+                        $path = $users.GetValue($name)
+                        if ($path -isnot [string] -or -not $path) {
+                            throw "Cannot interpret registered path for $($key.PSChildName)"
+                        }
+                        Get-ComparablePath $path
+                    }
+                } finally {
+                    $users.Dispose()
                 }
-                Get-ComparablePath $path
             }
         } finally {
-            $users.Dispose()
+            $key.Dispose()
         }
     }
 }
@@ -147,6 +154,31 @@ function Remove-EmptyTree([string]$Root, [string]$Directory, [string[]]$Plan) {
 }
 
 if ($SelfTest) {
+    # Mock registry handles rather than creating or editing real HKLM keys.
+    & {
+        function New-MockRegistryKey($Users, [bool]$FailOpen, [string]$Path) {
+            $key = [pscustomobject]@{ Users = $Users; FailOpen = $FailOpen; Path = $Path; Disposed = $false; PSChildName = 'mock-key' }
+            $key | Add-Member ScriptMethod OpenSubKey { if ($this.FailOpen) { throw 'injected registry open failure' }; return $this.Users }
+            $key | Add-Member ScriptMethod GetValueNames { return @('sid') }
+            $key | Add-Member ScriptMethod GetValue { return $this.Path }
+            $key | Add-Member ScriptMethod Dispose { $this.Disposed = $true }
+            return $key
+        }
+        function Get-ChildItem { param($LiteralPath); $mockKey }
+        foreach ($scenario in @('missing', 'valid', 'malformed', 'open-error')) {
+            $users = if ($scenario -in @('valid', 'malformed')) {
+                New-MockRegistryKey $null $false $(if ($scenario -eq 'valid') { $env:TEMP } else { '' })
+            } else { $null }
+            $mockKey = New-MockRegistryKey $users ($scenario -eq 'open-error') ''
+            $failed = $false
+            try { $paths = @(Get-RegisteredPaths) } catch { $failed = $true }
+            if ($failed -ne ($scenario -in @('malformed', 'open-error')) -or
+                -not $mockKey.Disposed -or ($users -and -not $users.Disposed)) {
+                throw "Registry handle disposal/error propagation failed: $scenario"
+            }
+            if ($scenario -eq 'valid' -and $paths.Count -ne 1) { throw 'Expected one registered path' }
+        }
+    }
     $sample = '0b790b44-cb75-4ff4-913b-dc7e27ef45da'
     if (-not (Test-TestDirectoryName "berrykeep-cfapi-work-$sample" @()) -or
         -not (Test-TestDirectoryName 'berrykeep-sync-agent-test-123-4' @()) -or

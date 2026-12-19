@@ -17,6 +17,9 @@ owned Explorer registration ID if its previous directory is missing. It does
 not automatically relocate an existing directory or choose between multiple
 different registrations; explicitly unregister the old paths first. An exact
 account/path match remains preferred over stale registrations at other paths.
+Failure to resolve a safe Explorer ID is fatal even when refreshing an existing
+CFAPI root; a shell metadata write failure remains a warning for an already
+registered root.
 
 ### Remove abandoned test registrations
 
@@ -32,7 +35,13 @@ spelling (ordinary and verbatim drive/UNC paths are supported); the adapter
 cannot resolve aliases on an offline volume. Access-denied and other unexpected
 errors are not treated as missing. All registrations with matching account,
 sole current-user ownership and exact path are removed, including duplicate
-legacy IDs. No files are removed:
+legacy IDs. No files are removed. If a root has moved and its current directory
+still has a verified BerryKeep CFAPI identity, an unregister without
+`--sync-root-id` can detach that directory without removing shell registrations
+at different paths. Review the reported old paths and explicitly unregister
+them if appropriate; shared or unverifiable ownership still blocks this fallback.
+An explicit account/path mismatch reports the registered paths and does not
+remove a different root:
 
 ```powershell
 berrykeep-os-integration unregister --root-path 'C:\MySync' --sync-root-id 'my-account'

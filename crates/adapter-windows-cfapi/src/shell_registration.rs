@@ -407,10 +407,27 @@ impl RegistrationMatches {
         Ok(())
     }
 
-    fn for_unregister(self, account: &str) -> Result<Vec<SyncRootId>> {
+    fn for_unregister(self, account: &str, confirmed_cfapi_path: bool) -> Result<Vec<SyncRootId>> {
         self.ensure_verifiable_or_absent(account)?;
         if self.exact.is_empty() && !self.different.is_empty() {
-            bail!("sync-root account {account} is registered for a different path");
+            let paths = self
+                .different
+                .iter()
+                .map(|(_, path)| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if confirmed_cfapi_path && !self.shared_current_user && !self.unverifiable_current_user
+            {
+                // CFAPI independently identifies this directory as the root.
+                // Detach only that directory, not any mismatching shell ID.
+                tracing::warn!(
+                    "sync-root account {account} has Explorer registrations at different paths: {paths}; detaching the confirmed CFAPI path only; explicitly unregister the old paths if needed"
+                );
+                return Ok(Vec::new());
+            }
+            bail!(
+                "sync-root account {account} is registered for different paths: {paths}; explicitly unregister using the registered --root-path and --sync-root-id"
+            );
         }
         Ok(self.exact)
     }
@@ -447,8 +464,14 @@ impl RegistrationMatches {
 /// Find all exact Explorer IDs by account AND the owning user's registered path.
 /// Legacy clients sometimes encoded an incorrect SID in the ID, so use the
 /// UserSyncRoots ownership value, not the embedded ID's SID, as authority.
-pub(crate) fn find_for_unregister(account: &str, path: &Path) -> Result<Vec<SyncRootId>> {
-    find_owned(account, path, true)?.for_unregister(account)
+/// A mismatching path permits CFAPI-only fallback solely for an implicit
+/// unregister with independently verified CFAPI identity at the requested path.
+pub(crate) fn find_for_unregister(
+    account: &str,
+    path: &Path,
+    confirmed_cfapi_path: bool,
+) -> Result<Vec<SyncRootId>> {
+    find_owned(account, path, !confirmed_cfapi_path)?.for_unregister(account, confirmed_cfapi_path)
 }
 
 /// Attempt every verified exact match, even if Windows rejects one of them.
@@ -573,7 +596,7 @@ mod tests {
                         .into_iter()
                         .collect::<Vec<_>>()
                 } else {
-                    matches.for_unregister("test-selection").unwrap()
+                    matches.for_unregister("test-selection", false).unwrap()
                 };
                 assert_eq!(selected.len(), 1);
                 assert_eq!(selected[0].as_hstring().to_string_lossy(), expected);
@@ -615,7 +638,7 @@ mod tests {
                             .into_iter()
                             .collect::<Vec<_>>()
                     } else {
-                        matches.for_unregister("test-selection").unwrap()
+                        matches.for_unregister("test-selection", false).unwrap()
                     };
                     assert_eq!(selected.len(), 1);
                     assert_eq!(selected[0].as_hstring(), test_id(owned_sid).as_hstring());
@@ -643,7 +666,10 @@ mod tests {
                 let error = if registering {
                     matches.for_registration("test-selection").err().unwrap()
                 } else {
-                    matches.for_unregister("test-selection").err().unwrap()
+                    matches
+                        .for_unregister("test-selection", false)
+                        .err()
+                        .unwrap()
                 };
                 assert!(error.to_string().contains("shared by multiple users"));
                 assert!(error.to_string().contains("README"));
@@ -669,7 +695,10 @@ mod tests {
             let error = if registering {
                 matches.for_registration("test-selection").err().unwrap()
             } else {
-                matches.for_unregister("test-selection").err().unwrap()
+                matches
+                    .for_unregister("test-selection", false)
+                    .err()
+                    .unwrap()
             };
             assert!(
                 error
@@ -764,7 +793,7 @@ mod tests {
                         .into_iter()
                         .collect::<Vec<_>>()
                 } else {
-                    matches.for_unregister("test-selection").unwrap()
+                    matches.for_unregister("test-selection", false).unwrap()
                 };
                 assert_eq!(selected.len(), 1);
                 assert_eq!(selected[0].as_hstring().to_string_lossy(), expected);
@@ -788,7 +817,7 @@ mod tests {
                 &wanted,
             )
             .unwrap();
-        assert!(matches.for_unregister("test-selection").is_err());
+        assert!(matches.for_unregister("test-selection", false).is_err());
 
         let mut matches = RegistrationMatches::default();
         let id = test_id("S-1-5-21-100-200-300-1001");
@@ -803,6 +832,31 @@ mod tests {
                 .to_string_lossy(),
             expected
         );
+    }
+
+    #[test]
+    fn confirmed_cfapi_path_can_detach_without_selecting_other_shell_paths() {
+        let wanted = std::env::temp_dir().join("berrykeep-selection-wanted");
+        let other = std::env::temp_dir().join("berrykeep-selection-other");
+        for confirmed in [false, true] {
+            for (shared, incomplete) in [(false, false), (true, false), (false, true)] {
+                let mut matches = RegistrationMatches {
+                    shared_current_user: shared,
+                    unverifiable_current_user: incomplete,
+                    ..Default::default()
+                };
+                matches
+                    .record(test_id("S-1-5-21-100-200-300-1001"), other.clone(), &wanted)
+                    .unwrap();
+                let result = matches.for_unregister("test-selection", confirmed);
+                if confirmed && !shared && !incomplete {
+                    assert!(result.unwrap().is_empty());
+                } else {
+                    let message = result.err().unwrap().to_string();
+                    assert!(message.contains(&other.display().to_string()));
+                }
+            }
+        }
     }
 
     #[test]
@@ -852,7 +906,7 @@ mod tests {
                     .expect("ambiguous registration must fail");
                 assert!(error.to_string().contains("explicitly unregister"));
             } else {
-                let selected = matches.for_unregister("test-selection").unwrap();
+                let selected = matches.for_unregister("test-selection", false).unwrap();
                 assert_eq!(selected.len(), 2);
                 for (id, sid) in selected
                     .iter()
@@ -1047,7 +1101,11 @@ mod tests {
             hr as u32
         );
         assert!(load_registered_sync_root_context(&path).unwrap().is_some());
-        assert!(find_for_unregister(&account, &path).unwrap().is_empty());
+        assert!(
+            find_for_unregister(&account, &path, false)
+                .unwrap()
+                .is_empty()
+        );
         unregister_sync_root_with_account(&path, Some(&account)).unwrap();
         assert!(load_registered_sync_root_context(&path).unwrap().is_none());
     }

@@ -954,6 +954,30 @@ pub fn register_sync_root(registration: &SyncRootRegistration) -> Result<SyncRoo
 
 fn register_sync_root_with_shell_writer(
     registration: &SyncRootRegistration,
+    write_shell_registration: impl FnMut(
+        &SyncRootRegistration,
+        &SyncRootId,
+        &SyncRootIdentity,
+    ) -> Result<()>,
+) -> Result<SyncRootIdentity> {
+    // Retain the actual ID of a registration made by an earlier client,
+    // including when its previous directory is gone.
+    register_sync_root_with_shell_operations(
+        registration,
+        || match crate::shell_registration::find_for_registration(
+            &registration.sync_root_id,
+            &registration.root_path,
+        )? {
+            Some(id) => Ok(id),
+            None => build_shell_sync_root_id(registration),
+        },
+        write_shell_registration,
+    )
+}
+
+fn register_sync_root_with_shell_operations(
+    registration: &SyncRootRegistration,
+    resolve_id: impl FnOnce() -> Result<SyncRootId>,
     mut write_shell_registration: impl FnMut(
         &SyncRootRegistration,
         &SyncRootId,
@@ -968,18 +992,8 @@ fn register_sync_root_with_shell_writer(
         )
     })?;
 
-    // Retain the actual ID of a registration made by an earlier client,
-    // including when its previous directory is gone, rather than creating a
-    // second Explorer entry when the encoded SID changed.
-    let resolve_id = || -> Result<SyncRootId> {
-        match crate::shell_registration::find_for_registration(
-            &registration.sync_root_id,
-            &registration.root_path,
-        )? {
-            Some(id) => Ok(id),
-            None => build_shell_sync_root_id(registration),
-        }
-    };
+    // Resolve IDs before writing metadata; a failure to verify ownership must
+    // not be treated as a transient shell-write failure.
     let expected_identity = |provider_instance_id| {
         SyncRootIdentity::new(
             provider_instance_id,
@@ -1007,9 +1021,9 @@ fn register_sync_root_with_shell_writer(
             ));
         }
 
-        if let Err(error) = resolve_id()
-            .and_then(|id| write_shell_registration(registration, &id, &existing.identity))
-        {
+        let id =
+            resolve_id().context("failed to resolve Explorer registration ID for existing root")?;
+        if let Err(error) = write_shell_registration(registration, &id, &existing.identity) {
             tracing::warn!(
                 "sync-root registration: failed to refresh Explorer metadata for {}: {error:#}",
                 registration.root_path.display(),
@@ -1096,6 +1110,7 @@ pub fn unregister_sync_root_with_account(root_path: &Path, account: Option<&str>
     } else {
         None
     };
+    let confirmed_cfapi_path = account.is_none() && context.is_some();
     let account = match (account, &context) {
         (Some(requested), Some(context)) if requested != context.identity.sync_root_id => {
             return Err(anyhow!(
@@ -1109,7 +1124,11 @@ pub fn unregister_sync_root_with_account(root_path: &Path, account: Option<&str>
     // Resolve all verified shell IDs by current-user ownership and exact path,
     // even when the path cannot be opened as a WinRT storage folder.
     if let Some(account) = account {
-        let ids = crate::shell_registration::find_for_unregister(account, root_path)?;
+        let ids = crate::shell_registration::find_for_unregister(
+            account,
+            root_path,
+            confirmed_cfapi_path,
+        )?;
         if !ids.is_empty() {
             return crate::shell_registration::unregister_matches_with(
                 &ids,
@@ -1125,8 +1144,8 @@ pub fn unregister_sync_root_with_account(root_path: &Path, account: Option<&str>
             root_path.display()
         ));
     }
-    // A CFAPI-only root has no Explorer registration. Keep the old path-based
-    // fallback, but do not hide registry query errors or a mismatching root.
+    // Keep the path-based fallback for CFAPI-only roots and confirmed moved
+    // roots, without touching unrelated shell IDs or hiding registry errors.
     unregister_cfapi_path(root_path)
 }
 
@@ -3061,13 +3080,16 @@ mod tests {
         );
         guard.root_path = new_root.clone();
         register_sync_root(&new).unwrap();
-        let actual = crate::shell_registration::find_for_unregister(&account, &new_root).unwrap();
+        let actual =
+            crate::shell_registration::find_for_unregister(&account, &new_root, false).unwrap();
         assert_eq!(actual.len(), 1, "new path should have one registered ID");
         assert_eq!(
             actual[0].as_hstring().to_string_lossy(),
             id.as_hstring().to_string_lossy()
         );
-        assert!(crate::shell_registration::find_for_unregister(&account, &old_root).is_err());
+        assert!(
+            crate::shell_registration::find_for_unregister(&account, &old_root, false).is_err()
+        );
     }
 
     #[test]
@@ -3082,7 +3104,7 @@ mod tests {
     }
 
     #[test]
-    fn registration_failure_is_fatal_only_for_a_new_sync_root() {
+    fn shell_write_failure_is_fatal_only_for_a_new_sync_root() {
         let unique = uuid::Uuid::new_v4();
         let sync_root =
             std::env::temp_dir().join(format!("berrykeep-registration-failure-{unique}"));
@@ -3102,6 +3124,14 @@ mod tests {
 
         let registered_identity = register_sync_root(&registration)
             .expect("initial sync root registration should succeed");
+        let resolution_error = register_sync_root_with_shell_operations(
+            &registration,
+            || Err(anyhow!("injected ownership resolution failure")),
+            |_, _, _| panic!("must not write shell metadata without a verified ID"),
+        )
+        .unwrap_err();
+        assert!(format!("{resolution_error:#}").contains("injected ownership resolution failure"));
+
         let mut refresh_attempted = false;
         let refreshed_identity =
             register_sync_root_with_shell_writer(&registration, |_, _, identity| {
