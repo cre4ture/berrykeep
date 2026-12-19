@@ -244,9 +244,31 @@ fn same_path(left: &Path, right: &Path) -> Result<bool> {
 struct RegistrationMatches {
     exact: Option<SyncRootId>,
     different: Vec<(SyncRootId, PathBuf)>,
+    unverifiable_current_user: bool,
 }
 
 impl RegistrationMatches {
+    fn record_registry_entry(
+        &mut self,
+        registered_sid: &str,
+        current_sid: &str,
+        account: &str,
+        registered_path: Option<PathBuf>,
+        requested_path: &Path,
+    ) -> Result<()> {
+        let Some(registered_path) = registered_path else {
+            // An incomplete current-SID key must not hide a verified legacy
+            // registration for the same account. Never select the incomplete key.
+            self.unverifiable_current_user |= registered_sid.eq_ignore_ascii_case(current_sid);
+            return Ok(());
+        };
+        self.record(
+            build_id(U16String::from_str(registered_sid), account)?,
+            registered_path,
+            requested_path,
+        )
+    }
+
     fn record(
         &mut self,
         id: SyncRootId,
@@ -265,7 +287,16 @@ impl RegistrationMatches {
         Ok(())
     }
 
+    fn ensure_verifiable_or_absent(&self, account: &str) -> Result<()> {
+        ensure!(
+            !self.unverifiable_current_user || self.exact.is_some() || !self.different.is_empty(),
+            "sync-root account {account} has no verifiable current-user registration path"
+        );
+        Ok(())
+    }
+
     fn for_unregister(self, account: &str) -> Result<Option<SyncRootId>> {
+        self.ensure_verifiable_or_absent(account)?;
         if self.exact.is_none() && !self.different.is_empty() {
             bail!("sync-root account {account} is registered for a different path");
         }
@@ -273,6 +304,7 @@ impl RegistrationMatches {
     }
 
     fn for_registration(self, account: &str) -> Result<Option<SyncRootId>> {
+        self.ensure_verifiable_or_absent(account)?;
         if let Some(id) = self.exact {
             return Ok(Some(id));
         }
@@ -314,6 +346,7 @@ fn find_owned(account: &str, path: &Path) -> Result<RegistrationMatches> {
         "invalid sync root account ID"
     );
     let sid = current_user_sid()?;
+    let sid_text = sid.to_string_lossy();
     let Some(manager) = open(HKEY_LOCAL_MACHINE, SYNC_ROOT_MANAGER)? else {
         return Ok(RegistrationMatches::default());
     };
@@ -354,16 +387,11 @@ fn find_owned(account: &str, path: &Path) -> Result<RegistrationMatches> {
         let Some(key) = open(manager.0, &name)? else {
             continue;
         };
-        let Some(registered_path) = user_path(&key, &sid)? else {
-            ensure!(
-                !registered_sid.eq_ignore_ascii_case(&sid.to_string_lossy()),
-                "sync-root account {account} has no verifiable current-user registration path"
-            );
-            continue;
-        };
-        matches.record(
-            build_id(U16String::from_str(registered_sid), registered_account)?,
-            registered_path,
+        matches.record_registry_entry(
+            registered_sid,
+            &sid_text,
+            registered_account,
+            user_path(&key, &sid)?,
             path,
         )?;
     }
@@ -376,6 +404,108 @@ mod tests {
 
     fn test_id(sid: &str) -> SyncRootId {
         build_id(U16String::from_str(sid), "test-selection").unwrap()
+    }
+
+    #[test]
+    fn verified_legacy_match_wins_over_unverifiable_current_sid_in_either_order() {
+        let wanted = std::env::temp_dir().join("berrykeep-selection-wanted");
+        let current_sid = "S-1-5-21-100-200-300-1001";
+        let legacy_sid = "S-1-5-21-100-200-300-1002";
+        let expected = test_id(legacy_sid).as_hstring().to_string_lossy();
+        for reverse in [false, true] {
+            for registering in [false, true] {
+                let mut entries = [(legacy_sid, Some(wanted.clone())), (current_sid, None)];
+                if reverse {
+                    entries.reverse();
+                }
+                let mut matches = RegistrationMatches::default();
+                for (sid, path) in entries {
+                    matches
+                        .record_registry_entry(sid, current_sid, "test-selection", path, &wanted)
+                        .unwrap();
+                }
+                let selected = if registering {
+                    matches.for_registration("test-selection")
+                } else {
+                    matches.for_unregister("test-selection")
+                };
+                assert_eq!(
+                    selected.unwrap().unwrap().as_hstring().to_string_lossy(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unverifiable_current_sid_without_owned_matches_fails_closed() {
+        let wanted = std::env::temp_dir().join("berrykeep-selection-wanted");
+        let current_sid = "S-1-5-21-100-200-300-1001";
+        for registering in [false, true] {
+            let mut matches = RegistrationMatches::default();
+            matches
+                .record_registry_entry(current_sid, current_sid, "test-selection", None, &wanted)
+                .unwrap();
+            let result = if registering {
+                matches.for_registration("test-selection")
+            } else {
+                matches.for_unregister("test-selection")
+            };
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn verified_missing_legacy_path_remains_reusable_with_unverifiable_current_sid() {
+        let parent = std::env::temp_dir();
+        let wanted = parent.join("berrykeep-selection-wanted");
+        let missing = parent.join(format!("berrykeep-missing-{}", uuid::Uuid::new_v4()));
+        let current_sid = "S-1-5-21-100-200-300-1001";
+        let legacy_sid = "S-1-5-21-100-200-300-1002";
+        let expected = test_id(legacy_sid).as_hstring().to_string_lossy();
+        let mut matches = RegistrationMatches::default();
+        matches
+            .record_registry_entry(current_sid, current_sid, "test-selection", None, &wanted)
+            .unwrap();
+        matches
+            .record_registry_entry(
+                legacy_sid,
+                current_sid,
+                "test-selection",
+                Some(missing),
+                &wanted,
+            )
+            .unwrap();
+        assert_eq!(
+            matches
+                .for_registration("test-selection")
+                .unwrap()
+                .unwrap()
+                .as_hstring()
+                .to_string_lossy(),
+            expected
+        );
+    }
+
+    #[test]
+    fn missing_path_for_foreign_sid_does_not_block_new_registration() {
+        let wanted = std::env::temp_dir().join("berrykeep-selection-wanted");
+        let mut matches = RegistrationMatches::default();
+        matches
+            .record_registry_entry(
+                "S-1-5-21-100-200-300-1002",
+                "S-1-5-21-100-200-300-1001",
+                "test-selection",
+                None,
+                &wanted,
+            )
+            .unwrap();
+        assert!(
+            matches
+                .for_registration("test-selection")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
