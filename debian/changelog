@@ -1,3 +1,16 @@
+berrykeep (2.1.1-1~repo1~ubuntu24.04.1) noble; urgency=medium
+
+  * Share the cluster CA across admitted nodes and improve certificate renewal,
+    relay identity rotation, route recovery, and failed-host retirement.
+  * Publish the default global rendezvous catalog and signed static Linux
+    Rendezvous release artifacts.
+  * Recover interrupted client downloads, offline startup, Android folder
+    access, and orphaned Windows sync-root registrations.
+  * Refresh dependency security fixes and bound server HTTP shutdown.
+  * Roll the workspace release to 2.1.1.
+
+ -- Ulrich Hornung <hornunguli@gmx.de>  Sat, 19 Dec 2026 13:13:10 +0100
+
 berrykeep (2.1.0-1~repo1~ubuntu24.04.1) noble; urgency=medium
 
   * Update cryptographic, Tokio, QUIC, DNS, and TLS dependencies for security
