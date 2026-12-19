@@ -131,9 +131,15 @@ pub(crate) fn is_registered(id: &SyncRootId) -> Result<bool> {
     Ok(open(HKEY_LOCAL_MACHINE, &name)?.is_some())
 }
 
-fn user_path(key: &RegistryKey, sid: &U16String) -> Result<Option<PathBuf>> {
+enum RegistryPath {
+    Unverifiable,
+    Shared,
+    Owned(PathBuf),
+}
+
+fn user_path(key: &RegistryKey, sid: &U16String) -> Result<RegistryPath> {
     let Some(users) = open(key.0, "UserSyncRoots")? else {
-        return Ok(None);
+        return Ok(RegistryPath::Unverifiable);
     };
     let sid = wide(OsString::from_wide(sid.as_slice()));
     let mut bytes = 0u32;
@@ -149,7 +155,7 @@ fn user_path(key: &RegistryKey, sid: &U16String) -> Result<Option<PathBuf>> {
         )
     };
     if not_found(status) {
-        return Ok(None);
+        return Ok(RegistryPath::Unverifiable);
     }
     check(status)?;
     let mut values = 0u32;
@@ -169,9 +175,12 @@ fn user_path(key: &RegistryKey, sid: &U16String) -> Result<Option<PathBuf>> {
             null_mut(),
         )
     })?;
+    if values > 1 {
+        return Ok(RegistryPath::Shared);
+    }
     ensure!(
         values == 1,
-        "refusing to modify a sync-root registration shared by multiple users"
+        "sync-root ownership changed during registry inspection"
     );
     let mut buffer = vec![0u16; (bytes as usize).div_ceil(2)];
     check(unsafe {
@@ -190,7 +199,9 @@ fn user_path(key: &RegistryKey, sid: &U16String) -> Result<Option<PathBuf>> {
         .position(|&ch| ch == 0)
         .unwrap_or(buffer.len());
     ensure!(end > 0, "empty sync-root registry path");
-    Ok(Some(PathBuf::from(OsString::from_wide(&buffer[..end]))))
+    Ok(RegistryPath::Owned(PathBuf::from(OsString::from_wide(
+        &buffer[..end],
+    ))))
 }
 
 /// Only known storage/network availability errors permit explicit shell-ID
@@ -332,6 +343,7 @@ struct RegistrationMatches {
     different: Vec<(SyncRootId, PathBuf)>,
     allow_unavailable: bool,
     unverifiable_current_user: bool,
+    shared_current_user: bool,
 }
 
 impl RegistrationMatches {
@@ -340,14 +352,24 @@ impl RegistrationMatches {
         registered_sid: &str,
         current_sid: &str,
         account: &str,
-        registered_path: Option<PathBuf>,
+        registered_path: RegistryPath,
         requested_path: &Path,
     ) -> Result<()> {
-        let Some(registered_path) = registered_path else {
-            // An incomplete current-SID key must not hide a verified legacy
-            // registration for the same account. Never select the incomplete key.
-            self.unverifiable_current_user |= registered_sid.eq_ignore_ascii_case(current_sid);
-            return Ok(());
+        let registered_path = match registered_path {
+            RegistryPath::Owned(path) => path,
+            RegistryPath::Shared => {
+                // This entry contains the current user's path but cannot be
+                // modified without affecting other users. Defer selection
+                // until all independently owned registrations are known.
+                self.shared_current_user = true;
+                return Ok(());
+            }
+            RegistryPath::Unverifiable => {
+                // Never infer ownership from the embedded SID: legacy IDs
+                // sometimes contain another user's SID.
+                self.unverifiable_current_user |= registered_sid.eq_ignore_ascii_case(current_sid);
+                return Ok(());
+            }
         };
         self.record(
             build_id(U16String::from_str(registered_sid), account)?,
@@ -371,9 +393,16 @@ impl RegistrationMatches {
     }
 
     fn ensure_verifiable_or_absent(&self, account: &str) -> Result<()> {
+        if !self.exact.is_empty() || !self.different.is_empty() {
+            return Ok(());
+        }
         ensure!(
-            !self.unverifiable_current_user || !self.exact.is_empty() || !self.different.is_empty(),
-            "sync-root account {account} has no verifiable current-user registration path"
+            !self.shared_current_user,
+            "sync-root account {account} has a registration shared by multiple users; see the CFAPI adapter README for manual recovery"
+        );
+        ensure!(
+            !self.unverifiable_current_user,
+            "sync-root account {account} has no verifiable current-user registration path; see the CFAPI adapter README for manual recovery"
         );
         Ok(())
     }
@@ -524,7 +553,10 @@ mod tests {
         let expected = test_id(legacy_sid).as_hstring().to_string_lossy();
         for reverse in [false, true] {
             for registering in [false, true] {
-                let mut entries = [(legacy_sid, Some(wanted.clone())), (current_sid, None)];
+                let mut entries = [
+                    (legacy_sid, RegistryPath::Owned(wanted.clone())),
+                    (current_sid, RegistryPath::Unverifiable),
+                ];
                 if reverse {
                     entries.reverse();
                 }
@@ -550,20 +582,101 @@ mod tests {
     }
 
     #[test]
+    fn verified_owned_match_wins_over_shared_registration_in_either_order() {
+        let wanted = std::env::temp_dir().join("berrykeep-selection-wanted");
+        let current_sid = "S-1-5-21-100-200-300-1001";
+        let legacy_sid = "S-1-5-21-100-200-300-1002";
+        for (shared_sid, owned_sid) in [(current_sid, legacy_sid), (legacy_sid, current_sid)] {
+            for reverse in [false, true] {
+                for registering in [false, true] {
+                    let mut entries = [
+                        (shared_sid, RegistryPath::Shared),
+                        (owned_sid, RegistryPath::Owned(wanted.clone())),
+                    ];
+                    if reverse {
+                        entries.reverse();
+                    }
+                    let mut matches = RegistrationMatches::default();
+                    for (sid, state) in entries {
+                        matches
+                            .record_registry_entry(
+                                sid,
+                                current_sid,
+                                "test-selection",
+                                state,
+                                &wanted,
+                            )
+                            .unwrap();
+                    }
+                    let selected = if registering {
+                        matches
+                            .for_registration("test-selection")
+                            .unwrap()
+                            .into_iter()
+                            .collect::<Vec<_>>()
+                    } else {
+                        matches.for_unregister("test-selection").unwrap()
+                    };
+                    assert_eq!(selected.len(), 1);
+                    assert_eq!(selected[0].as_hstring(), test_id(owned_sid).as_hstring());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_registration_without_verified_matches_fails_closed() {
+        let wanted = std::env::temp_dir().join("berrykeep-selection-wanted");
+        let current_sid = "S-1-5-21-100-200-300-1001";
+        for sid in [current_sid, "S-1-5-21-100-200-300-1002"] {
+            for registering in [false, true] {
+                let mut matches = RegistrationMatches::default();
+                matches
+                    .record_registry_entry(
+                        sid,
+                        current_sid,
+                        "test-selection",
+                        RegistryPath::Shared,
+                        &wanted,
+                    )
+                    .unwrap();
+                let error = if registering {
+                    matches.for_registration("test-selection").err().unwrap()
+                } else {
+                    matches.for_unregister("test-selection").err().unwrap()
+                };
+                assert!(error.to_string().contains("shared by multiple users"));
+                assert!(error.to_string().contains("README"));
+            }
+        }
+    }
+
+    #[test]
     fn unverifiable_current_sid_without_owned_matches_fails_closed() {
         let wanted = std::env::temp_dir().join("berrykeep-selection-wanted");
         let current_sid = "S-1-5-21-100-200-300-1001";
         for registering in [false, true] {
             let mut matches = RegistrationMatches::default();
             matches
-                .record_registry_entry(current_sid, current_sid, "test-selection", None, &wanted)
+                .record_registry_entry(
+                    current_sid,
+                    current_sid,
+                    "test-selection",
+                    RegistryPath::Unverifiable,
+                    &wanted,
+                )
                 .unwrap();
-            let result = if registering {
-                matches.for_registration("test-selection").is_err()
+            let error = if registering {
+                matches.for_registration("test-selection").err().unwrap()
             } else {
-                matches.for_unregister("test-selection").is_err()
+                matches.for_unregister("test-selection").err().unwrap()
             };
-            assert!(result);
+            assert!(
+                error
+                    .to_string()
+                    .contains("no verifiable current-user registration path")
+            );
+            assert!(error.to_string().contains("README"));
         }
     }
 
@@ -577,14 +690,20 @@ mod tests {
         let expected = test_id(legacy_sid).as_hstring().to_string_lossy();
         let mut matches = RegistrationMatches::default();
         matches
-            .record_registry_entry(current_sid, current_sid, "test-selection", None, &wanted)
+            .record_registry_entry(
+                current_sid,
+                current_sid,
+                "test-selection",
+                RegistryPath::Unverifiable,
+                &wanted,
+            )
             .unwrap();
         matches
             .record_registry_entry(
                 legacy_sid,
                 current_sid,
                 "test-selection",
-                Some(missing),
+                RegistryPath::Owned(missing),
                 &wanted,
             )
             .unwrap();
@@ -608,7 +727,7 @@ mod tests {
                 "S-1-5-21-100-200-300-1002",
                 "S-1-5-21-100-200-300-1001",
                 "test-selection",
-                None,
+                RegistryPath::Unverifiable,
                 &wanted,
             )
             .unwrap();

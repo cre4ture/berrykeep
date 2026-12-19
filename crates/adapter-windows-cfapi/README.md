@@ -59,6 +59,68 @@ Review failures manually; do not remove arbitrary registrations by provider name
 Native Windows PowerShell 5.1 is used for registry discovery because missing
 directories cannot reliably be opened as WinRT storage folders.
 
+### Recover incomplete or shared Explorer registrations
+
+If registration or unregister reports that the ownership path cannot be
+verified or that a registration is shared by multiple users, the adapter
+intentionally leaves that entry unchanged. The SID encoded in a legacy ID
+is not proof of ownership. Independently verified registrations for the same
+account can still be selected. Neither orphan cleanup nor re-registration is
+a safe way to repair an entry with unknown ownership.
+
+For manual recovery, stop the BerryKeep clients and test runs first. In
+Windows PowerShell 5.1, inspect the exact registration ID and its ownership
+values (read-only):
+
+```powershell
+$account = 'my-account' # replace with the actual account ID
+$manager = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager'
+Get-ChildItem -LiteralPath $manager -ErrorAction Stop | Where-Object {
+    $_.PSChildName.StartsWith('BerryKeep!', [StringComparison]::OrdinalIgnoreCase) -and
+    $_.PSChildName.EndsWith("!$account", [StringComparison]::OrdinalIgnoreCase)
+} | Select-Object -ExpandProperty PSChildName
+
+$id = 'BerryKeep!S-1-...!my-account' # replace with the exact inspected ID
+$key = Join-Path $manager $id
+Get-Item -LiteralPath $key -ErrorAction Stop
+$usersKey = Join-Path $key 'UserSyncRoots'
+if (Test-Path -LiteralPath $usersKey -ErrorAction Stop) {
+    $users = Get-Item -LiteralPath $usersKey -ErrorAction Stop
+    try { $users.GetValueNames() | ForEach-Object { "${_}: $($users.GetValue($_))" } }
+    finally { $users.Close() }
+}
+```
+
+An absent or empty ownership list does not prove an entry is abandoned.
+Have the machine administrator verify the exact ID against the original
+root/account, confirm there is no active CFAPI root or other user's
+registration depending on it, and back up the affected data before proceeding.
+If another user's value exists, coordinate recovery with that user instead;
+do not remove a shared key. If ownership or inactivity cannot be established,
+stop and seek Windows/provider support.
+
+Only after that independent verification, the administrator can remove the
+specific abandoned Explorer registration with no ownership values via the
+Windows shell API (not by deleting registry keys). Recheck that no ownership
+values appeared since inspection, then verify the result:
+
+```powershell
+if (-not (Test-Path -LiteralPath $key -ErrorAction Stop)) { throw 'Registration no longer exists' }
+if (Test-Path -LiteralPath $usersKey -ErrorAction Stop) {
+    $users = Get-Item -LiteralPath $usersKey -ErrorAction Stop
+    try {
+        if ($users.GetValueNames().Count -ne 0) { throw 'Ownership values exist; stop manual cleanup' }
+    } finally { $users.Close() }
+}
+$null = [Windows.Storage.Provider.StorageProviderSyncRootManager,Windows.Storage.Provider,ContentType=WindowsRuntime]
+[Windows.Storage.Provider.StorageProviderSyncRootManager]::Unregister($id)
+Test-Path -LiteralPath $key -ErrorAction Stop
+```
+
+The final check must return `False`; if unregister fails or the key remains,
+do not force-delete it. Escalate to Windows/provider support. After successful
+cleanup, retry normal registration at the intended root.
+
 ### Temporary test directories
 
 Ordinary sync-agent test fixtures now own their temporary directory with a
