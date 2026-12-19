@@ -1112,7 +1112,9 @@ pub fn unregister_sync_root_with_account(root_path: &Path, account: Option<&str>
     };
     let confirmed_cfapi_path = account.is_none() && context.is_some();
     let account = match (account, &context) {
-        (Some(requested), Some(context)) if requested != context.identity.sync_root_id => {
+        (Some(requested), Some(context))
+            if !requested.eq_ignore_ascii_case(&context.identity.sync_root_id) =>
+        {
             return Err(anyhow!(
                 "requested sync root ID does not match registered root"
             ));
@@ -1143,6 +1145,11 @@ pub fn unregister_sync_root_with_account(root_path: &Path, account: Option<&str>
             "sync root path {} is missing; supply the original --sync-root-id to explicitly unregister it",
             root_path.display()
         ));
+    } else {
+        tracing::warn!(
+            "sync root path {} has no registered CFAPI identity and no account was supplied; Explorer cleanup cannot be verified. Re-run with the original --sync-root-id and --root-path to remove a stale registration; see cleanup-orphaned-roots --dry-run for abandoned test roots with missing directories",
+            root_path.display()
+        );
     }
     // Keep the path-based fallback for CFAPI-only roots and confirmed moved
     // roots, without touching unrelated shell IDs or hiding registry errors.
@@ -3003,6 +3010,28 @@ mod tests {
         unregister_sync_root(&root).unwrap();
         assert!(!crate::shell_registration::is_registered(&id).unwrap());
         unregister_sync_root(&root).unwrap();
+    }
+
+    #[test]
+    fn explicit_unregister_matches_account_case_but_rejects_a_different_account() {
+        let unique = uuid::Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("berrykeep-registration-refresh-{unique}"));
+        let registration = SyncRootRegistration::new(
+            format!("registration-refresh-{unique}"),
+            "BerryKeep Test",
+            &root,
+            uuid::Uuid::new_v4(),
+            None,
+        );
+        let _guard = TestSyncRootGuard::new(&registration);
+        let id = build_shell_sync_root_id(&registration).unwrap();
+        register_sync_root(&registration).unwrap();
+        let different = format!("different-{unique}");
+        assert!(unregister_sync_root_with_account(&root, Some(&different)).is_err());
+        assert!(crate::shell_registration::is_registered(&id).unwrap());
+        let uppercase = registration.sync_root_id.to_ascii_uppercase();
+        unregister_sync_root_with_account(&root, Some(&uppercase)).unwrap();
+        assert!(!crate::shell_registration::is_registered(&id).unwrap());
     }
 
     #[test]

@@ -43,7 +43,10 @@ still has a verified BerryKeep CFAPI identity, an unregister without
 at different paths. Review the reported old paths and explicitly unregister
 them if appropriate; shared or unverifiable ownership still blocks this fallback.
 An explicit account/path mismatch reports the registered paths and does not
-remove a different root:
+remove a different root. Account matching is ASCII case-insensitive, consistent
+with Explorer registration lookup. When the directory still exists but the
+CFAPI identity is already absent, unregister without an account warns that
+Explorer cleanup cannot be verified; repeat with the original account ID:
 
 ```powershell
 berrykeep-os-integration unregister --root-path 'C:\MySync' --sync-root-id 'my-account'
