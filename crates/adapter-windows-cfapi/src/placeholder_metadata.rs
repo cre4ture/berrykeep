@@ -1614,11 +1614,8 @@ fn is_internal_sync_root_relative_path(path: &str) -> bool {
 mod tests {
     use super::*;
     use crate::adapter::{CfapiAction, CfapiActionPlan};
-    use crate::runtime::{
-        SyncRootRegistration, apply_action_plan, register_sync_root, unregister_sync_root,
-    };
+    use crate::runtime::{SyncRootRegistration, apply_action_plan, register_sync_root};
     use std::os::windows::fs::OpenOptionsExt;
-    use std::path::PathBuf;
     use std::time::{Duration, UNIX_EPOCH};
     use sync_core::NamespaceEntry;
     use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_WRITE};
@@ -1731,20 +1728,9 @@ mod tests {
 
     /// Registers a real Windows CFAPI root so reconciliation sees the same
     /// provider-managed placeholders as it does in production.
-    struct RegisteredTestSyncRoot {
-        root_path: PathBuf,
-        _registration_lock: std::sync::MutexGuard<'static, ()>,
-    }
+    use crate::TestSyncRootGuard;
 
-    impl Drop for RegisteredTestSyncRoot {
-        fn drop(&mut self) {
-            let _ = unregister_sync_root(&self.root_path);
-            let _ = fs::remove_dir_all(&self.root_path);
-        }
-    }
-
-    fn registered_test_sync_root(test_name: &str) -> (RegisteredTestSyncRoot, Uuid) {
-        let registration_lock = crate::lock_sync_root_registration_tests();
+    fn registered_test_sync_root(test_name: &str) -> (TestSyncRootGuard, Uuid) {
         let unique = Uuid::new_v4();
         let root_path = std::env::temp_dir().join(format!(
             "berrykeep-placeholder-metadata-{test_name}-{unique}"
@@ -1756,16 +1742,10 @@ mod tests {
             Uuid::new_v4(),
             None,
         );
+        let guard = TestSyncRootGuard::new(&registration);
         let identity =
             register_sync_root(&registration).expect("test sync root registration should succeed");
-
-        (
-            RegisteredTestSyncRoot {
-                root_path,
-                _registration_lock: registration_lock,
-            },
-            identity.provider_instance_id,
-        )
+        (guard, identity.provider_instance_id)
     }
 
     fn create_clean_provider_placeholder(

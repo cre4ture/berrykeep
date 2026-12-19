@@ -30,7 +30,8 @@ use crate::placeholder_metadata::{
 };
 use crate::runtime::{
     CfapiRuntime, SyncRootRegistration, apply_action_plan_with_observed_placeholder_paths,
-    connect_sync_root, reconcile_sync_states, register_sync_root, unregister_sync_root,
+    connect_sync_root, reconcile_sync_states, register_sync_root,
+    unregister_sync_root_with_account,
 };
 use crate::windows_status::{
     WindowsStatusOptions, WindowsStatusPublisher, WindowsTrayIconHandle, spawn_remote_status_thread,
@@ -234,6 +235,9 @@ enum Commands {
     Serve(ServeArgs),
     Register(RegisterArgs),
     Unregister(UnregisterArgs),
+    CleanupOrphanedRoots(CleanupOrphanedRootsArgs),
+    /// Preview or remove empty, abandoned test directories under Temp.
+    CleanupOrphanedTemp(CleanupOrphanedTempArgs),
     Pin(PinArgs),
     CancelHydration(CancelHydrationArgs),
 }
@@ -292,6 +296,29 @@ struct RegisterArgs {
 struct UnregisterArgs {
     #[arg(long)]
     root_path: String,
+    /// Original account ID (required for explicit removal when the directory is missing).
+    #[arg(long)]
+    sync_root_id: Option<String>,
+}
+
+#[derive(Debug, Parser)]
+struct CleanupOrphanedRootsArgs {
+    /// Preview eligible test registrations (the default).
+    #[arg(long, conflicts_with = "apply")]
+    dry_run: bool,
+    /// Unregister confirmed missing test roots. Stop all CFAPI tests first.
+    #[arg(long)]
+    apply: bool,
+}
+
+#[derive(Debug, Parser)]
+struct CleanupOrphanedTempArgs {
+    /// Preview eligible empty test directories (the default).
+    #[arg(long, conflicts_with = "apply")]
+    dry_run: bool,
+    /// Remove eligible empty test directories. Stop all BerryKeep clients, builds and tests first.
+    #[arg(long)]
+    apply: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -331,12 +358,65 @@ pub fn cli_main() -> anyhow::Result<()> {
             );
             register_sync_root(&registration).map(|_| ())
         }
-        Commands::Unregister(args) => unregister_sync_root(&PathBuf::from(args.root_path)),
+        Commands::Unregister(args) => {
+            let path = PathBuf::from(args.root_path);
+            unregister_sync_root_with_account(&path, args.sync_root_id.as_deref())
+        }
+        Commands::CleanupOrphanedRoots(args) => run_cleanup_script(
+            include_str!("cleanup_orphaned_roots.ps1"),
+            if args.apply && !args.dry_run {
+                "-Apply"
+            } else {
+                ""
+            },
+        ),
+        Commands::CleanupOrphanedTemp(args) => run_cleanup_script(
+            include_str!("cleanup_orphaned_temp.ps1"),
+            if args.apply && !args.dry_run {
+                "-Apply"
+            } else {
+                ""
+            },
+        ),
         Commands::Pin(args) => pin_placeholder_locally(args),
         Commands::CancelHydration(args) => cancel_placeholder_hydration(args),
 
         Commands::Serve(args) => serve_sync_root(args),
     }
+}
+
+fn run_cleanup_script(script: &str, argument: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let system_root =
+        std::env::var_os("SystemRoot").ok_or_else(|| anyhow::anyhow!("SystemRoot is not set"))?;
+    let executable =
+        PathBuf::from(system_root).join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    // Read the complete embedded script before parsing it. In particular,
+    // a malformed script must fail rather than be silently ignored at EOF.
+    let invocation = format!(
+        "$ErrorActionPreference = 'Stop'; & ([scriptblock]::Create([Console]::In.ReadToEnd())) {argument}"
+    );
+    let mut command = Command::new(executable);
+    command
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+        .arg(invocation)
+        .stdin(Stdio::piped())
+        .env("BERRYKEEP_CLEANUP_PID", std::process::id().to_string())
+        .env(
+            "BERRYKEEP_ORPHAN_TEMP",
+            crate::shell_registration::normalize_path(&std::env::temp_dir())?,
+        );
+    let mut child = command.spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("missing cleanup stdin"))?;
+    stdin.write_all(script.as_bytes())?;
+    drop(stdin);
+    let status = child.wait()?;
+    anyhow::ensure!(status.success(), "orphaned cleanup failed: {status}");
+    Ok(())
 }
 
 fn serve_sync_root(args: ServeArgs) -> anyhow::Result<()> {
@@ -956,7 +1036,18 @@ fn resolve_cli_relative_path(root_path: &std::path::Path, requested_path: &str) 
 
 #[cfg(test)]
 mod tests {
-    use super::{PinHydrationSnapshot, should_request_pin_hydration};
+    use super::{PinHydrationSnapshot, run_cleanup_script, should_request_pin_hydration};
+
+    #[test]
+    fn malformed_cleanup_script_returns_error() {
+        assert!(run_cleanup_script("if (", "").is_err());
+    }
+
+    #[test]
+    fn orphan_cleanup_scripts_pass_self_tests() {
+        run_cleanup_script(include_str!("cleanup_orphaned_roots.ps1"), "-SelfTest").unwrap();
+        run_cleanup_script(include_str!("cleanup_orphaned_temp.ps1"), "-SelfTest").unwrap();
+    }
 
     #[test]
     fn pin_hydration_requests_initial_explicit_hydrate() {
